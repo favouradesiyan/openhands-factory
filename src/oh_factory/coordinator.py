@@ -59,16 +59,33 @@ class Coordinator:
 
     def scm(self, project_name):
         from .scm import GitHub
+        from .gitlab import GitLab
         if project_name not in self.scms:
             p = self.config.projects[project_name]
             if p.scm == "gitlab":
-                from .gitlab import GitLab
                 self.scms[project_name] = GitLab(
                     p.repo, p.token_env, p.gitlab_api_url, self.publisher_env, self.agent_env,
                 )
             else:
                 self.scms[project_name] = GitHub(p.repo, p.token_env, self.publisher_env, self.agent_env)
-        return self.scms[project_name]
+        selected = self.scms[project_name]
+        if isinstance(selected, GitLab):
+            canonical = selected.canonical_repo
+            for name, other in self.config.projects.items():
+                if name == project_name or other.scm != "gitlab" or other.gitlab_api_url != selected.api_url:
+                    continue
+                if name not in self.scms:
+                    self.scms[name] = GitLab(other.repo, other.token_env, other.gitlab_api_url,
+                                            self.publisher_env, self.agent_env)
+                if self.scms[name].canonical_repo == canonical:
+                    raise StageBlocked("GitLab project resolves to multiple configured mappings",
+                                       "RepoMappingMissing")
+        return selected
+
+    def issue_identity(self, project_name, number):
+        project = self.config.projects[project_name]
+        repo = self.scm(project_name).canonical_repo if project.scm == "gitlab" else project.repo
+        return f"{project.scm}:{repo}#{number}"
 
     def run_job(self, project_name: str, job_id: str, task: str) -> list[StageRow]:
         """Seed (idempotently) and run the job; completed stages are skipped."""

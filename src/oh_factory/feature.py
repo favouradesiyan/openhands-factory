@@ -68,7 +68,9 @@ class FeatureFactory:
 
     def _mapped(self, repo, provider=None):
         matches = [(name, p) for name, p in self.c.config.projects.items()
-                   if p.scm and p.repo == repo and (provider is None or p.scm == provider)]
+                   if p.scm and (provider is None or p.scm == provider) and
+                   (p.repo == repo or (p.scm == "gitlab" and repo.startswith("https://")
+                                      and self.c.scm(name).canonical_repo == repo))]
         if len(matches) != 1:
             raise StageBlocked(f"repository needs exactly one project mapping: {repo}", "RepoMappingMissing")
         return matches[0]
@@ -85,7 +87,10 @@ class FeatureFactory:
         tasks = data["tasks"]
         self._project(data["spec"]["project"])
         for task in tasks.values():
-            name, p = self._mapped(task["repo"])
+            if task.get("identity"):
+                name, p, _ = self._reference(task["identity"])
+            else:
+                name, p = self._mapped(task["repo"])
             if name != task["project"] or p.base_branch != task["base"]:
                 raise StageBlocked("feature repository mapping or base changed", "SourceMismatch")
             for dep in task["deps"]:
@@ -145,14 +150,14 @@ class FeatureFactory:
                     name, p = self._mapped(child["repo"])
                     task.update(project=name, base=p.base_branch)
                     if child["issue"]:
-                        task["identity"] = identity(p, child["issue"])
+                        task["identity"] = self.c.issue_identity(name, child["issue"])
                         issue = self.c.scm(name).get_issue(child["issue"])
                         task["snapshot"] = issue_snapshot(issue)
-                        task["deps"] += [identity(p, n) for n in dependency_numbers(issue.body)]
+                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(issue.body)]
                     else:
                         if not child["title"].strip() or not child["body"].strip():
                             raise StageBlocked("new tasks require a title and acceptance criteria body", "InvalidSpec")
-                        task["deps"] += [identity(p, n) for n in dependency_numbers(child["body"])]
+                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(child["body"])]
                 except StageBlocked as exc:
                     # Enroll every resolvable child even when a sibling is invalid.
                     invalid = invalid or exc
@@ -224,7 +229,7 @@ class FeatureFactory:
             body += "\nDependencies (manifest): " + ", ".join(task["deps"])
             issue = self._create(data, key, task["project"], task["title"], body)
             lease.check()
-            task.update(issue=issue.number, identity=identity(self._project(task["project"]), issue.number),
+            task.update(issue=issue.number, identity=self.c.issue_identity(task["project"], issue.number),
                         snapshot=issue_snapshot(issue))
             self.store.save_feature(data["feature_id"], data)
 

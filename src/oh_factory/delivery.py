@@ -75,18 +75,18 @@ class Delivery:
         return issue.open and self.project.ready_label in issue.labels
 
     def _admit(self, issue):
-        from .feature import FeatureFactory, identity
+        from .feature import FeatureFactory
         from .dependencies import dependency_numbers
         if not self._eligible(issue):
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
         factory = FeatureFactory(self.c)
-        member = self.store.feature_member(identity(self.project, issue.number))
+        member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
         if member:
             return factory.admit(*member, issue)
         if "<!-- oh-factory feature-task:" in issue.body:
             raise StageBlocked("feature issue awaits durable membership reconciliation", "FeatureUnregistered")
         for number in dependency_numbers(issue.body):
-            if not factory._merged(identity(self.project, number)):
+            if not factory._merged(self.c.issue_identity(self.name, number)):
                 raise StageBlocked("prerequisite has not merged into configured base", "DependencyPending")
         return None
 

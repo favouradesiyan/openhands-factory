@@ -122,6 +122,10 @@ query or fragment. Install `git`; `gh` is unnecessary for GitLab. The publisher
 requires `api` scope and Developer access, with permission to push the bot branch.
 All configured publisher variables, standard `GITLAB_TOKEN`/`GL_TOKEN` variables,
 and aliases of publisher values are stripped from agents and checks.
+GitLab issue identities use the normalized instance API root and resolved project
+ID, so switching between a numeric ID and path preserves feature membership.
+Multiple configured aliases resolving to the same project are rejected before
+delivery; each configured mapping on that instance must be readable.
 
 The project API's HTTPS clone URL must use the configured instance origin
 (scheme, host and port). Other clone hosts and credential-bearing URLs block

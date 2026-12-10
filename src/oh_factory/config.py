@@ -10,7 +10,7 @@ import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -123,7 +123,10 @@ def validate_gitlab_api_url(value: str) -> str:
         valid = False
     if not valid:
         raise ValueError(message)
-    return value.rstrip("/")
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    if url.port and url.port != 443:
+        host += f":{url.port}"
+    return urlunsplit(("https", host, url.path.rstrip("/"), "", ""))
 
 class FeaturePolicy(_Model):
     tracker_writes: bool = False

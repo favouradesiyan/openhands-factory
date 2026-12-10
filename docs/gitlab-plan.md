@@ -59,3 +59,10 @@ bounded adapter read (three retries, 0.5 seconds apart) when GitLab has not
 populated a returned MR SHA. Use it for publication and restart reconciliation;
 keep exact-SHA and draft ownership validation after the read. Cover eventual
 readiness, exhaustion, an actual changed SHA, and ownership changes with fixtures.
+
+The integration review reproduced a feature-admission bypass through numeric/path
+aliases. Reuse the existing cached project metadata to identify GitLab issues by
+normalized instance API root and project ID. Resolve canonical graph references
+through the coordinator, and reject duplicate resolved mappings before delivery.
+Tests cover both aliases, membership after a restart/configured-alias change, and
+distinct instances with the same project ID. No new API client or tracker is added.

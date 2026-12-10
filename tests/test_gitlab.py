@@ -396,6 +396,7 @@ def test_delivery_constructs_gitlab_adapter(delivery, monkeypatch):
     cfg.projects["demo"].scm = "gitlab"
     monkeypatch.setenv("PUBLISHER_SECRET", "sentinel")
     c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    monkeypatch.setattr(GitLab, "_project", lambda self: PROJECT)
     assert isinstance(Delivery(c, "demo").scm, GitLab)
     assert c.scm("demo") is Delivery(c, "demo").scm
     assert "sentinel" not in c.agent_env.values()
@@ -463,6 +464,7 @@ def test_gitlab_mixed_sdk_acp_and_internal_api_isolates_publisher(delivery, monk
         return ApiExecutor(name, profile, env=env, conversation_factory=conversation)
     c = Coordinator(cfg, store, factory, skip_preflight=True)
     adapter = GitLab("owner/repo", "PUBLISHER_SECRET", API, c.publisher_env, c.agent_env)
+    adapter._project_data = PROJECT
     monkeypatch.setattr(adapter, "checkout", local.checkout)
     monkeypatch.setattr(adapter, "_api", lambda *a, **kw: issue_json())
     result = c.submit("demo", 3, adapter)
@@ -500,3 +502,67 @@ def test_direct_adapter_rejects_invalid_api_root_without_credentials(url):
     with pytest.raises(StageBlocked, match="credential-free HTTPS") as exc:
         GitLab(REPO, "TOKEN", url, env={})
     assert exc.value.code == "SCMConfigInvalid" and "sentinel" not in str(exc.value)
+
+
+@pytest.mark.parametrize('selected', ['numeric', 'path'])
+def test_duplicate_resolved_gitlab_aliases_block_admission(tmp_path, monkeypatch, selected):
+    from oh_factory.delivery import Delivery
+    cfg = load_config(Path(__file__).parents[1] / 'examples/gitlab.toml')
+    project = cfg.projects.pop('sandbox')
+    project.gitlab_api_url = API
+    cfg.projects['numeric'] = project.model_copy(deep=True, update={'repo': '42'})
+    cfg.projects['path'] = project.model_copy(deep=True, update={'repo': REPO})
+    monkeypatch.setattr(GitLab, '_project', lambda self: PROJECT)
+    store = StateStore(tmp_path / 'state.db')
+    try:
+        c = Coordinator(cfg, store, env={project.token_env: 'fixture-only'})
+        with pytest.raises(StageBlocked) as exc:
+            Delivery(c, selected)
+        assert exc.value.code == 'RepoMappingMissing'
+    finally:
+        store.close()
+
+
+def test_gitlab_feature_membership_survives_configured_alias_change(tmp_path, monkeypatch):
+    from oh_factory.delivery import Delivery
+    from oh_factory.feature import FeatureFactory
+    cfg = load_config(Path(__file__).parents[1] / 'examples/gitlab.toml')
+    project = cfg.projects.pop('sandbox')
+    project.repo, project.gitlab_api_url = '42', API
+    project.feature.approval = 'approved-spec'
+    cfg.projects['demo'] = project
+    monkeypatch.setattr(GitLab, '_project', lambda self: PROJECT)
+    monkeypatch.setattr(GitLab, 'get_issue', lambda self, number: self._issue(issue_json()))
+    db = tmp_path / 'state.db'
+    store = StateStore(db)
+    c = Coordinator(cfg, store, env={project.token_env: 'fixture-only'})
+    imported = FeatureFactory(c).import_spec('f', {'project': 'demo', 'approved': False,
+                                                'tasks': [{'key': 'a', 'repo': '42', 'issue': 3}]})
+    assert imported['tasks']['a']['identity'] == f'gitlab:{API}/projects/42#3'
+    store.close()
+    project.repo = REPO
+    store = StateStore(db)
+    try:
+        restarted = Coordinator(cfg, store, env={project.token_env: 'fixture-only'})
+        with pytest.raises(StageBlocked) as exc:
+            Delivery(restarted, 'demo')._admit(GitLab._issue(issue_json()))
+        assert exc.value.code == 'ApprovalRequired'
+    finally:
+        store.close()
+
+
+def test_gitlab_identities_include_normalized_instance(tmp_path, monkeypatch):
+    cfg = load_config(Path(__file__).parents[1] / 'examples/gitlab.toml')
+    project = cfg.projects.pop('sandbox')
+    project.repo = '42'
+    cfg.projects['a'] = project.model_copy(deep=True, update={'gitlab_api_url': 'https://ONE.example:443/api/v4'})
+    cfg.projects['b'] = project.model_copy(deep=True, update={'gitlab_api_url': 'https://two.example/api/v4'})
+    cfg = FactoryConfig.model_validate(cfg.model_dump())
+    monkeypatch.setattr(GitLab, '_project', lambda self: PROJECT)
+    store = StateStore(tmp_path / 'state.db')
+    try:
+        c = Coordinator(cfg, store, env={project.token_env: 'fixture-only'})
+        assert c.issue_identity('a', 3) == 'gitlab:https://one.example/api/v4/projects/42#3'
+        assert c.issue_identity('b', 3) == 'gitlab:https://two.example/api/v4/projects/42#3'
+    finally:
+        store.close()

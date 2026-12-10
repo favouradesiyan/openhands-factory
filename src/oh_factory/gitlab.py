@@ -68,6 +68,10 @@ class GitLab(GitRemote):
         return self._project_data
 
     @property
+    def canonical_repo(self):
+        return f"{self.api_url}/projects/{self._project()['id']}"
+
+    @property
     def remote(self):
         url = self._project()["http_url_to_repo"]
         try:
