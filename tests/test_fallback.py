@@ -351,3 +351,67 @@ def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
     assert row.configured_model == "requested-model" and row.model is None
     assert store.contributing_models("j", "review") == [None]
     assert store.delivery("j") == {"repair_limit": 2, "repairs": ["receipt"]}
+
+
+def test_expired_lease_cannot_checkpoint_acp_identity(tmp_path, monkeypatch, acp_log):
+    from oh_factory.executors import VerifiedACPAgent
+    from oh_factory.lease import Lease
+
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    store.seed_job("j", "demo", "task", [
+        {"stage": "implement", "role": "implement", "profile": "primary", "model": "primary-model"}])
+    assert store.claim("j", "owner", 60)
+    lease = Lease(store, "j", "owner", 60)
+    original = VerifiedACPAgent.step
+
+    def expire_before_step(agent, *args, **kwargs):
+        with store.db:
+            store.db.execute("UPDATE leases SET expires=0 WHERE job_id='j'")
+        return original(agent, *args, **kwargs)
+
+    monkeypatch.setattr(VerifiedACPAgent, "step", expire_before_step)
+    with pytest.raises(StageBlocked) as failure:
+        Coordinator(cfg, store, skip_preflight=True).execute_stage(
+            "demo", "j", "implement", "task", tmp_path, lease=lease)
+    assert failure.value.code == "LeaseLost"
+    assert store.stages("j")[0].model is None
+    assert store.stages("j")[0].models is None
+    assert not any(e.get("method") == "session/prompt" for e in acp_log())
+    store.close()
+
+
+@pytest.mark.parametrize("all_completed", [False, True])
+def test_resume_revalidates_legacy_required_reviews(tmp_path, all_completed):
+    import sqlite3
+    from oh_factory.state import SCHEMA
+
+    cfg = FactoryConfig.model_validate({
+        "state_db": str(tmp_path / "legacy.db"),
+        "profiles": {name: {"kind": "acp", "provider": "codex", "model": name}
+                     for name in ("author", "reviewer")},
+        "projects": {"demo": {"workspace": str(tmp_path),
+            "roles": {"planner": "author", "plan_reviewer": "reviewer", "implementer": "author"},
+            "stages": [{"name": role, "role": role, "prompt": "{task}"}
+                       for role in ("planner", "plan_reviewer", "implementer")]}}})
+    db = sqlite3.connect(cfg.state_db)
+    db.executescript(SCHEMA)
+    db.execute("INSERT INTO jobs VALUES ('j','demo','task',0)")
+    for seq, role in enumerate(("planner", "plan_reviewer", "implementer")):
+        profile = "reviewer" if role == "plan_reviewer" else "author"
+        status = "pending" if role == "implementer" and not all_completed else "completed"
+        db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,output,updated_at)"
+                   " VALUES (?,?,?,?,?,?,?,?,?)",
+                   ("j", role, seq, role, profile, profile, status, "VERDICT: APPROVE", 0))
+    db.commit()
+    db.close()
+    store = StateStore(cfg.state_db)
+
+    def no_agent(*args):
+        pytest.fail("Unverified cached reviews must block before new agent work")
+
+    rows = Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")
+    review = next(r for r in rows if r.stage == "plan_reviewer")
+    assert review.status == "blocked" and review.error_code == "ModelIdentityMissing"
+    assert store.db.execute("SELECT status FROM runs WHERE job_id='j'").fetchone()[0] == "blocked"
+    store.close()

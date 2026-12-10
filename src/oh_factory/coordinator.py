@@ -135,29 +135,31 @@ class Coordinator:
                 f"use a new job id or the original task text"
             )
         rows = self.store.stages(job_id)
-        if rows and all(r.status == "completed" for r in rows):
-            self.store.finish_run(job_id, "completed")
-            return rows
-        self.store.begin_run(job_id, project_name)
+        if not rows or not all(r.status == "completed" for r in rows):
+            self.store.begin_run(job_id, project_name)
         workspace = Path(project.workspace).expanduser().resolve()
         rows = {r.stage: r for r in self.store.stages(job_id)}
         previous: StageRow | None = None
         for stage in project.stages:
             row = rows[stage.name]
-            if row.status == "completed":
-                previous = row
-                continue
             try:
+                peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
+                             "review": "implement"}.get(stage.role)
+                peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
+                authors = self.store.contributing_models(job_id, peers[-1].stage) if peers else None
+                if row.status == "completed":
+                    if peer_role:
+                        self.execute_stage(project_name, job_id, stage.name, "", workspace,
+                                           independent_from=authors, require_independent=True)
+                    previous = row
+                    continue
                 prompt = render(
                     stage.prompt, task=task,
                     previous_stage=previous.stage if previous else "",
                     previous_output=(previous.output or "") if previous else "",
                 )
-                peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
-                             "review": "implement"}.get(stage.role)
-                peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
                 self.execute_stage(project_name, job_id, stage.name, prompt, workspace,
-                    independent_from=self.store.contributing_models(job_id, peers[-1].stage) if peers else None,
+                    independent_from=authors,
                     require_independent=bool(peer_role))
             except StageBlocked as exc:
                 self.store.block(job_id, stage.name, exc.code, str(exc))
@@ -240,7 +242,11 @@ class Coordinator:
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
                     if isinstance(executor, AcpExecutor):
-                        executor.on_metadata = lambda data: self.store.stage_metadata(job_id, stage, data)
+                        def checkpoint_metadata(data):
+                            if lease:
+                                lease.check()
+                            self.store.stage_metadata(job_id, stage, data)
+                        executor.on_metadata = checkpoint_metadata
                     if isinstance(executor, ApiExecutor):
                         executor.fallback_profiles = {n: self.config.profiles[n] for n in chain[chain.index(name) + 1:]
                             if not require_independent or not conflicts(self.config.profiles[n].model, forbidden, api=True)}
