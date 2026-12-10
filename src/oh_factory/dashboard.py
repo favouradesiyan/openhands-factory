@@ -7,23 +7,25 @@ import ipaddress
 import json
 import math
 import os
+import re
 import socket
 import sqlite3
 import subprocess
 import sys
 import time
 import uuid
+from collections import defaultdict
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.io import LocalFileStore
 
 from .auth import check_profile
 from .errors import ConfigError, StageBlocked
-from .redaction import RedactionCache, Redactor
+from .redaction import MAX_TEXT, OMITTED, RedactionCache, Redactor
 
 
 class BoundedLogStore(LocalFileStore):
@@ -46,6 +48,123 @@ def run_key(job_id):
 
 def stage_key(job_id, stage):
     return hashlib.sha256(json.dumps([job_id, stage]).encode()).hexdigest()
+
+
+def timestamp(value):
+    return value if type(value) in (int, float) and abs(value) <= 8.64e12 else None
+
+
+def duration(start, end):
+    if start is None or end is None:
+        return None
+    difference = end - start
+    return max(0, difference) if math.isfinite(difference) else None
+
+
+def json_finite(value):
+    if isinstance(value, dict):
+        return {k: json_finite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [json_finite(v) for v in value]
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def clean_times(row, *fields):
+    for field in fields:
+        if field in row and row[field] not in ('[REDACTED]', OMITTED):
+            row[field] = timestamp(row[field])
+
+
+def navigation_forms(value):
+    if not isinstance(value, str) or not 0 < len(value) <= MAX_TEXT:
+        return ()
+    if re.search(r'%(?![0-9a-fA-F]{2})', value):
+        return ()
+    try:
+        decoded = unquote(value, errors='strict')
+    except UnicodeError:
+        return ()
+    if re.search(r'%[0-9a-fA-F]{2}', decoded) or any(
+        re.search(r'[\x00-\x1f\x7f\ud800-\udfff\\]|\[REDACTED\]|\[Content omitted:', form)
+        for form in (value, decoded)
+    ):
+        return ()
+    return (value,) if decoded == value else (value, decoded)
+
+
+def scm_url(value):
+    forms = navigation_forms(value)
+    if not forms or re.search(r'\s|[?#]', value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (url.scheme not in ('http', 'https') or not url.hostname
+                or not re.fullmatch(r'(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]+)?', url.netloc)
+                or url.port == 0):
+            return None
+    except ValueError:
+        return None
+    if re.search(r'%2f', url.path, re.I) or any(
+        part in ('.', '..') for part in unquote(url.path).split('/')
+    ):
+        return None
+    return url
+
+
+def branch_candidate(delivery, draft, issue):
+    repo = delivery.get('repo')
+    branch = delivery.get('branch')
+    if not draft or not navigation_forms(repo) or not navigation_forms(branch):
+        return None, ()
+    github = draft.hostname == 'github.com'
+    if github:
+        match = re.fullmatch(r'/([^/]+/[^/]+)/pull/[0-9]+/?', draft.path)
+        if (draft.scheme != 'https' or draft.port not in (None, 443)
+                or not match or unquote(match[1]).casefold() != unquote(repo).casefold()):
+            return None, ()
+        project = f'https://github.com/{repo}'
+        tree = '/tree/'
+    else:
+        match = re.fullmatch(r'(/.+)/-/merge_requests/[0-9]+/?', draft.path)
+        if not match or (not repo.isdecimal() and not unquote(match[1]).endswith('/' + unquote(repo))):
+            return None, ()
+        project = f'{draft.scheme}://{draft.netloc}{match[1]}'
+        tree = '/-/tree/'
+    if issue and (issue_project := re.fullmatch(r'(/.+?)/(?:-/)?issues/[0-9]+/?', issue.path)):
+        project_url = urlsplit(project)
+        source_path, draft_path = unquote(issue_project[1]), unquote(project_url.path)
+        if github:
+            source_path, draft_path = source_path.casefold(), draft_path.casefold()
+        if issue.netloc.lower() != draft.netloc.lower() or source_path != draft_path:
+            return None, ()
+    url = project + tree + quote(branch, safe='/')
+    return (url, (repo, project)) if scm_url(url) else (None, ())
+
+
+def clean_link(redactor, value):
+    forms = navigation_forms(value)
+    for form in forms:
+        omissions = redactor.omissions
+        if redactor.clean(form) != form or redactor.omissions != omissions:
+            return None
+    return value if forms else None
+
+
+def clean_branch(redactor, value):
+    if value is None:
+        return None
+    forms = navigation_forms(value)
+    if not forms:
+        return OMITTED
+    display = value
+    for form in forms:
+        omissions = redactor.omissions
+        cleaned = redactor.clean(form)
+        if redactor.omissions != omissions:
+            return OMITTED
+        if cleaned != form:
+            display = cleaned if len(forms) == 1 else '[REDACTED]'
+    return display
 
 
 class Dashboard:
@@ -75,13 +194,13 @@ class Dashboard:
         return expected
 
     def _activity(self, stage):
-        latest = stage["updated_at"]
+        candidates = [stage.get('updated_at')]
         if stage["status"] == "running" and (path := self._log_dir(stage)):
-            latest = max([latest] + [p.stat().st_mtime for p in path.glob('*.json') if p.is_file()])
-        return latest
+            candidates.extend(p.stat().st_mtime for p in path.glob('*.json') if p.is_file())
+        return max((t for v in candidates if (t := timestamp(v)) is not None), default=None)
 
     def snapshot(self, job_id=None):
-        now = time.time()
+        now = timestamp(time.time())
         # A new read transaction on every refresh; never initialize/migrate via StateStore.
         with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
@@ -98,9 +217,14 @@ class Dashboard:
             records = {r['job_id']: r for r in rows('runs')}
             deliveries = {r['job_id']: json.loads(r['data']) for r in rows('deliveries')}
             stages = rows('stages')
-            attempts = rows('attempts') if job_id is not None else []
+            attempts = defaultdict(list)
+            if job_id is not None and 'attempts' in tables:
+                for row in db.execute('SELECT rowid, * FROM attempts ORDER BY rowid'):
+                    attempt = dict(row)
+                    rowid = attempt.pop('rowid')
+                    attempts[attempt['job_id'], attempt['stage']].append((rowid, attempt))
             events = rows('stage_events') if job_id is not None else []
-        runs = []
+        runs, navigation = [], []
         for jid in sorted(jobs.keys() | records.keys() | deliveries.keys()):
             if job_id is not None and jid != job_id and run_key(jid) != job_id:
                 continue
@@ -118,34 +242,42 @@ class Dashboard:
             # Delivery completion includes checks and publication, not just agent stages.
             if delivery and status == 'pending':
                 status = 'running'
-            updated = max([record.get('updated_at', 0), delivery.get('updated_at', 0),
-                           job.get('created_at', 0)] + [self._activity(r) for r in parts])
-            started = record.get('created_at') or job.get('created_at') or delivery.get('created_at')
-            finished = record.get('finished_at') or (updated if status in
-                       ('completed', 'published', 'dry-run', 'blocked') else None)
-            if status == 'running' and now - updated >= self.stale_after:
+            activity = [record.get('updated_at'), delivery.get('updated_at'), job.get('created_at')]
+            activity.extend(self._activity(r) for r in parts)
+            updated = max((t for v in activity if (t := timestamp(v)) is not None), default=None)
+            started = next((r['created_at'] for r in (record, job, delivery)
+                            if r.get('created_at') is not None), None)
+            end = record.get('finished_at')
+            finished = timestamp(end) if end is not None else (
+                updated if status in ('completed', 'published', 'dry-run', 'blocked') else now)
+            inactive = duration(updated, now)
+            if status == 'running' and inactive is not None and inactive >= self.stale_after:
                 status = 'stale'
-            branch_url = None
-            if delivery.get('repo') and delivery.get('branch'):
-                branch = quote(delivery['branch'], safe='/')
-                source = delivery.get('issue') or ''
-                branch_url = (source.split('/-/', 1)[0] + '/-/tree/' + branch if '/-/' in source else
-                              f"https://github.com/{delivery['repo']}/tree/{branch}")
+
+            record_issue = record.get('source_kind') == 'issue'
+            kind = 'issue' if delivery or record_issue else (
+                'brief' if record.get('source_kind') == 'manual' else 'unknown')
+            source = delivery.get('issue') or (record.get('source_ref') if record_issue else None)
+            source_url = scm_url(source)
+            delivery_draft = delivery.get('draft_url')
+            draft = delivery_draft or record.get('draft_url')
+            draft_url = scm_url(draft)
+            branch = delivery.get('branch') or record.get('branch')
+            branch_url, components = branch_candidate(
+                delivery, draft_url if delivery_draft else None, source_url)
+            navigation.append((kind, source if source_url else None,
+                               draft if draft_url else None, branch, branch_url, components))
+
             run = {
                 'job_id': jid, 'project': record.get('project') or job.get('project') or jid.split(':')[0],
-                'source': {'kind': 'issue' if delivery else record.get('source_kind', 'brief'),
-                           'ref': delivery.get('issue') or record.get('source_ref'),
-                           'parent': record.get('parent')},
-                'branch': delivery.get('branch') or record.get('branch'),
-                'branch_url': branch_url,
-                'draft_url': delivery.get('draft_url') or record.get('draft_url'),
+                'source': {'parent': record.get('parent')},
                 'status': status,
                 'current_stage': (record.get('current_stage') or delivery.get('phase') if delivery_running
                                   and all(r['status'] == 'completed' for r in parts) else
                                   active['stage'] if active else record.get('current_stage')),
                 'started_at': started, 'updated_at': updated, 'last_activity': updated,
-                'elapsed_seconds': max(0, (finished or now) - started) if started else None,
-                'inactive_seconds': max(0, now - updated),
+                'elapsed_seconds': duration(timestamp(started), finished),
+                'inactive_seconds': inactive,
                 'error_code': (None if delivery_running else delivery.get('error_code') if delivery else record.get('error_code') or
                                (active.get('error_code') if active else None)),
                 'error': (None if delivery_running else delivery.get('error') if delivery else record.get('error') or
@@ -157,9 +289,10 @@ class Dashboard:
                 for part in parts:
                     part.pop('log_path', None)  # filesystem paths are not an API contract
                     part['tokens'] = json.loads(part['tokens']) if part.get('tokens') else None
-                    start, end = part.get('started_at'), part.get('finished_at')
-                    part['duration_seconds'] = max(0, (end or now) - start) if start else None
-                    part['attempt_history'] = [r for r in attempts if r['job_id'] == jid and r['stage'] == part['stage']]
+                    end = part.get('finished_at')
+                    part['duration_seconds'] = duration(
+                        timestamp(part.get('started_at')), now if end is None else timestamp(end))
+                    part['attempt_history'] = [row for _, row in attempts[jid, part['stage']]]
                     part['events'] = []
                     for event in events:
                         if event['job_id'] == jid and event['stage'] == part['stage']:
@@ -170,12 +303,54 @@ class Dashboard:
                             part['events'].append(item)
             runs.append(run)
         result = redactor.clean(runs, redact_keys=False)
+        if not isinstance(result, list):
+            return []
+        for cleaned, candidates in zip(result, navigation):
+            if not isinstance(cleaned, dict):
+                continue
+            # Existing evidence spends the response budget before any navigation check.
+            kind, source, draft, branch, branch_url, components = candidates
+            parent = cleaned['source']
+            cleaned['source'] = {
+                'kind': kind,
+                'ref': clean_link(redactor, source),
+                'parent': parent['parent'] if isinstance(parent, dict) else parent,
+            }
+            cleaned['draft_url'] = clean_link(redactor, draft)
+            cleaned['branch'] = clean_branch(redactor, branch)
+            cleaned['branch_url'] = (
+                clean_link(redactor, branch_url)
+                if cleaned['draft_url'] and branch_url and cleaned['branch'] == branch
+                and all(clean_link(redactor, component) for component in components)
+                else None
+            )
+
         for original, cleaned in zip(runs, result):
+            if not isinstance(cleaned, dict):
+                continue
             # Opaque navigation handles keep redacted display identifiers usable.
             cleaned['run_key'] = run_key(original['job_id'])
+            clean_times(cleaned, 'started_at', 'updated_at', 'last_activity')
+            if not isinstance(cleaned.get('stages'), list):
+                continue
             for part, clean_part in zip(original.get('stages', []), cleaned.get('stages', [])):
-                clean_part['stage_key'] = stage_key(original['job_id'], part['stage'])
-        return result
+                if not isinstance(clean_part, dict):
+                    continue
+                key = clean_part['stage_key'] = stage_key(original['job_id'], part['stage'])
+                clean_times(clean_part, 'started_at', 'finished_at', 'updated_at')
+                history = clean_part['attempt_history']
+                if isinstance(history, list):
+                    for (rowid, _), row in zip(attempts[original['job_id'], part['stage']], history):
+                        if isinstance(row, dict):
+                            row['attempt_key'] = hashlib.sha256(f'{key}:{rowid}'.encode()).hexdigest()
+                            clean_times(row, 'at')
+                if isinstance(clean_part['events'], list):
+                    for event in clean_part['events']:
+                        if isinstance(event, dict):
+                            clean_times(event, 'at')
+                            if isinstance(event['data'], dict):
+                                clean_times(event['data'], 'started_at', 'finished_at')
+        return json_finite([run for run in result if isinstance(run, dict)])
 
     def tail(self, job_id, stage):
         with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
@@ -274,8 +449,8 @@ def make_server(dashboard, host='127.0.0.1', port=8080, allow_remote=False, noti
         def send_error(self, code, message=None, explain=None):
             self.reply(code, {'error': 'Request rejected'})
 
-        def reply(self, code, data, content_type='application/json; charset=utf-8'):
-            body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        def reply(self, code, data, content_type='application/json; charset=utf-8', *, allow_nan=True):
+            body = data if isinstance(data, bytes) else json.dumps(data, allow_nan=allow_nan).encode()
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(body)))
@@ -311,7 +486,8 @@ def make_server(dashboard, host='127.0.0.1', port=8080, allow_remote=False, noti
                     data = dashboard.agents()
                 else:
                     data = None
-                self.reply(200 if data is not None else 404, data if data is not None else {'error': 'Not found'})
+                self.reply(200 if data is not None else 404, data if data is not None else {'error': 'Not found'},
+                           allow_nan=url.path not in ('/api/run', '/api/runs'))
             except (OSError, sqlite3.Error, ValueError):
                 self.reply(503, {'error': 'State temporarily unavailable'})
 
