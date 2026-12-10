@@ -13,6 +13,8 @@ from typing import Protocol
 from urllib.parse import urlencode
 
 from .errors import StageBlocked
+from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
+from ._vendor.feedback_checks import DeliveryWatchdog, ReviewChecks
 
 
 @dataclass(frozen=True)
@@ -85,6 +87,7 @@ class SCM(Protocol):
     def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str) -> Draft: ...
     def find_issue(self, marker: str) -> Issue | None: ...
     def create_issue(self, title: str, body: str) -> Issue: ...
+    def feedback(self, draft: Draft, bots: dict[str, int]) -> FeedbackSnapshot: ...
 
 
 def git(workspace: Path, *args: str, env=None) -> str:
@@ -143,20 +146,44 @@ class GitHub(GitRemote):
         self.env["GH_PROMPT_DISABLED"] = "1"
         self.remote = f"https://github.com/{repo}.git"
 
-    def _api(self, path, method="GET", data=None, pages=False):
+    def _api(self, path, method="GET", data=None, pages=False, raw=False):
         command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
         if pages:
             command += ["--paginate", "--slurp"]
         if data is not None:
             command += ["--input", "-"]
         try:
-            result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
-                                    text=True, capture_output=True, env=self.env, timeout=120)
+            # Raw job logs may be large; spool gh output instead of retaining it in memory.
+            with tempfile.TemporaryFile() as output:
+                result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
+                                        text=True, stdout=output if raw else subprocess.PIPE,
+                                        stderr=subprocess.PIPE, env=self.env, timeout=120)
+                if raw and result.returncode == 0:
+                    size = output.tell()
+                    output.seek(max(0, size - DIAGNOSTIC_LIMIT - 1))
+                    return diagnostic_text(output.read().decode("utf-8", errors="replace"), self.token,
+                                           truncated=size > DIAGNOSTIC_LIMIT)
         except (OSError, subprocess.TimeoutExpired):
             raise StageBlocked("GitHub request could not run; check gh and connectivity", "SCMFailed") from None
         if result.returncode:
             raise StageBlocked(f"GitHub {method} failed (exit {result.returncode})", "SCMFailed")
         return json.loads(result.stdout)
+
+    def _workflow_diagnostics(self, run, draft):
+        attempt = run.get("run_attempt", 1)
+        pages = self._api(f"repos/{self.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100",
+                          pages=True)
+        failed = sorted((j for page in pages for j in page["jobs"]
+                         if j.get("run_id") == run["id"] and j.get("head_sha") == draft.sha
+                         and j.get("run_attempt") == attempt and j.get("status") == "completed"
+                         and j.get("conclusion") in ("failure", "timed_out", "startup_failure")),
+                        key=lambda j: j["id"])
+        diagnostics = []
+        for job in failed[:10]:
+            details = {k: job.get(k) for k in ("id", "name", "conclusion", "html_url")}
+            details["log"] = self._api(f"repos/{self.repo}/actions/jobs/{job['id']}/logs", raw=True)
+            diagnostics.append(details)
+        return {"jobs": diagnostics, "jobs_truncated": len(failed) > 10}
 
     @staticmethod
     def _issue(data):
@@ -215,6 +242,87 @@ class GitHub(GitRemote):
         refs = self._api(f"repos/{self.repo}/git/matching-refs/{quote('heads/' + branch, safe='/')}")
         matches = [r["object"]["sha"] for r in refs if r["ref"] == f"refs/heads/{branch}"]
         return matches[0] if matches else None
+
+    def feedback(self, draft, bots):
+        """Read provider records, never infer identity or commit from comment text."""
+        prefix = f"repos/{self.repo}"
+        findings = []
+        if bots:
+            for resource in ("reviews", "comments"):
+                pages = self._api(f"{prefix}/pulls/{draft.number}/{resource}?per_page=100", pages=True)
+                records = [r for page in pages for r in page]
+                if resource == "reviews":
+                    latest = {}
+                    for record in sorted(records, key=lambda r: r["id"]):
+                        if record.get("commit_id") == draft.sha:
+                            latest[(record.get("user") or {}).get("id")] = record
+                    records = list(latest.values())
+                for record in records:
+                    actor = record.get("user") or {}
+                    if (not bot_matches(actor, bots) or record.get("commit_id") != draft.sha
+                            or record.get("state", "COMMENTED") not in ("COMMENTED", "CHANGES_REQUESTED")
+                            or record.get("original_commit_id", draft.sha) != draft.sha):
+                        continue
+                    findings.append(Finding(self.repo, draft.number, draft.sha, "pr-agent",
+                        f"{resource}:{record['id']}", record.get("body") or "", actor["login"], actor["id"], True))
+
+        # Inject the existing transport into the pinned watchdog's read-only CI gate.
+        workflows = []
+        def gh(method, path):
+            result = self._api(prefix + path)
+            workflows.extend(result["workflow_runs"])
+            return result
+        watchdog = DeliveryWatchdog()
+        watchdog.gh, watchdog.config = gh, {}
+        passed = watchdog.ci_passed(draft.sha)
+        pages = self._api(f"{prefix}/commits/{draft.sha}/check-runs?per_page=100&filter=all", pages=True)
+        checks = [r for page in pages for r in page["check_runs"]]
+        selector = ReviewChecks()
+        current_checks = selector._latest_check_runs(draft.sha, checks)
+        # Watchdog groups triggers independently: a green push cannot hide a red PR run.
+        current_workflows = selector._latest_by_group(workflows, draft.sha,
+            selector._workflow_run_order,
+            lambda run: (run.get("workflow_id"), run.get("event"), run.get("head_branch")))
+        known_suites = {r.get("check_suite_id") for r in workflows if r.get("head_sha") == draft.sha}
+        completed_suites = {r.get("check_suite_id") for r in current_workflows if r.get("status") == "completed"}
+        stale_suites = (known_suites - completed_suites) - {None}
+        # A queued workflow rerun may not have created replacement check runs yet.
+        current_checks = [r for r in current_checks
+                          if (r.get("check_suite") or {}).get("id") not in stale_suites]
+        reporters = current_checks + current_workflows
+        classification, _ = selector._classify_runs(reporters)
+        for run in reporters:
+            if run.get("status") != "completed" or run.get("conclusion") not in (
+                    "failure", "timed_out", "startup_failure"):
+                continue
+            is_check = "app" in run
+            if is_check:
+                app = run.get("app") or {}
+                if not app.get("id"):
+                    continue
+                actor, actor_id = app.get("slug") or "check-app", app["id"]
+                source = "github-check"
+            else:
+                if (run.get("repository", {}).get("full_name") != self.repo
+                        or run.get("head_repository", {}).get("full_name") != self.repo
+                        or run.get("head_branch") != draft.branch):
+                    continue
+                actor, actor_id = "github-actions", run.get("workflow_id", 0)
+                source = "github-workflow"
+            body = {k: run.get(k) for k in ("name", "conclusion", "html_url", "run_attempt")}
+            if is_check:
+                annotations = self._api(f"{prefix}/check-runs/{run['id']}/annotations?per_page=100")
+                body.update(output=diagnostic_text(json.dumps(run.get("output"), sort_keys=True), self.token),
+                            annotations=diagnostic_text(json.dumps(annotations, sort_keys=True), self.token),
+                            annotations_truncated=len(annotations) == 100)
+            else:
+                body.update(self._workflow_diagnostics(run, draft))
+            findings.append(Finding(self.repo, draft.number, draft.sha, source,
+                f"{run['id']}:{run.get('run_attempt', 1)}", json.dumps(body, sort_keys=True).replace(self.token, "[REDACTED]"),
+                actor, actor_id, True))
+        ci = ("passed" if passed and reporters and classification == "green" else
+              "failed" if classification == "blocked" else "pending")
+        return FeedbackSnapshot(draft.sha, tuple(findings), ci)
 
     def publish(self, issue, base, branch, sha, body):
         existing = self.find_draft(branch)

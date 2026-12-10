@@ -76,6 +76,37 @@ def test_upstream_transport_url_encoding_pagination_and_credentials(gitlab, monk
     assert "GITLAB_TOKEN" not in gitlab.agent_env
 
 
+def test_job_trace_uses_hardened_transport_with_bounded_redacted_tail(gitlab, monkeypatch):
+    from oh_factory.feedback import DIAGNOSTIC_LIMIT
+
+    class Trace(Response):
+        def read(self, size=-1):
+            assert size == 8192  # Plain-text logs must never be read wholesale.
+            return super().read(size)
+    class Opener:
+        def open(self, req, timeout):
+            assert req.full_url == API + "/projects/group%2Fteam%2Frepo/jobs/9/trace"
+            assert req.get_method() == "GET" and req.get_header("Private-token") == "sentinel"
+            assert timeout == 30
+            return Trace(b"setup\n" * DIAGNOSTIC_LIMIT + b"\xff\nAssertionError: broken sentinel\n")
+    monkeypatch.setattr(upstream.urllib.request, "build_opener", lambda *a: Opener())
+    log = gitlab._job_trace(9)
+    assert len(log) <= DIAGNOSTIC_LIMIT and log.startswith("[truncated;")
+    assert log.endswith("AssertionError: broken [REDACTED]\n") and "sentinel" not in log
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_trace_errors_remain_retryable_and_do_not_expose_credentials(gitlab, monkeypatch, status):
+    class Opener:
+        def open(self, req, timeout):
+            raise urllib.error.HTTPError(req.full_url, status, "sentinel", {}, io.BytesIO(b"sentinel"))
+    monkeypatch.setattr(upstream.urllib.request, "build_opener", lambda *a: Opener())
+    with pytest.raises(StageBlocked) as error:
+        gitlab._job_trace(9)
+    assert error.value.code == ("SCMAuthRequired" if status == 403 else "SCMFailed")
+    assert "sentinel" not in str(error.value)
+
+
 @pytest.mark.parametrize("target", ["https://evil.example/collect", "http://gitlab.example/collect",
                                      "https://gitlab.example:444/collect", "https://user@gitlab.example/collect"])
 @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])

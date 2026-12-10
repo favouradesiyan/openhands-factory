@@ -38,6 +38,34 @@ def test_api_uses_explicit_publisher_environment(github, monkeypatch):
     assert "sentinel" not in github.agent_env.values()
 
 
+def test_job_logs_use_existing_transport_and_retain_a_bounded_redacted_tail(github, monkeypatch):
+    from oh_factory.feedback import DIAGNOSTIC_LIMIT
+
+    def run(command, **kwargs):
+        assert command == ["gh", "api", "--hostname", "github.com",
+                           "repos/owner/repo/actions/jobs/9/logs", "--method", "GET"]
+        assert kwargs["env"]["GH_TOKEN"] == "sentinel" and kwargs["timeout"] == 120
+        kwargs["stdout"].write(b"setup\n" * DIAGNOSTIC_LIMIT + b"\xff\nAssertionError: broken sentinel\n")
+        return subprocess.CompletedProcess(command, 0, None, "")
+    monkeypatch.setattr(subprocess, "run", run)
+    log = github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
+    assert len(log) <= DIAGNOSTIC_LIMIT and log.startswith("[truncated;")
+    assert log.endswith("AssertionError: broken [REDACTED]\n") and "sentinel" not in log
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout"])
+def test_log_transport_failures_never_return_error_output(github, monkeypatch, failure):
+    def run(command, **kwargs):
+        kwargs["stdout"].write(b"sentinel")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 120, output="sentinel")
+        return subprocess.CompletedProcess(command, 1, None, "sentinel")
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(StageBlocked) as error:
+        github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
+    assert "sentinel" not in str(error.value)
+
+
 def test_intake_paginates_and_excludes_pull_requests(github, monkeypatch):
     def api(path, **kwargs):
         assert "labels=factory%3Aready" in path and kwargs["pages"]

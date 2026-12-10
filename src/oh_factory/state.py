@@ -217,6 +217,28 @@ class StateStore:
                 (job_id, json.dumps(data)),
             )
 
+    def start_repair(self, job_id, data, owner):
+        """Consume a receipt/budget and invalidate old role inputs in one owned transaction."""
+        from .errors import StageBlocked
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if not self.db.execute(
+                "SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
+                (job_id, owner, time.time()),
+            ).fetchone():
+                raise StageBlocked("task lease ownership lost", "LeaseLost")
+            saved = self.delivery(job_id)
+            key = data["repair"]["receipt"]
+            if (saved.get("feedback_pending") != key or saved.get("repair")
+                    or len(data["repairs"]) != len(saved.get("repairs", [])) + 1):
+                raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
+            self.db.execute(
+                "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
+                " output=NULL, input_sha=NULL, error=NULL, error_code=NULL, updated_at=?"
+                " WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (time.time(), job_id),
+            )
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+
     def bind_input(self, job_id: str, stage: str, sha: str) -> None:
         """Write the immutable review input before invoking the reviewer."""
         with self.db:

@@ -158,8 +158,8 @@ namespace, IID and token access. Hierarchy reads do not enqueue child delivery.
 `pipelines(mr_iid)` reads CI IDs, SHAs, statuses and URLs; `discussions(iid,
 resource="merge_requests")` reads threads and notes with their provider metadata.
 `add_discussion` posts a thread or replies using `discussion_id`; `resource="issues"`
-also supports issue discussions. These methods do not implement a feedback loop
-or automatic CI merge gate.
+also supports issue discussions. Published delivery uses the shared bounded
+feedback loop below. Merge decisions remain with the upstream watchdog/maintainer.
 
 See the [reuse survey and corrected plan](docs/gitlab-plan.md) and the
 [GitLab sandbox smoke procedure](docs/smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
@@ -182,3 +182,57 @@ writes are opt-in. Dependencies wait for owned PRs merged into the configured ba
 including across restarts. Ordinary delivery shares approval and capacity gates.
 See [feature configuration, manifest format and recovery](docs/features.md) and
 [the upstream reuse survey](docs/feature-plan.md).
+
+## PR-Agent and CI feedback
+
+`tick`, `submit` and `feature-tick` poll feedback on owned published drafts.
+Both GitHub and GitLab use the same repair coordinator. Configure PR-Agent's
+provider account name **and immutable numeric user ID** in trusted local TOML:
+
+```toml
+[projects.sandbox.feedback]
+max_repairs = 2
+review_bots = { "qodo-code-review[bot]" = 12345 } # replace with your provider's ID/name
+```
+
+CI failures are read through native Actions/check-run or MR pipeline/job APIs.
+PR-Agent findings require provider-reported bot identity and native current-head
+commit correlation (GitHub reviews/inline comments or GitLab diff notes). General
+comments with only a SHA in their text cannot establish head ownership and are
+ignored. Missing permissions fail closed. Draft reviewer triggering remains
+external; see [station interoperability](docs/interop.md).
+
+Verified CI findings include GitLab job trace tails, GitHub failed-job log tails
+from the current workflow attempt, and check annotations. Text diagnostics are
+limited to 16,384 characters, with at most ten failed jobs per workflow and the
+first 100 annotations per check. Truncation is marked and the publisher token
+is redacted. Diagnostic read errors block before receipt admission and can be
+retried; GitHub credentials need Actions and Checks read access.
+
+An independent diff-reviewer conversation verifies a concrete repairable finding
+before the coordinator consumes one attempt. Noise, resolved findings and CI
+infrastructure problems should be rejected by that verifier. A confirmed finding
+reuses the approved plan, reruns implementation on the same branch, then requires
+new local checks and an independent review of the replacement SHA. New heads
+record CI as pending until native results for that exact SHA arrive. This does
+not mark a draft ready or authorize merging.
+
+Receipts, previous check/review evidence, attempts, and publication intent are
+stored in the existing SQLite database. Duplicate/stale signals cannot reset role
+inputs or advance the head. A crash after push reconciles the saved replacement
+instead of repairing or pushing again. Unexpected remote heads, changed source
+requirements, revoked feature approval/readiness, and unmet dependencies block
+repairs through the existing admission gates.
+
+The default limit is two repair attempts per delivery, persisted when feedback
+is first admitted. `max_repairs = 0` blocks confirmed findings without repairs.
+Restarts and configuration increases do not replenish a saved limit. An exhausted
+budget records `RepairBudgetExhausted` and the confirmed finding; explicit
+reconciliation is required. A failed repair retains its consumed attempt and
+blocker. Ordinary polling skips blocked jobs; explicit submit can resume the same
+interrupted attempt but cannot bypass budget exhaustion.
+
+With `publication = "dry-run"`, feedback on an already published draft records a
+preview without verification turns, edits, consumed attempts or remote writes.
+Initial unpublished delivery still runs locally as before. See the
+[reuse survey and implementation boundary](docs/feedback-plan.md).

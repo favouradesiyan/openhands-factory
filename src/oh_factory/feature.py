@@ -336,13 +336,18 @@ class FeatureFactory:
                 self._materialize(data, lease)
                 self._approval(data)
                 ready = []
-                for key, task in data["tasks"].items():
+                tasks = list(data["tasks"].items())
+                keys = list(data["tasks"])
+                if data.get("last_dispatched") in keys:
+                    offset = keys.index(data["last_dispatched"]) + 1
+                    tasks = tasks[offset:] + tasks[:offset]
+                for key, task in tasks:
                     if self._merged(task["identity"]):
                         task.update(status="merged", error=None, error_code=None)
                         continue
                     saved = self.store.delivery(f"{task['project']}:issue-{task['issue']}")
-                    if saved and (saved["status"] == "published" or
-                                  (saved["status"] == "blocked" and saved.get("error_code") != "MRNotReady") or
+                    if saved and ((saved["status"] == "blocked"
+                                   and saved.get("error_code") != "MRNotReady") or
                                   (saved["status"] == "dry-run" and
                                    self._project(task["project"]).publication == "dry-run")):
                         task.update(status=saved["status"], error=saved.get("error"),
@@ -357,7 +362,7 @@ class FeatureFactory:
                         task.update(status="waiting", error_code=exc.code, error=str(exc))
                         continue
                     task.update(status="pending", error=None, error_code=None)
-                    ready.append(task)
+                    ready.append((key, task))
                 lease.check()
                 data.update(status="running" if ready else "waiting", error=None, error_code=None)
                 self.store.save_feature(feature_id, data)
@@ -369,7 +374,7 @@ class FeatureFactory:
                         mp_context=multiprocessing.get_context("spawn"),
                     ) as pool:
                         futures = []
-                        for task in ready:
+                        for key, task in ready:
                             lease.check()
                             reservation = Delivery(self.c, task["project"]).reserve(task["issue"])
                             if reservation is None:
@@ -378,6 +383,10 @@ class FeatureFactory:
                                 continue
                             seconds = self._project(task["project"]).lease_seconds
                             reservations.enter_context(Lease(self.store, *reservation, seconds))
+                            # Persist rotation before dispatch so recurring polls stay fair after a restart.
+                            data["last_dispatched"] = key
+                            lease.check()
+                            self.store.save_feature(feature_id, data)
                             futures.append((task, pool.submit(
                                 _run_child, self.c.config, self.store.path, task["project"], task["issue"],
                                 self.c.publisher_env, self.c.executor_factory, self.c.scms,

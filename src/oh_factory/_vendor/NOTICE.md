@@ -12,3 +12,18 @@ credentials; use a per-request opener that rejects cross-origin redirects
 (including HTTPS downgrade) before credentials can be forwarded. No global
 urllib state is changed. No automation setup, discovery, or agent runtime is
 vendored.
+
+The request helper also supports streaming a bounded plain-text tail for verified
+failed job traces, using the same authentication, timeout and redirect policy.
+
+`feedback_checks.py` extracts unchanged methods from two scripts at the same
+extensions pin `c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8` (MIT; see LICENSE):
+- `skills/github-delivery-watchdog/scripts/worker.py`: `DeliveryWatchdog.ci_passed`.
+- `skills/github-pr-reviewer/scripts/worker.py`: `_check_app_identity`,
+  `_check_run_order`, `_workflow_run_order`, `_latest_by_group`,
+  `_latest_check_runs`, `_classify_runs`, and their classification constants.
+
+Class names are local containers; method bodies are unchanged. Callers inject
+transport and configuration. No merge actions, automation setup, agent runtimes,
+or upstream credential discovery are imported. Workflow candidates use the
+watchdog's workflow/event/branch grouping with the reviewer's generic selector.

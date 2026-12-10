@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
 
 from .errors import ConfigError
 
@@ -135,6 +135,19 @@ class FeaturePolicy(_Model):
     max_active: int = Field(default=2, ge=1)
 
 
+class FeedbackPolicy(_Model):
+    max_repairs: int = Field(default=2, ge=0)
+    # Provider user names paired with immutable user IDs; no name-only trust.
+    review_bots: dict[str, StrictInt] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _identities(self):
+        if any(not name.strip() or type(uid) is not int or uid < 1
+               for name, uid in self.review_bots.items()):
+            raise ValueError("review_bots requires nonempty names and positive user IDs")
+        return self
+
+
 class Project(_Model):
     workspace: str = "."
     scm: Literal["github", "gitlab"] | None = None
@@ -150,6 +163,7 @@ class Project(_Model):
     lease_seconds: float = Field(default=120, ge=1)
     max_active: int = Field(default=2, ge=1)
     feature: FeaturePolicy = Field(default_factory=FeaturePolicy)
+    feedback: FeedbackPolicy = Field(default_factory=FeedbackPolicy)
 
     roles: dict[str, RoleAssignment]
     stages: list[Stage] = Field(default_factory=lambda: list(DEFAULT_STAGES))
