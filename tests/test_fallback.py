@@ -353,6 +353,34 @@ def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
     assert store.delivery("j") == {"repair_limit": 2, "repairs": ["receipt"]}
 
 
+def test_second_store_during_first_attempt_does_not_add_unknown_author(tmp_path):
+    raw = config(tmp_path).model_dump()
+    raw["projects"]["demo"]["roles"]["review"] = "fallback"
+    raw["projects"]["demo"]["stages"].append(
+        {"name": "review", "role": "review", "prompt": "{previous_output}"})
+    cfg = FactoryConfig.model_validate(raw)
+    store = StateStore(cfg.state_db)
+    calls = []
+    observed_models = []
+
+    def factory(name, *unused):
+        class Executor:
+            def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir):
+                calls.append(name)
+                observer = StateStore(cfg.state_db)
+                observed_models.append(observer.contributing_models("j", "implement"))
+                observer.close()
+                return StageResult("fresh", "ok", {}, {"model": model})
+        return Executor()
+
+    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    assert [r.status for r in rows] == ["completed", "completed"]
+    assert calls == ["primary", "fallback"]
+    assert observed_models == [[], ["primary-model"]]
+    assert store.contributing_models("j", "implement") == ["primary-model"]
+    store.close()
+
+
 @pytest.mark.parametrize("already_upgraded", [False, True])
 @pytest.mark.parametrize("reset", [False, True])
 def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypatch, already_upgraded, reset):
@@ -449,7 +477,7 @@ def test_expired_lease_cannot_checkpoint_acp_identity(tmp_path, monkeypatch, acp
             "demo", "j", "implement", "task", tmp_path, lease=lease)
     assert failure.value.code == "LeaseLost"
     assert store.stages("j")[0].model is None
-    assert store.stages("j")[0].models is None
+    assert store.contributing_models("j", "implement") == []
     assert not any(e.get("method") == "session/prompt" for e in acp_log())
     store.close()
 

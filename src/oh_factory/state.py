@@ -294,6 +294,7 @@ class StateStore:
             self.db.execute(
                 "UPDATE stages SET status='running', attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
+                " models=CASE WHEN attempts=0 AND models IS NULL THEN '[]' ELSE models END,"
                 " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
                 " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
