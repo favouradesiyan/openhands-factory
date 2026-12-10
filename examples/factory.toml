@@ -7,26 +7,27 @@ kind = "acp"
 provider = "claude-code"
 auth = "native"
 model = "claude-opus-5-5"
+fallback = ["codex-sol", "codex-astra"]
 
 [profiles.codex-sol]
 kind = "acp"
 provider = "codex"
 auth = "native"
-model = "gpt-6.2-sol"
+model = "gpt-6.1-sol"
 
 [profiles.codex-astra]
 kind = "acp"
 provider = "codex"
 auth = "native"
-model = "gpt-6.2-astra"
+model = "gpt-6-astra"
 
 [projects.self]
 workspace = "."
 
 [projects.self.roles]
 planner = "claude-opus"
-plan_reviewer = "codex-astra"
-implementer = "codex-sol"
+plan_reviewer = { profile = "claude-opus", fallback = ["codex-astra", "codex-sol"] }
+implementer = "claude-opus"
 diff_reviewer = "claude-opus"
 
 [[projects.self.stages]]

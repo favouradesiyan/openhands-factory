@@ -63,6 +63,8 @@ class StubConversation:
         StubConversation.prompts.append(text)
 
     def run(self):
+        from litellm import ModelResponse
+        self.agent.llm.telemetry.log_llm_call(ModelResponse(model=self.agent.llm.model), cost=None)
         self.execution_status = ConversationExecutionStatus.FINISHED
         self.events.append(
             MessageEvent(

@@ -1,0 +1,123 @@
+# Role fallback and SDK integration (#16)
+
+ACP role fallback is implemented on #6's delivery/feedback state, using #12's
+`StageResult.metadata`, `configured_model`, and `StateStore.stage_metadata`
+interfaces. This branch does not copy the dashboard. Repair receipts, budgets,
+leases, checked/reviewed SHAs and publication gates retain their existing paths.
+
+## Reuse and scope
+
+The surveyed [OpenHands extensions skills](https://github.com/OpenHands/extensions/tree/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills)
+(`github-issue-to-pr`, `github-pr-reviewer`, `gitlab-issue-to-mr`,
+`jira-issue-to-pr`, `github-delivery-watchdog`) handle intake, review and delivery
+automation. None supplies durable, independence-aware ACP role fallback.
+Existing SDK agents, presets, authentication, tools and fresh conversations remain
+in use. New coordination code selects roles, records availability/provenance,
+and hands retained work to another conversation.
+
+API retries and per-call fallback remain SDK `FallbackStrategy` behavior,
+including its budget-exhaustion protection. A small adapter at its public
+`try_fallback`/`call_fn` boundary injects runtime credentials into keyless disk
+profiles. It also remembers unknown candidate failures: subsequent SDK iterations
+make no provider calls, then the adapter propagates the original failure. This
+handles SDK 1.67's catch-all candidate loop without touching `_resolved`,
+`_profile_store`, session internals, or other SDK private state.
+Candidates missing their runtime API key are skipped, with the actionable export
+instruction retained in attempt history. If no candidate succeeds, the missing-key
+error remains actionable. Completion callbacks identify the selected fallback by
+its profile at the public call boundary, scoped to that call, so profiles sharing
+a model at different endpoints retain truthful provenance. A later primary call
+records the primary again; response model evidence still determines independence.
+
+The initial prerequisite investigation missed two usable public boundaries:
+`ConversationRunError.original_exception` preserves structured ACP error data;
+`ACPAgent.step` runs after session initialization and can verify
+`current_model_id` before sending a provider prompt. The executor extends that
+public method and leaves the SDK turn implementation intact.
+
+## Configuration and behavior
+
+Each profile accepts an ordered `fallback = ["other-profile", ...]`. A project
+role can override that list, including `fallback = []` to disable it. Chains
+expand depth first, keeping first occurrence order; validation rejects unknown
+profiles, self-references, cycles, duplicate entries and mixed ACP/API chains.
+Role model overrides apply only to the requested primary.
+
+ACP profiles also accept:
+
+```toml
+num_retries = 2
+retry_backoff = 1.0
+cooldown = 900.0
+partial_work = "preserve"
+```
+
+Provider usage exhaustion opens a SQLite circuit immediately after the SDK
+returns its error. Later roles and restarts skip that profile until the recorded
+reset time or cooldown expires. The coordinator records fallback reason and
+circuit together before selecting another profile. Transient outages open a
+circuit after retry exhaustion. Authentication failures retain the actionable
+sign-in message in attempt history; launch failures and timeouts can also select
+a fallback. Unknown errors fail closed. Review verdicts, checks, publication
+and repair-budget outcomes never trigger provider fallback.
+
+Retry ownership is deliberately explicit with SDK 1.67: connection errors and
+JSON-RPC `-32603` prompt failures already receive **three SDK retries**, with
+5/15/30 second waits, in the same conversation. The coordinator does not multiply
+that budget. `num_retries` and exponential `retry_backoff` apply to transient
+errors outside that SDK retry path (for example startup connection loss or a
+rate rejection using another RPC code). Its retry observations and scheduled wait
+are persisted before waiting. SDK internal retries are not configurable per
+profile through a public policy in this release; this remains an upstream gap.
+The SDK may retry a usage-limit `-32603` before returning it to the coordinator.
+
+A fallback always starts a fresh conversation. By default the working tree is
+preserved and the new agent receives a handoff note. Every possibly contributing
+model remains excluded from subsequent independent review. Missing evidence,
+including an abrupt interruption before identity was checkpointed, fails closed.
+Opt-in `partial_work = "reset"` requires a clean Git baseline at stage entry;
+on failure/restart it resets tracked changes and removes nonignored untracked
+files to that saved stage baseline. It retains ignored files and discards the
+failed attempts' contributor identities while retaining the baseline's authors.
+Use it only in a dedicated workspace. The baseline is invalidated with #6's repair
+transaction; earlier implementation authors remain excluded during repairs too.
+
+ACP uses the SDK effective session ID, checking it before the provider prompt.
+API uses the public conversation registry completion callback, including future
+sessions/auxiliary roles, and the response's `model` field. Configured LLM IDs
+never substitute for response evidence. For API responses the transport prefix
+(e.g. `openai/`) may be absent; other substitutions fail independent review.
+The configured and effective profile/model, retained contributors and fallback
+reasons appear in stage rows, status and PR/MR disclosure. Historical requested
+IDs are migrated to `configured_model`; they cannot prove independence.
+
+## Source evidence and untested provider payloads
+
+No real provider was contacted or intentionally exhausted. No live exhausted-
+provider response or reset/Retry-After payload was available in sanitized logs.
+The fake ACP cases are **source-derived protocol examples, not live captures**:
+
+- [Codex ACP v2.2.2, CodexEventHandler.ts](https://github.com/agentclientprotocol/codex-acp/blob/v2.2.2/src/CodexEventHandler.ts)
+  maps `usageLimitExceeded`, `rateLimitExceeded`, `serverOverloaded`,
+  `internalServerError` and `flexUnavailable`. Its legacy prompt-error path uses
+  `RequestError.internalError` with `data.message` and `data.codexErrorInfo`.
+- [Claude ACP v0.99.1, acp-agent.ts](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.99.1/src/acp-agent.ts)
+  exposes categorical `data.errorKind` and failure detail through the internal-
+  error path. Its usage detection imports `USAGE_LIMIT_ERROR_PREFIXES` from
+  `@anthropic-ai/claude-agent-sdk`. The installed SDK **0.3.312** export was read
+  locally; the exact prefixes are recorded in `fallback.py`. They are matched
+  only against ACP exception detail, never ordinary agent output.
+
+Reset-time and provider Retry-After parsing are deliberately **not guessed**.
+The coordinator supports structured `ProviderFailure.reset_at` / `retry_after`
+and tests their timing behavior; the installed adapters have no verified payload
+mapping for these fields, so real failures use the configured cooldown/backoff.
+Pin and test an actual sanitized response before adding such a mapping. Typed AIR
+session-failure metadata from newer adapters also needs a public SDK error path;
+the fixture tests exercise the legacy RequestError path currently exposed.
+
+Credential-free checks cover SDK/ACP round trips, usage/outage/auth selection,
+restart circuits, verified model identity, retained contributors, opt-in reset,
+API per-call fallback/unknown failures/budgets, keyless profiles, status and PR
+provenance. `test_sdk_fallback_contract.py` retains a strict xfail documenting the
+raw SDK catch-all behavior; product tests verify the public adapter's guard.

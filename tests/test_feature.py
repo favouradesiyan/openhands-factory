@@ -86,7 +86,7 @@ class ParallelAgents:
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
                 on_conversation(name + str(workspace))
-                return StageResult(name, "VERDICT: APPROVE", {})
+                return StageResult(name, "VERDICT: APPROVE", {}, {"model": model})
         return Agent()
 
 

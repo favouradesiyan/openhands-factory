@@ -519,3 +519,30 @@ def test_repair_publication_preparation_recovers_without_rebuilding(delivery, mo
     assert "repair" not in resumed and len(resumed["repairs"]) == 1
     assert next(iter(resumed["feedback_receipts"].values()))["status"] == "repaired"
     assert agents.calls == calls and scm.pushes == 2 and scm.creates == 1
+
+
+def test_repair_preserves_prior_authors_in_independence_checks(delivery):
+    old = publish(delivery)
+    cfg, store, scm, agents, coordinator = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    cfg.profiles["implementer"].model = "new-repair-author"
+    original_hook = agents.hooks["implementer"]
+    def edit_then_change_reviewer(ws):
+        original_hook(ws)
+        cfg.profiles["diff_reviewer"].model = "implementation-model"
+    agents.hooks["implementer"] = edit_then_change_reviewer
+    result = submit(delivery)
+    assert result["error_code"] == "ModelConflict"
+    assert store.contributing_models(result["job_id"], "implementer") == ["implementation-model", "new-repair-author"]
+    assert scm.remote == old["reviewed_sha"] and len(result["repairs"]) == 1
+
+
+def test_saved_unverified_model_cannot_pass_publication_or_feedback_gate(delivery):
+    publish(delivery)
+    cfg, store, scm, agents, coordinator = delivery
+    with store.db:
+        store.db.execute("UPDATE stages SET models=NULL, model=NULL WHERE stage='diff_reviewer'")
+    result = submit(delivery)
+    assert result["error_code"] == "ModelConflict"
+    assert not result.get("repairs") and scm.pushes == 1 and scm.updates == 0

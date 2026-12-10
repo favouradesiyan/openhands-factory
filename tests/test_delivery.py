@@ -101,11 +101,15 @@ class Agents:
                 outer.calls.append(name)
                 on_conversation(f"conversation-{len(outer.calls)}")
                 if name in outer.hooks:
-                    outer.hooks[name](workspace)
+                    try:
+                        outer.hooks[name](workspace)
+                    except BaseException as exc:
+                        exc.stage_metadata = {"model": model}
+                        raise
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
                 output = outer.replies.get(name, "Spec" if name == "planner" else "VERDICT: APPROVE")
-                return StageResult(f"conversation-{len(outer.calls)}", output, {})
+                return StageResult(f"conversation-{len(outer.calls)}", output, {}, {"model": model})
 
         return Agent()
 
@@ -639,3 +643,29 @@ def test_existing_runner_database_migrates_without_losing_stages(tmp_path):
     assert migrated.claim("new", "owner", 1)
     migrated.release("new", "owner")
     migrated.close()
+
+
+def test_pr_discloses_effective_fallback_profiles_and_retained_models(delivery):
+    # Real SDK and ACP fixture, with publication confined to FakeSCM.
+    cfg, store, scm, agents, coordinator = delivery
+    from oh_factory.config import AcpProfile
+    from oh_factory.coordinator import default_executor_factory
+    from conftest import fixture_command
+    from unittest.mock import patch
+    for role, profile in list(cfg.profiles.items()):
+        cfg.profiles[role] = AcpProfile(kind="acp", provider="codex", model=profile.model,
+                                       command=fixture_command("--delivery"))
+    cfg.profiles["implementer"].command = fixture_command("--delivery", "--usage-limit", "--partial-work")
+    cfg.profiles["implementer"].fallback = ["implementation-fallback"]
+    cfg.profiles["implementation-fallback"] = AcpProfile(kind="acp", provider="codex", model="fallback-implementation-model",
+                                                         command=fixture_command("--delivery"))
+    coordinator.executor_factory = default_executor_factory
+    enable(delivery)
+    with patch("time.sleep", lambda delay: None):
+        result = submit(delivery)
+    assert result["status"] == "published", result
+    row = store.stages(result["job_id"])[2]
+    assert row.profile == "implementation-fallback"
+    assert '"implementation-model", "fallback-implementation-model"' in row.models
+    assert "profile implementation-fallback" in scm.draft.body
+    assert "fallback-implementation-model" in scm.draft.body and "UsageLimit" in scm.draft.body

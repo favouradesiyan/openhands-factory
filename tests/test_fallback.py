@@ -1,0 +1,346 @@
+"""Credential-free fallback acceptance using the real SDK and fake ACP transport."""
+import json
+from types import SimpleNamespace
+
+import pytest
+from acp.exceptions import RequestError
+
+from conftest import fixture_command
+from oh_factory.config import FactoryConfig
+from oh_factory.coordinator import Coordinator
+from oh_factory.errors import StageBlocked
+from oh_factory.executors import AcpExecutor, StageResult
+from oh_factory.fallback import ProviderFailure, acp_failure
+from oh_factory.state import StateStore
+
+
+def config(tmp_path, *flags):
+    return FactoryConfig.model_validate({
+        "state_db": str(tmp_path / "state.db"),
+        "profiles": {
+            "primary": {"kind": "acp", "provider": "codex", "model": "primary-model",
+                        "command": fixture_command(*flags), "fallback": ["fallback"]},
+            "fallback": {"kind": "acp", "provider": "codex", "model": "fallback-model",
+                         "command": fixture_command()},
+        },
+        "projects": {"demo": {"workspace": str(tmp_path), "roles": {"implement": "primary"},
+            "stages": [{"name": "implement", "role": "implement", "prompt": "{task}"}]}},
+    })
+
+
+@pytest.fixture
+def no_backoff(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
+    return sleeps
+
+
+@pytest.mark.parametrize("flag", ["--usage-limit", "--claude-usage-limit"])
+def test_real_acp_limit_falls_back_and_restart_skips_circuit(tmp_path, acp_log, no_backoff, flag):
+    cfg = config(tmp_path, flag, "--partial-work")
+    store = StateStore(cfg.state_db)
+    rows = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "first", "task")
+    row = rows[0]
+    assert row.status == "completed"
+    assert (row.configured_profile, row.configured_model) == ("primary", "primary-model")
+    assert (row.profile, row.model) == ("fallback", "fallback-model")
+    assert "UsageLimit" in row.fallback_reason
+    assert json.loads(row.models) == ["primary-model", "fallback-model"]
+    assert (tmp_path / "partial.txt").read_text() == "retained partial work\n"
+    assert store.circuit("primary")
+    assert "fallback" in [a["outcome"] for a in store.attempt_log("first", "implement")]
+    before = len([e for e in acp_log() if e.get("model") == "primary-model"])
+    store.close()
+    reopened = StateStore(cfg.state_db)
+    again = Coordinator(cfg, reopened, skip_preflight=True).run_job("demo", "second", "task")
+    assert again[0].status == "completed"
+    assert again[0].attempts == 1
+    assert len([e for e in acp_log() if e.get("model") == "primary-model"]) == before
+    assert "fresh conversation" in [e["prompt"] for e in acp_log() if "prompt" in e][-1]
+
+
+def test_sdk_transient_retries_precede_fallback_without_multiplying_budget(tmp_path, acp_log, no_backoff):
+    cfg = config(tmp_path, "--transient")
+    store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "completed" and row.profile == "fallback"
+    models = [e["model"] for e in acp_log() if "model" in e]
+    assert models == ["primary-model"] * 4 + ["fallback-model"]
+    assert no_backoff == [5, 15, 30]
+    assert row.attempts == 2  # SDK turn retries are not additional coordinator conversations.
+
+
+def test_sdk_transient_recovers_on_primary(tmp_path, acp_log, no_backoff):
+    cfg = config(tmp_path, "--transient-once")
+    row = Coordinator(cfg, StateStore(cfg.state_db), skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.status == "completed" and row.profile == "primary"
+    assert no_backoff == [5]
+
+
+def test_unknown_error_is_not_a_fallback(tmp_path, acp_log):
+    cfg = config(tmp_path, "--unknown-error")
+    store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.status == "blocked" and row.profile == "primary"
+    assert not store.circuits()
+    assert [e["model"] for e in acp_log() if "model" in e] == ["primary-model"]
+
+
+def test_unsupported_override_never_runs_or_claims_requested_identity(tmp_path, acp_log):
+    cfg = config(tmp_path, "--ignore-model")
+    store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.status == "blocked" and row.error_code == "ModelMismatch"
+    assert row.model == "fake-default" and row.configured_model == "primary-model"
+    assert not [e for e in acp_log() if e.get("method") == "session/prompt"]
+
+
+@pytest.mark.parametrize("actual", [None, "author-model", "substituted-model"])
+def test_effective_reviewer_model_is_checked_before_prompt(tmp_path, monkeypatch, actual):
+    from conftest import StubConversation
+    class Conversation(StubConversation):
+        def __init__(self, **kw):
+            super().__init__(agent=SimpleNamespace(current_model_id=actual))
+        def run(self):
+            pytest.fail("a mismatched reviewer must never be prompted")
+    monkeypatch.setattr("oh_factory.executors.Conversation", Conversation)
+    cfg = config(tmp_path)
+    ex = AcpExecutor("primary", cfg.profiles["primary"], env={})
+    ex.independent_models = {"author-model"}
+    with pytest.raises(StageBlocked) as failure:
+        ex.run_stage("review", tmp_path, "primary-model", lambda cid: None)
+    assert failure.value.code == "ModelMismatch"
+    assert failure.value.stage_metadata["model"] == actual
+
+
+def test_independence_skips_conflicting_candidate(tmp_path, acp_log):
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    store.seed_job("j", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary"}])
+    row = Coordinator(cfg, store, skip_preflight=True).execute_stage(
+        "demo", "j", "implement", "review", tmp_path,
+        independent_from=["primary-model"], require_independent=True)
+    assert row.profile == "fallback" and row.model == "fallback-model"
+    assert [e["model"] for e in acp_log() if "model" in e] == ["fallback-model"]
+    with pytest.raises(StageBlocked, match="candidate conflicts") as error:
+        store.seed_job("k", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary"}])
+        Coordinator(cfg, store, skip_preflight=True).execute_stage(
+            "demo", "k", "implement", "review", tmp_path,
+            independent_from=["primary-model", "fallback-model"], require_independent=True)
+    assert error.value.code == "ModelConflict"
+
+
+@pytest.mark.parametrize("code", ["ReviewRejected", "CheckFailed", "PublicationBlocked", "RepairBudgetExhausted"])
+def test_task_failure_never_falls_back(tmp_path, code):
+    cfg = config(tmp_path)
+    calls = []
+    def factory(name, *unused):
+        calls.append(name)
+        class Executor:
+            def run_stage(self, *args):
+                raise StageBlocked("task outcome", code)
+        return Executor()
+    store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.error_code == code and calls == ["primary"] and not store.circuits()
+
+
+def test_coordinator_backoff_then_fallback_and_reset_time(tmp_path, no_backoff):
+    cfg = config(tmp_path)
+    cfg.profiles["primary"].retry_backoff = 2
+    calls = []
+    def factory(name, *unused):
+        class Executor:
+            def run_stage(self, prompt, ws, model, on_conversation, persistence_dir):
+                calls.append(name)
+                on_conversation(str(len(calls)))
+                if name == "primary":
+                    error = ProviderFailure("429", "ProviderUnavailable", transient=True, retry_after=3,
+                                            reset_at=4_000_000_000)
+                    error.stage_metadata = {"model": model}
+                    raise error
+                return StageResult("ok", "ok", {}, {"model": model})
+        return Executor()
+    store = StateStore(cfg.state_db)
+    assert Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")[0].status == "completed"
+    assert calls == ["primary"] * 3 + ["fallback"]
+    assert no_backoff == [3, 4]
+    assert store.circuit("primary")["unavailable_until"] == 4_000_000_000
+
+
+@pytest.mark.parametrize("change", [
+    {"fallback": ["unknown"]}, {"fallback": ["primary"]}, {"fallback": ["fallback", "fallback"]},
+])
+def test_invalid_chains_are_rejected(tmp_path, change):
+    raw = config(tmp_path).model_dump()
+    raw["profiles"]["primary"].update(change)
+    with pytest.raises(ValueError):
+        FactoryConfig.model_validate(raw)
+
+
+def test_cycle_and_role_override_validation(tmp_path):
+    raw = config(tmp_path).model_dump()
+    raw["profiles"]["fallback"]["fallback"] = ["primary"]
+    with pytest.raises(ValueError, match="cycle"):
+        FactoryConfig.model_validate(raw)
+    cfg = config(tmp_path)
+    assert cfg.profile_chain("primary", []) == ["primary"]
+    raw = cfg.model_dump()
+    raw["projects"]["demo"]["roles"]["implement"]["fallback"] = ["missing"]
+    with pytest.raises(ValueError, match="unknown fallback"):
+        FactoryConfig.model_validate(raw)
+
+
+def test_classifier_uses_structured_errors_not_arbitrary_output():
+    assert acp_failure(RuntimeError("You've hit your limit"), "acp:x") is None
+    assert acp_failure(RequestError(-32603, "unknown internal error"), "acp:x") is None
+    error = acp_failure(RequestError(-32603, "Internal error", {"codexErrorInfo": "usageLimitExceeded"}), "acp:x")
+    assert error.code == "UsageLimit"
+
+
+def test_preserved_contributors_are_all_excluded_from_review(tmp_path, acp_log, no_backoff):
+    cfg = config(tmp_path, "--usage-limit", "--partial-work")
+    store = StateStore(cfg.state_db)
+    coordinator = Coordinator(cfg, store, skip_preflight=True)
+    assert coordinator.run_job("demo", "j", "t")[0].status == "completed"
+    authors = store.contributing_models("j", "implement")
+    store.seed_job("review", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary"}])
+    with pytest.raises(StageBlocked) as error:
+        coordinator.execute_stage("demo", "review", "implement", "review", tmp_path,
+                                  independent_from=authors, require_independent=True)
+    assert error.value.code in ("ModelConflict", "ProfileUnavailable")
+
+
+def test_opt_in_reset_removes_partial_work_and_old_contributors(tmp_path, acp_log, no_backoff):
+    from test_delivery import git
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    git(ws, "init", "-b", "main")
+    git(ws, "config", "user.email", "fixture@example.test")
+    git(ws, "config", "user.name", "Fixture")
+    (ws / "base.txt").write_text("baseline")
+    git(ws, "add", ".")
+    git(ws, "commit", "-m", "baseline")
+    cfg = config(tmp_path, "--usage-limit", "--partial-work")
+    cfg.profiles["primary"].partial_work = "reset"
+    cfg.projects["demo"].workspace = str(ws)
+    store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "completed", row.error
+    assert not (ws / "partial.txt").exists()
+    assert (ws / "base.txt").read_text() == "baseline"
+    assert json.loads(row.models) == ["fallback-model"]
+    assert "reset to the clean stage baseline" in [e["prompt"] for e in acp_log() if "prompt" in e][-1]
+
+
+def test_reset_requires_clean_baseline_and_preserves_existing_files(tmp_path):
+    from test_delivery import git
+    cfg = config(tmp_path)
+    cfg.profiles["primary"].partial_work = "reset"
+    git(tmp_path, "init", "-b", "main")
+    (tmp_path / "unrelated.txt").write_text("do not delete")
+    row = Coordinator(cfg, StateStore(cfg.state_db), skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.error_code == "DirtyWorkspace"
+    assert (tmp_path / "unrelated.txt").read_text() == "do not delete"
+
+
+def test_doctor_and_status_expose_fallback_chain_and_circuit(tmp_path, monkeypatch, capsys):
+    from oh_factory.cli import main
+    cfg = config(tmp_path)
+    path = tmp_path / "factory.toml"
+    path.write_text(f'''state_db = "{cfg.state_db}"
+[profiles.primary]
+kind = "acp"
+provider = "codex"
+fallback = ["fallback"]
+[profiles.fallback]
+kind = "api"
+model = "fallback-model"
+[projects.demo.roles]
+implement = "primary"
+review = "primary"
+'''.replace('kind = "api"\nmodel', 'kind = "acp"\nprovider = "codex"\nmodel'))
+    def preflight(name, profile):
+        if name == "primary":
+            raise StageBlocked("sign in with codex login", "ACPAuthRequired")
+    monkeypatch.setattr("oh_factory.cli.check_profile", preflight)
+    assert main(["doctor", "-c", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "primary -> fallback" in out and "ready    fallback" in out and "codex login" in out
+    store = StateStore(cfg.state_db)
+    store.seed_job("j", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary", "model": "requested"}])
+    store.start_attempt("j", "implement")
+    store.fallback("j", "implement", "primary", "UsageLimit", 4_000_000_000)
+    store.reassign("j", "implement", "fallback", "fallback-model")
+    store.stage_metadata("j", "implement", {"model": "actual"})
+    assert main(["status", "-c", str(path), "--job-id", "j"]) == 0
+    out = capsys.readouterr().out
+    assert "profile=fallback" in out and "model=actual" in out and "requested=primary/requested" in out
+    assert "UsageLimit" in out and "unavailable_until=" in out
+
+
+def test_restart_immediately_after_limit_does_not_reenter_exhausted_profile(tmp_path, acp_log, no_backoff, monkeypatch):
+    cfg = config(tmp_path, "--usage-limit")
+    store = StateStore(cfg.state_db)
+    original = store.fallback
+    def persist_then_interrupt(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(store, "fallback", persist_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "t")
+    assert store.circuit("primary")
+    previous = [e for e in acp_log() if e.get("model") == "primary-model"]
+    reopened = StateStore(cfg.state_db)
+    row = Coordinator(cfg, reopened, skip_preflight=True).run_job("demo", "j", "t")[0]
+    assert row.status == "completed" and row.profile == "fallback"
+    assert [e for e in acp_log() if e.get("model") == "primary-model"] == previous
+
+
+def test_coordinator_retry_budget_and_wait_survive_restart(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    calls = []
+    store = StateStore(cfg.state_db)
+    def factory(name, profile, env):
+        class Executor:
+            def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir):
+                calls.append(name)
+                on_conversation(str(len(calls)))
+                if name == "primary":
+                    error = ProviderFailure("fixture transient", "ProviderUnavailable", transient=True)
+                    error.stage_metadata = {"model": model}
+                    raise error
+                return StageResult("fallback-conv", "ok", {}, {"model": model})
+        return Executor()
+    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    monkeypatch.setattr(coordinator, "_wait", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        coordinator.run_job("demo", "j", "t")
+    assert calls == ["primary"]
+    waits = []
+    reopened = StateStore(cfg.state_db)
+    resumed = Coordinator(cfg, reopened, factory, skip_preflight=True)
+    monkeypatch.setattr(resumed, "_wait", lambda delay, lease: waits.append(delay))
+    assert resumed.run_job("demo", "j", "t")[0].status == "completed"
+    assert calls == ["primary"] * 3 + ["fallback"]
+    assert waits and 0 < waits[0] <= 1
+
+
+def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
+    import sqlite3
+    # Simulate the exact pre-#16 stage schema, leaving delivery receipts untouched.
+    from oh_factory.state import SCHEMA
+    db = sqlite3.connect(tmp_path / "old.db")
+    db.executescript(SCHEMA)
+    db.execute("ALTER TABLE stages ADD COLUMN input_sha TEXT")
+    db.execute("INSERT INTO jobs VALUES ('j','demo','t',0)")
+    db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,updated_at)"
+               " VALUES ('j','review',0,'review','requested-profile','requested-model','completed',0)")
+    db.execute("INSERT INTO deliveries VALUES ('j', ?)", (json.dumps({"repair_limit": 2, "repairs": ["receipt"]}),))
+    db.commit()
+    db.close()
+    store = StateStore(tmp_path / "old.db")
+    row = store.stages("j")[0]
+    assert row.configured_model == "requested-model" and row.model is None
+    assert store.contributing_models("j", "review") == [None]
+    assert store.delivery("j") == {"repair_limit": 2, "repairs": ["receipt"]}

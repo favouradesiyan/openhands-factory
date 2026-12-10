@@ -24,10 +24,12 @@ class Scripted:
                 on_conversation(f"conv-{len(outer.calls)}")
                 step = outer.script.get(name, ["ok"]).pop(0)
                 if step == "interrupt":
-                    raise KeyboardInterrupt  # simulates the coordinator dying mid-turn
+                    error = KeyboardInterrupt()  # verified identity before an interrupted turn
+                    error.stage_metadata = {"model": model or "fake-default"}
+                    raise error
                 if isinstance(step, Exception):
                     raise step
-                return StageResult(f"conv-{len(outer.calls)}", f"{name}-output", {"n": 1})
+                return StageResult(f"conv-{len(outer.calls)}", f"{name}-output", {"n": 1}, {"model": model or "fake-default"})
 
         return _Ex()
 

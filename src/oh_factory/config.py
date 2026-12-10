@@ -22,7 +22,11 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class ApiProfile(_Model):
+class FallbackPolicy(_Model):
+    fallback: list[str] = Field(default_factory=list)
+
+
+class ApiProfile(FallbackPolicy):
     """OpenHands ``Agent`` backed by an LLM endpoint (including internal ones)."""
 
     kind: Literal["api"]
@@ -31,7 +35,7 @@ class ApiProfile(_Model):
     api_key_env: str | None = None
 
 
-class AcpProfile(_Model):
+class AcpProfile(FallbackPolicy):
     """OpenHands ``ACPAgent`` driving a provider CLI over ACP."""
 
     kind: Literal["acp"]
@@ -44,6 +48,10 @@ class AcpProfile(_Model):
     # Trusted launch argv. Defaults to the pinned command from the SDK preset.
     command: list[str] | None = None
     model: str | None = None
+    num_retries: int = Field(default=2, ge=0, le=10)
+    retry_backoff: float = Field(default=1, ge=0, le=60)
+    cooldown: float = Field(default=900, gt=0)
+    partial_work: Literal["preserve", "reset"] = "preserve"
     startup_timeout: float = 120.0
     prompt_timeout: float = 1800.0
 
@@ -76,6 +84,7 @@ Profile = Annotated[ApiProfile | AcpProfile, Field(discriminator="kind")]
 
 class RoleAssignment(_Model):
     profile: str
+    fallback: list[str] | None = None
     # Provider-supported model override for this role.
     model: str | None = None
 
@@ -216,6 +225,8 @@ class FactoryConfig(_Model):
 
     @model_validator(mode="after")
     def _cross_check(self) -> FactoryConfig:
+        for name in self.profiles:
+            self.profile_chain(name)
         for pname, project in self.projects.items():
             names = [s.name for s in project.stages]
             if len(set(names)) != len(names):
@@ -232,6 +243,7 @@ class FactoryConfig(_Model):
                         f"project {pname!r}: role {role!r} uses unknown "
                         f"profile {assignment.profile!r}"
                     )
+                self.profile_chain(assignment.profile, assignment.fallback)
         publisher_vars = {p.token_env for p in self.projects.values() if p.scm}
         publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
         for profile in self.profiles.values():
@@ -241,6 +253,28 @@ class FactoryConfig(_Model):
             if key and key in publisher_vars:
                 raise ValueError("publisher token variables cannot be used as agent API keys")
         return self
+
+    def profile_chain(self, primary: str, override: list[str] | None = None) -> list[str]:
+        """Depth-first ordered chain; validate edges even for unused profiles."""
+        chain = []
+
+        def visit(name, path):
+            if name not in self.profiles:
+                raise ValueError(f"unknown fallback profile {name!r}")
+            if name in path:
+                raise ValueError(f"fallback cycle/self-reference: {' -> '.join([*path, name])}")
+            if self.profiles[name].kind != self.profiles[primary].kind:
+                raise ValueError("fallback chains must use the same profile kind (ACP or API)")
+            if name not in chain:
+                chain.append(name)
+            children = override if not path and override is not None else self.profiles[name].fallback
+            if len(children) != len(set(children)):
+                raise ValueError(f"duplicate fallback entries for {name!r}")
+            for child in children:
+                visit(child, [*path, name])
+
+        visit(primary, [])
+        return chain
 
 
 def load_config(path: str | Path) -> FactoryConfig:

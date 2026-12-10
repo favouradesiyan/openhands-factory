@@ -11,6 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS stage_baselines (
+    job_id TEXT NOT NULL, stage TEXT NOT NULL, sha TEXT NOT NULL,
+    models TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(job_id,stage)
+);
+CREATE TABLE IF NOT EXISTS profile_circuits (
+    profile TEXT PRIMARY KEY, unavailable_until REAL NOT NULL, reason TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS features (
     feature_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );
@@ -77,6 +84,10 @@ class StageRow:
     error_code: str | None
     error: str | None
     input_sha: str | None
+    configured_profile: str | None
+    configured_model: str | None
+    models: str | None
+    fallback_reason: str | None
 
 
 class StateStore:
@@ -89,9 +100,63 @@ class StateStore:
         self.db = sqlite3.connect(self._dsn, uri=self._uri)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        if "input_sha" not in {r[1] for r in self.db.execute("PRAGMA table_info(stages)")}:
-            self.db.execute("ALTER TABLE stages ADD COLUMN input_sha TEXT")
-            self.db.commit()
+        columns = {r[1] for r in self.db.execute("PRAGMA table_info(stages)")}
+        for name, kind in {"input_sha": "TEXT", "configured_model": "TEXT",
+                           "configured_profile": "TEXT", "models": "TEXT", "fallback_reason": "TEXT",
+                           "tokens": "TEXT", "cost": "REAL"}.items():
+            if name not in columns:
+                self.db.execute(f"ALTER TABLE stages ADD COLUMN {name} {kind}")
+                if name in ("configured_model", "configured_profile"):
+                    self.db.execute(f"UPDATE stages SET {name}={name.removeprefix('configured_')}")
+        if "models" not in columns:
+            self.db.execute("UPDATE stages SET model=NULL")
+        if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
+            self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
+        self.db.commit()
+
+    def circuit(self, profile):
+        row = self.db.execute("SELECT * FROM profile_circuits WHERE profile=? AND unavailable_until>?",
+                              (profile, time.time())).fetchone()
+        return dict(row) if row else None
+
+    def circuits(self):
+        return [dict(r) for r in self.db.execute(
+            "SELECT * FROM profile_circuits WHERE unavailable_until>?", (time.time(),))]
+
+    def fallback(self, job_id, stage, profile, reason, until=None):
+        """Atomically persist a provider failure and its circuit before selecting another."""
+        with self.db:
+            if until is not None:
+                self.db.execute(
+                    "INSERT INTO profile_circuits VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE SET"
+                    " unavailable_until=max(unavailable_until,excluded.unavailable_until), reason=excluded.reason",
+                    (profile, until, reason))
+            self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
+                            (reason, job_id, stage))
+            self._log_attempt(job_id, stage, "fallback", f"{profile}: {reason}")
+
+    def stage_metadata(self, job_id, stage, metadata):
+        with self.db:
+            row = self.db.execute("SELECT models FROM stages WHERE job_id=? AND stage=?",
+                                  (job_id, stage)).fetchone()
+            models = json.loads(row[0] or "[]")
+            if metadata.get("contributed", True):
+                for model in metadata.get("models", [metadata.get("model")]):
+                    if model not in models:
+                        models.append(model)
+            self.db.execute(
+                "UPDATE stages SET profile=coalesce(?,profile), model=?, models=?, tokens=?, cost=? WHERE job_id=? AND stage=?",
+                (metadata.get("profile"), metadata.get("model"), json.dumps(models), json.dumps(metadata.get("tokens")),
+                 metadata.get("cost"), job_id, stage))
+
+    def contributing_models(self, job_id, stage):
+        row = next(r for r in self.stages(job_id) if r.stage == stage)
+        # Historical requested IDs cannot establish model identity.
+        return json.loads(row.models or "[null]")
+
+    def log_attempt(self, job_id, stage, outcome, detail):
+        with self.db:
+            self._log_attempt(job_id, stage, outcome, detail)
 
     def close(self) -> None:
         self.db.close()
@@ -106,8 +171,8 @@ class StateStore:
             for seq, s in enumerate(stages):
                 self.db.execute(
                     "INSERT OR IGNORE INTO stages (job_id, stage, seq, role, profile,"
-                    " model, status, updated_at) VALUES (?,?,?,?,?,?, 'pending', ?)",
-                    (job_id, s["stage"], seq, s["role"], s["profile"], s.get("model"),
+                    " model, configured_profile, configured_model, status, updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?)",
+                    (job_id, s["stage"], seq, s["role"], s["profile"], None, s["profile"], s.get("model"),
                      time.time()),
                 )
 
@@ -120,13 +185,21 @@ class StateStore:
         ).fetchall()
         return [StageRow(**{k: r[k] for k in StageRow.__dataclass_fields__}) for r in rows]
 
-    def reassign(self, job_id: str, stage: str, profile: str, model: str | None) -> None:
+    def reassign(self, job_id: str, stage: str, profile: str, model: str | None, *, requested=None) -> None:
         """Pick up role changes from config for a stage that has not completed."""
         row = self.db.execute(
-            "SELECT profile, model, status FROM stages WHERE job_id=? AND stage=?",
+            "SELECT profile, model, configured_profile, configured_model, status FROM stages WHERE job_id=? AND stage=?",
             (job_id, stage),
         ).fetchone()
-        if row["status"] == "completed" or (row["profile"], row["model"]) == (profile, model):
+        if row["status"] == "completed":
+            return
+        changed = row["profile"] != profile or (requested is not None and
+            (row["configured_profile"], row["configured_model"]) != requested)
+        if requested is not None:
+            with self.db:
+                self.db.execute("UPDATE stages SET configured_profile=?, configured_model=? WHERE job_id=? AND stage=?",
+                                (*requested, job_id, stage))
+        if not changed:
             return
         with self.db:
             # Keep the old conversation in the attempt log; status must not show it
@@ -136,16 +209,16 @@ class StateStore:
                 f"{row['profile']}/{row['model']} -> {profile}/{model}",
             )
             self.db.execute(
-                "UPDATE stages SET profile=?, model=?, conversation_id=NULL"
+                "UPDATE stages SET profile=?, model=NULL, conversation_id=NULL"
                 " WHERE job_id=? AND stage=?",
-                (profile, model, job_id, stage),
+                (profile, job_id, stage),
             )
 
     def start_attempt(self, job_id: str, stage: str) -> int:
         with self.db:
             self.db.execute(
                 "UPDATE stages SET status='running', attempts=attempts+1, error=NULL,"
-                " error_code=NULL, conversation_id=NULL, updated_at=?"
+                " error_code=NULL, conversation_id=NULL, model=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
                 (time.time(), job_id, stage),
             )
@@ -202,7 +275,7 @@ class StateStore:
 
     def attempt_log(self, job_id: str, stage: str) -> list[sqlite3.Row]:
         return self.db.execute(
-            "SELECT * FROM attempts WHERE job_id=? AND stage=? ORDER BY attempt",
+            "SELECT * FROM attempts WHERE job_id=? AND stage=? ORDER BY at, rowid",
             (job_id, stage),
         ).fetchall()
 
@@ -234,9 +307,11 @@ class StateStore:
                 raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
-                " output=NULL, input_sha=NULL, error=NULL, error_code=NULL, updated_at=?"
+                " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE NULL END,"
+                " fallback_reason=NULL, error=NULL, error_code=NULL, updated_at=?"
                 " WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (time.time(), job_id),
             )
+            self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (job_id,))
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
     def bind_input(self, job_id: str, stage: str, sha: str) -> None:
