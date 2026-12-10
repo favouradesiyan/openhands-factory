@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oh-factory"
+version = "0.1.0"
+description = "Role-based coordinator that dispatches stages to OpenHands API and ACP agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "openhands-sdk>=1.67,<1.68",
+    "openhands-tools>=1.67,<1.68",
+    "agent-client-protocol>=1.0",
+    "pydantic>=2.7",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+oh-factory = "oh_factory.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: needs a real provider login on a trusted host; skipped unless OH_FACTORY_LIVE=1"]
