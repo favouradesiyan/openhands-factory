@@ -278,7 +278,7 @@ review = "primary"
     store.seed_job("j", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary", "model": "requested"}])
     store.start_attempt("j", "implement")
     store.fallback("j", "implement", "primary", "UsageLimit", 4_000_000_000)
-    store.reassign("j", "implement", "fallback", "fallback-model")
+    store.start_attempt("j", "implement", profile="fallback")
     store.stage_metadata("j", "implement", {"model": "actual"})
     assert main(["status", "-c", str(path), "--job-id", "j"]) == 0
     out = capsys.readouterr().out

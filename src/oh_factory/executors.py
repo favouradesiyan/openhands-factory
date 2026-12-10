@@ -286,9 +286,18 @@ class ApiExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
+        self.conversation = None
         with TemporaryDirectory(prefix="oh-factory-api-") as directory, agent_environment(self.env):
             self.profile_store_dir = directory
-            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+            try:
+                return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+            except BaseException as exc:
+                if not hasattr(exc, "stage_metadata"):
+                    exc.stage_metadata = _metadata(self.conversation, self.response_models,
+                                                   contributed=self.conversation is not None)
+                    exc.stage_metadata.update(profile=self.effective_profile,
+                        fallback_reason=self.fallback_reason, fallbacks=self.api_fallbacks)
+                raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
@@ -299,8 +308,8 @@ class ApiExecutor:
         self.fallback_reason = None
         agent = self.build_agent(model)
         factory = self._factory or Conversation
-        conversation = factory(agent=agent, workspace=str(workspace),
-                               persistence_dir=_persist(persistence_dir))
+        conversation = self.conversation = factory(agent=agent, workspace=str(workspace),
+                                                   persistence_dir=_persist(persistence_dir))
         if hasattr(conversation, "llm_registry"):
             conversation.llm_registry.set_log_completions_callback(self.record_response)
         try:
@@ -362,15 +371,22 @@ class AcpExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
+        self.conversation = None
         with agent_environment(self.env):
-            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+            try:
+                return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+            except BaseException as exc:
+                if not hasattr(exc, "stage_metadata"):
+                    exc.stage_metadata = _metadata(self.conversation,
+                                                   contributed=self.conversation is not None)
+                raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
         agent = self.build_agent(model)
         conversation = None
         try:
-            conversation = Conversation(
+            conversation = self.conversation = Conversation(
                 agent=agent, workspace=str(workspace), secrets=self.secrets() or None,
                 persistence_dir=_persist(persistence_dir),
             )
@@ -381,6 +397,8 @@ class AcpExecutor:
             raise _classify(exc, f"acp:{self.name}") from exc
         finally:
             # Closing the conversation also unregisters its atexit hook.
-            if conversation is not None:
-                conversation.close()
-            agent.close()
+            try:
+                if conversation is not None:
+                    conversation.close()
+            finally:
+                agent.close()

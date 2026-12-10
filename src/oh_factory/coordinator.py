@@ -180,6 +180,21 @@ class Coordinator:
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None):
+        try:
+            return self._execute_stage(project_name, job_id, stage, prompt, workspace,
+                                       independent_from, require_independent, lease)
+        except Exception as exc:
+            if lease:
+                lease.check()
+            code = getattr(exc, "code", type(exc).__name__)
+            error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
+            self.store.block(job_id, stage, code, error,
+                             no_retained_work=getattr(exc, "no_retained_work", False))
+            self.store.finish_run(job_id, "blocked", code, error)
+            raise
+
+    def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
+                       independent_from=None, require_independent=False, lease=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -221,7 +236,6 @@ class Coordinator:
                                           f"({circuit['reason']})", "ProfileUnavailable")
                 self.store.fallback(job_id, stage, name, str(last_error))
                 continue
-            self.store.reassign(job_id, stage, name, model, requested=requested)
             # API per-call fallback belongs to the SDK, never this stage loop.
             retries = profile.num_retries if isinstance(profile, AcpProfile) else 0
             retry_records = [json.loads(a["detail"]) for a in self.store.attempt_log(job_id, stage)
@@ -238,7 +252,7 @@ class Coordinator:
                 try:
                     if not self.skip_preflight:
                         check_profile(name, profile, self.env)
-                    self.store.start_attempt(job_id, stage)
+                    self.store.start_attempt(job_id, stage, profile=name)
                     no_retained_work = False
                     executor = self.executor_factory(name, profile, self.agent_env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
@@ -284,8 +298,7 @@ class Coordinator:
                         self._record_metadata(job_id, stage, name, exc.stage_metadata)
                         if exc.stage_metadata.get("contributed") is False:
                             no_retained_work = True
-                    if no_retained_work:
-                        exc.no_retained_work = True
+                    exc.no_retained_work = no_retained_work
                     if not isinstance(exc, Exception):
                         raise
                     if isinstance(profile, ApiProfile):
@@ -319,8 +332,7 @@ class Coordinator:
                     self.store.fallback(job_id, stage, name, f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", until)
                     break
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
-        if no_retained_work:
-            error.no_retained_work = True
+        error.no_retained_work = no_retained_work
         raise error
 
     def _record_metadata(self, job_id, stage, name, metadata):
@@ -343,7 +355,7 @@ class Coordinator:
         row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
                                     (job_id, stage)).fetchone()
         if row is None:
-            if git(workspace, "status", "--porcelain", "--untracked-files=all", env=self.agent_env):
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
                 raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
             sha = git(workspace, "rev-parse", "HEAD", env=self.agent_env)
             with self.store.db:
@@ -360,6 +372,9 @@ class Coordinator:
                                    "ModelIdentityMissing")
             git(workspace, "reset", "--hard", row[0], env=self.agent_env)
             git(workspace, "clean", "-fd", env=self.agent_env)
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
+                raise StageBlocked("reset left work outside the saved baseline; contributors retained",
+                                   "DirtyWorkspace")
             with self.store.db:
                 self.store.db.execute("UPDATE stages SET models=?, model=NULL WHERE job_id=? AND stage=?",
                                       (row[1], job_id, stage))

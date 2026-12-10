@@ -196,7 +196,7 @@ def test_changed_stage_sequence_requires_a_new_job(mixed_config, fake_env):
         c.run_job("demo", "j", "t")
 
 
-def test_reassigning_clears_the_old_conversation_but_keeps_it_in_the_log(mixed_config, fake_env):
+def test_reassigning_preserves_last_attempt_until_a_new_one_starts(mixed_config, fake_env):
     cfg, store = _setup(mixed_config)
     s = Scripted([], {"claude": [StageBlocked("no login")]})
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
@@ -206,5 +206,6 @@ def test_reassigning_clears_the_old_conversation_but_keeps_it_in_the_log(mixed_c
     # The API key is missing, so preflight blocks before any new conversation starts.
     env = {k: v for k, v in fake_env.items() if k != "INTERNAL_LLM_API_KEY"}
     rows = Coordinator(cfg, store, s.factory, env=env).run_job("demo", "j", "t")
-    assert rows[1].profile == "internal" and rows[1].conversation_id is None
+    assert rows[1].profile == "claude" and rows[1].conversation_id is not None
+    assert rows[1].configured_profile == "internal"
     assert "reassigned" in [a["outcome"] for a in store.attempt_log("j", "review")]

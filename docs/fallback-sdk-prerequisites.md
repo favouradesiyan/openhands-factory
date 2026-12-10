@@ -77,8 +77,12 @@ model remains excluded from subsequent independent review. Missing evidence,
 including an abrupt interruption before identity was checkpointed, fails closed.
 Opt-in `partial_work = "reset"` requires a clean Git baseline at stage entry;
 on failure/restart it resets tracked changes and removes nonignored untracked
-files to that saved stage baseline. It retains ignored files and discards the
-failed attempts' contributor identities while retaining the baseline's authors.
+files to that saved stage baseline. It never deletes ignored files or nested Git
+repositories. Reset requires a clean tracked baseline without ignored/untracked
+residue; if residue survives cleanup, it blocks and retains the contributor ledger.
+Use `preserve` for manual roots containing ignored `.venv` or `.oh-factory` state.
+Only a verified complete reset discards failed attempts' identities while retaining
+the baseline's authors.
 New baselines record whether capture preceded the first attempt. A legacy baseline
 without that evidence cannot clear unknown authorship; reset stops before changing
 the checkout rather than treating already-committed legacy work as a clean base.

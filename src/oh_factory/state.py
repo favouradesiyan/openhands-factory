@@ -288,7 +288,7 @@ class StateStore:
         return [StageRow(**{k: r[k] for k in StageRow.__dataclass_fields__}) for r in rows]
 
     def reassign(self, job_id: str, stage: str, profile: str, model: str | None, *, requested=None) -> None:
-        """Pick up role changes from config for a stage that has not completed."""
+        """Record role changes without replacing the last attempt's identity."""
         row = self.db.execute(
             "SELECT profile, model, configured_profile, configured_model, status FROM stages WHERE job_id=? AND stage=?",
             (job_id, stage),
@@ -304,28 +304,21 @@ class StateStore:
         if not changed:
             return
         with self.db:
-            # Keep the old conversation in the attempt log; status must not show it
-            # next to the new profile.
             self._log_attempt(
                 job_id, stage, "reassigned",
                 f"{row['profile']}/{row['model']} -> {profile}/{model}",
             )
-            self.db.execute(
-                "UPDATE stages SET profile=?, model=NULL, conversation_id=NULL"
-                " WHERE job_id=? AND stage=?",
-                (profile, job_id, stage),
-            )
 
-    def start_attempt(self, job_id: str, stage: str) -> int:
+    def start_attempt(self, job_id: str, stage: str, *, profile=None) -> int:
         with self.db:
             self.db.execute(
-                "UPDATE stages SET status='running', attempts=attempts+1, error=NULL,"
+                "UPDATE stages SET status='running', profile=coalesce(?,profile), attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
                 " models=CASE WHEN attempts=0 AND models IS NULL THEN '[]' ELSE models END,"
                 " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
                 " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
-                (time.time(), time.time(), job_id, stage),
+                (profile, time.time(), time.time(), job_id, stage),
             )
             self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
                             (stage, time.time(), job_id))
@@ -373,8 +366,10 @@ class StateStore:
 
     def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False) -> None:
         with self.db:
-            row = self.db.execute("SELECT status,model,models FROM stages WHERE job_id=? AND stage=?",
+            row = self.db.execute("SELECT status,model,models,error_code,error FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
+            if row["status"] == "blocked" and row["error_code"] == code and row["error"] == error:
+                return
             # Preserve an interrupted contributor before a delivery error hides the running state.
             if row["status"] == "running" and row["model"] is None and not no_retained_work:
                 models = json.loads(row["models"] or "[]")
