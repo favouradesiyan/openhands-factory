@@ -59,9 +59,9 @@ def main():
             else:
                 if "--delivery" in sys.argv or "--partial-work" in sys.argv:
                     os.chdir(params["cwd"])
-                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1", "models": {
-                    "currentModelId": "fake-default", "availableModels": [
-                        {"modelId": "fake-default", "name": "Default"}]}}})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1",
+                    "models": {"currentModelId": model, "availableModels": [
+                        {"modelId": model, "name": "Fixture default"}]}}})
         elif method in ("session/set_model", "session/set_config_option"):
             if "--ignore-model" in sys.argv:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})

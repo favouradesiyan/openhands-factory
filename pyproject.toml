@@ -27,6 +27,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "oh_factory._vendor" = ["LICENSE", "README.md", "NOTICE.md"]
+oh_factory = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

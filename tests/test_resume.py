@@ -67,8 +67,52 @@ def test_rerun_of_finished_job_does_nothing(mixed_config, fake_env):
     calls: list[str] = []
     s = Scripted(calls, {})
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
+    finished = tuple(store.db.execute("SELECT * FROM runs WHERE job_id='j'").fetchone())
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert calls == ["codex", "claude", "internal"]
+    assert tuple(store.db.execute("SELECT * FROM runs WHERE job_id='j'").fetchone()) == finished
+
+
+def test_restart_after_final_stage_repairs_run_completion(mixed_config, fake_env, monkeypatch):
+    from oh_factory.dashboard import Dashboard, Notifications
+
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
+    cfg, store = _setup(mixed_config)
+    calls = []
+    script = Scripted(calls, {})
+
+    def crash_before_finish(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(store, 'finish_run', crash_before_finish)
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(cfg, store, script.factory, env=fake_env).run_job('demo', 'j', 't')
+    rows = store.stages('j')
+    assert all(r.status == 'completed' for r in rows)
+    attempts = list(store.db.execute('SELECT * FROM attempts'))
+    events = list(store.db.execute('SELECT * FROM stage_events'))
+    assert store.db.execute("SELECT status FROM runs WHERE job_id='j'").fetchone()[0] == 'running'
+    store.close()
+
+    dashboard = Dashboard(cfg, cfg.state_db, stale_after=60)
+    notices = []
+    notifications = Notifications(dashboard, notices.append)
+    resumed = StateStore(cfg.state_db)
+    try:
+        result = Coordinator(cfg, resumed, script.factory, env=fake_env).run_job('demo', 'j', 't')
+        assert result == rows
+        assert calls == ['codex', 'claude', 'internal']
+        assert list(resumed.db.execute('SELECT * FROM attempts')) == attempts
+        assert list(resumed.db.execute('SELECT * FROM stage_events')) == events
+        run = dict(resumed.db.execute("SELECT * FROM runs WHERE job_id='j'").fetchone())
+        assert run['status'] == 'completed' and run['finished_at'] is not None
+        notifications.poll()
+        notifications.poll()
+        assert notices == ['completed']
+        monkeypatch.setattr('oh_factory.dashboard.time.time', lambda: run['finished_at'] + 120)
+        assert dashboard.snapshot('j')[0]['status'] == 'completed'
+    finally:
+        resumed.close()
 
 
 def test_blocked_stage_persists_error_and_stops(mixed_config, fake_env):

@@ -17,6 +17,11 @@ Before designing or coding any issue:
 3. Plan reviewers reject custom code that duplicates an existing skill or SDK feature.
 
 ## Working rules
+- Use Conventional Commits for every new commit, including squash merge titles:
+  `type(scope): description` (scope is optional). For example, `feat(gitlab): support draft MRs`,
+  `fix(dashboard): bound log redaction`, or `docs: clarify setup`.
+- Mark breaking changes with `!` after the type/scope or a `BREAKING CHANGE:` footer.
+- Never create a Git branch whose name contains `codex`; use a ticket-based or descriptive name.
 - Run tests with `python -m pytest`; tests must be credential-free.
 - Do not commit, push, or call real provider or GitHub APIs from an implementation stage.
 - Keep authentication out of config, prompts, and CI.

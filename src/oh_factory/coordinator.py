@@ -58,6 +58,9 @@ class Coordinator:
                           if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
         self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
+        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env)
+
+
         self.scms = {} if scms is None else dict(scms)
 
     def scm(self, project_name):
@@ -131,6 +134,11 @@ class Coordinator:
                 f"job {job_id!r} already exists with a different task; "
                 f"use a new job id or the original task text"
             )
+        rows = self.store.stages(job_id)
+        if rows and all(r.status == "completed" for r in rows):
+            self.store.finish_run(job_id, "completed")
+            return rows
+        self.store.begin_run(job_id, project_name)
         workspace = Path(project.workspace).expanduser().resolve()
         rows = {r.stage: r for r in self.store.stages(job_id)}
         previous: StageRow | None = None
@@ -160,7 +168,11 @@ class Coordinator:
                 )
                 break
             previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
-        return self.store.stages(job_id)
+        rows = self.store.stages(job_id)
+        blocked = next((r for r in rows if r.status == "blocked"), None)
+        self.store.finish_run(job_id, "blocked" if blocked else "completed",
+                              blocked.error_code if blocked else None, blocked.error if blocked else None)
+        return rows
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None):
@@ -241,6 +253,8 @@ class Coordinator:
                     with agent_environment(self.agent_env):
                         result = executor.run_stage(attempt_prompt, workspace, model,
                             lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir)
+                    if lease:
+                        lease.check()
                     self._record_metadata(job_id, stage, name, result.metadata)
                     actual_models = self.store.contributing_models(job_id, stage)
                     if require_independent and (not actual_models or
@@ -256,6 +270,8 @@ class Coordinator:
                          "requested_model": requested[1], "usage": result.metadata})
                     return next(r for r in self.store.stages(job_id) if r.stage == stage)
                 except BaseException as exc:
+                    if lease:
+                        lease.check()
                     if hasattr(exc, "stage_metadata"):
                         self._record_metadata(job_id, stage, name, exc.stage_metadata)
                     if not isinstance(exc, Exception):

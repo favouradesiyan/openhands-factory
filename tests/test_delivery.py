@@ -250,7 +250,7 @@ def test_implementer_leaves_changes_uncommitted_and_the_coordinator_commits(deli
     result = submit(delivery)
     assert result["status"] == "published", result
     assert seen["status"] == ""
-    assert seen["log"].endswith("|Implement demo:issue-3")  # made by the coordinator, not the agent
+    assert seen["log"].endswith("|feat: implement demo:issue-3")  # made by the coordinator, not the agent
 
 
 def test_oversized_pr_metadata_blocks_before_push(delivery):

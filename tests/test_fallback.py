@@ -157,15 +157,22 @@ def test_coordinator_backoff_then_fallback_and_reset_time(tmp_path, no_backoff):
                 if name == "primary":
                     error = ProviderFailure("429", "ProviderUnavailable", transient=True, retry_after=3,
                                             reset_at=4_000_000_000)
-                    error.stage_metadata = {"model": model}
+                    error.stage_metadata = {"model": model, "tokens": {"total_tokens": 11}, "cost": 0.1}
                     raise error
-                return StageResult("ok", "ok", {}, {"model": model})
+                return StageResult("ok", "ok", {}, {"model": model, "tokens": {"total_tokens": 22}, "cost": 0.2})
         return Executor()
     store = StateStore(cfg.state_db)
     assert Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")[0].status == "completed"
     assert calls == ["primary"] * 3 + ["fallback"]
     assert no_backoff == [3, 4]
     assert store.circuit("primary")["unavailable_until"] == 4_000_000_000
+
+    events = [dict(r) for r in store.db.execute("SELECT * FROM stage_events ORDER BY at")]
+    failures = [json.loads(r["data"]) for r in events if r["event"] in ("retry", "fallback")]
+    assert len(failures) == 3
+    assert all(json.loads(r["tokens"])["total_tokens"] == 11 and r["cost"] == 0.1 for r in failures)
+    final = json.loads(events[-1]["data"])
+    assert json.loads(final["tokens"])["total_tokens"] == 22 and final["cost"] == 0.2
 
 
 @pytest.mark.parametrize("change", [

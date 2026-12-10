@@ -18,6 +18,23 @@ CREATE TABLE IF NOT EXISTS stage_baselines (
 CREATE TABLE IF NOT EXISTS profile_circuits (
     profile TEXT PRIMARY KEY, unavailable_until REAL NOT NULL, reason TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS runs (
+    job_id TEXT PRIMARY KEY, project TEXT NOT NULL,
+    source_kind TEXT NOT NULL DEFAULT 'brief', source_ref TEXT, parent TEXT,
+    branch TEXT, draft_url TEXT, status TEXT NOT NULL DEFAULT 'pending',
+    current_stage TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    finished_at REAL, error_code TEXT, error TEXT
+);
+CREATE TABLE IF NOT EXISTS stage_events (
+    job_id TEXT NOT NULL, stage TEXT NOT NULL, attempt INTEGER NOT NULL,
+    event TEXT NOT NULL, at REAL NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS redactions (
+    length INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(length, digest)
+);
+
+
+
 CREATE TABLE IF NOT EXISTS features (
     feature_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );
@@ -103,7 +120,8 @@ class StateStore:
         columns = {r[1] for r in self.db.execute("PRAGMA table_info(stages)")}
         for name, kind in {"input_sha": "TEXT", "configured_model": "TEXT",
                            "configured_profile": "TEXT", "models": "TEXT", "fallback_reason": "TEXT",
-                           "tokens": "TEXT", "cost": "REAL"}.items():
+                           "tokens": "TEXT", "cost": "REAL", "started_at": "REAL", "finished_at": "REAL",
+                           "log_path": "TEXT"}.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE stages ADD COLUMN {name} {kind}")
                 if name in ("configured_model", "configured_profile"):
@@ -112,6 +130,10 @@ class StateStore:
             self.db.execute("UPDATE stages SET model=NULL")
         if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
+        self.db.execute(
+            "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
+            " SELECT job_id,project,created_at,created_at FROM jobs"
+        )
         self.db.commit()
 
     def circuit(self, profile):
@@ -134,6 +156,7 @@ class StateStore:
             self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
                             (reason, job_id, stage))
             self._log_attempt(job_id, stage, "fallback", f"{profile}: {reason}")
+            self._stage_event(job_id, stage, "fallback")
 
     def stage_metadata(self, job_id, stage, metadata):
         with self.db:
@@ -157,6 +180,51 @@ class StateStore:
     def log_attempt(self, job_id, stage, outcome, detail):
         with self.db:
             self._log_attempt(job_id, stage, outcome, detail)
+            if outcome == "retry":
+                self._stage_event(job_id, stage, "retry")
+
+    def capture_environment(self, *environments):
+        from .redaction import fingerprints
+        with self.db:
+            self.db.executemany("INSERT OR IGNORE INTO redactions VALUES (?,?)",
+                                fingerprints(environments))
+
+    def begin_run(self, job_id, project, source_kind="brief", source_ref=None, parent=None):
+        now = time.time()
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO runs(job_id,project,source_kind,source_ref,parent,"
+                "created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
+                (job_id, project, source_kind, source_ref, parent, now, now),
+            )
+            self.db.execute(
+                "UPDATE runs SET status='running', finished_at=NULL, error=NULL, error_code=NULL,"
+                " updated_at=? WHERE job_id=?", (now, job_id),
+            )
+
+    def finish_run(self, job_id, status, error_code=None, error=None):
+        now = time.time()
+        with self.db:
+            self.db.execute(
+                "UPDATE runs SET status=?,updated_at=?,finished_at=?,error_code=?,error=?"
+                " WHERE job_id=? AND (status!=? OR finished_at IS NULL"
+                " OR error_code IS NOT ? OR error IS NOT ?)",
+                (status, now, now, error_code, error, job_id, status, error_code, error),
+            )
+
+    def run_phase(self, job_id, phase):
+        with self.db:
+            self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
+                            (phase, time.time(), job_id))
+
+    def _stage_event(self, job_id, stage, event):
+        row = dict(self.db.execute("SELECT * FROM stages WHERE job_id=? AND stage=?",
+                                   (job_id, stage)).fetchone())
+        data = {k: row[k] for k in ("role", "profile", "model", "configured_profile", "configured_model",
+                                    "models", "fallback_reason", "conversation_id", "evidence_id",
+                                    "started_at", "finished_at", "tokens", "cost", "error_code", "error")}
+        self.db.execute("INSERT INTO stage_events VALUES (?,?,?,?,?,?)",
+                        (job_id, stage, row["attempts"], event, time.time(), json.dumps(data)))
 
     def close(self) -> None:
         self.db.close()
@@ -164,6 +232,10 @@ class StateStore:
     def seed_job(self, job_id: str, project: str, task: str, stages: list[dict]) -> None:
         """Idempotently create a job and its stage rows (existing rows untouched)."""
         with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at) VALUES (?,?,?,?)",
+                (job_id, project, time.time(), time.time()),
+            )
             self.db.execute(
                 "INSERT OR IGNORE INTO jobs VALUES (?,?,?,?)",
                 (job_id, project, task, time.time()),
@@ -218,16 +290,30 @@ class StateStore:
         with self.db:
             self.db.execute(
                 "UPDATE stages SET status='running', attempts=attempts+1, error=NULL,"
-                " error_code=NULL, conversation_id=NULL, model=NULL, updated_at=?"
+                " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
+                " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
+                " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
-                (time.time(), job_id, stage),
+                (time.time(), time.time(), job_id, stage),
             )
+            self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
+                            (stage, time.time(), job_id))
+            self._stage_event(job_id, stage, "started")
         return self.db.execute(
             "SELECT attempts FROM stages WHERE job_id=? AND stage=?", (job_id, stage)
         ).fetchone()[0]
 
     def record_conversation(self, job_id: str, stage: str, conversation_id: str) -> None:
+        log_path = None
+        if self.path != ":memory:":
+            try:
+                log_path = str(Path(self.path).resolve().parent / "conversations" /
+                               uuid.UUID(conversation_id).hex / "events")
+            except ValueError:
+                pass
         with self.db:
+            self.db.execute("UPDATE stages SET log_path=? WHERE job_id=? AND stage=?",
+                            (log_path, job_id, stage))
             self.db.execute(
                 "UPDATE stages SET conversation_id=?, updated_at=? WHERE job_id=? AND stage=?",
                 (conversation_id, time.time(), job_id, stage),
@@ -247,20 +333,22 @@ class StateStore:
         with self.db:
             self.db.execute(
                 "UPDATE stages SET status='completed', output=?, evidence_id=?,"
-                " updated_at=? WHERE job_id=? AND stage=?",
-                (output, evidence_id, time.time(), job_id, stage),
+                " finished_at=?, updated_at=? WHERE job_id=? AND stage=?",
+                (output, evidence_id, time.time(), time.time(), job_id, stage),
             )
             self._log_attempt(job_id, stage, "completed", json.dumps(evidence))
+            self._stage_event(job_id, stage, "finished")
         return evidence_id
 
     def block(self, job_id: str, stage: str, code: str, error: str) -> None:
         with self.db:
             self.db.execute(
-                "UPDATE stages SET status='blocked', error_code=?, error=?, updated_at=?"
+                "UPDATE stages SET status='blocked', error_code=?, error=?, finished_at=?, updated_at=?"
                 " WHERE job_id=? AND stage=?",
-                (code, error, time.time(), job_id, stage),
+                (code, error, time.time(), time.time(), job_id, stage),
             )
             self._log_attempt(job_id, stage, "blocked", f"{code}: {error}")
+            self._stage_event(job_id, stage, "blocked")
 
     def _log_attempt(self, job_id: str, stage: str, outcome: str, detail: str) -> None:
         row = self.db.execute(
@@ -284,7 +372,15 @@ class StateStore:
         return json.loads(row[0]) if row else None
 
     def save_delivery(self, job_id: str, data: dict) -> None:
+        now = time.time()
+        data.setdefault("created_at", now)
+        data["updated_at"] = now
         with self.db:
+            self.db.execute(
+                "UPDATE runs SET source_kind='issue',source_ref=?,branch=?,draft_url=?,"
+                "updated_at=? WHERE job_id=?",
+                (data.get("issue"), data.get("branch"), data.get("draft_url"), now, job_id),
+            )
             self.db.execute(
                 "INSERT INTO deliveries VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",
                 (job_id, json.dumps(data)),
