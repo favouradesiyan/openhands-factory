@@ -6,6 +6,7 @@ Config is trusted local TOML. It holds launch commands as argv lists and the
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
@@ -101,8 +102,25 @@ DEFAULT_STAGES = [
 ]
 
 
+DELIVERY_STAGES = [
+    Stage(name=role, role=role, prompt="{task}")
+    for role in ("planner", "plan_reviewer", "implementer", "diff_reviewer")
+]
+
+
 class Project(_Model):
     workspace: str = "."
+    scm: Literal["github"] | None = None
+    repo: str | None = None
+    token_env: str | None = None
+    base_branch: str = "main"
+    ready_label: str = "factory:ready"
+    publication: Literal["dry-run", "enabled"] = "dry-run"
+    branch_prefix: str = "factory/"
+    checks: list[str] = Field(default_factory=list)
+    check_timeout: float = Field(default=600, gt=0)
+    lease_seconds: float = Field(default=120, ge=1)
+
     roles: dict[str, RoleAssignment]
     stages: list[Stage] = Field(default_factory=lambda: list(DEFAULT_STAGES))
 
@@ -114,7 +132,28 @@ class Project(_Model):
                 k: {"profile": v} if isinstance(v, str) else v
                 for k, v in data["roles"].items()
             }}
+        if isinstance(data, dict) and data.get("scm") and "stages" not in data:
+            data = {**data, "stages": list(DELIVERY_STAGES)}
         return data
+
+    @model_validator(mode="after")
+    def _delivery(self):
+        if self.scm:
+            if not self.repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):
+                raise ValueError("delivery requires an owner/repository repo")
+            if (not self.token_env or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.token_env)
+                    or not self.ready_label or not self.checks or any(not c.strip() for c in self.checks)):
+                raise ValueError("delivery requires token_env, ready_label and checks")
+            if (not re.fullmatch(r"[A-Za-z0-9_-]+/", self.branch_prefix)
+                    or "codex" in self.branch_prefix.lower()):
+                raise ValueError("branch_prefix must be a bot-owned prefix ending in / (no codex)")
+            if not self.base_branch or self.base_branch.startswith("-"):
+                raise ValueError("invalid base_branch")
+            if [s.name for s in self.stages] != [s.name for s in DELIVERY_STAGES] or any(
+                s.role != s.name for s in self.stages
+            ):
+                raise ValueError("delivery stages must be planner, plan_reviewer, implementer, diff_reviewer")
+        return self
 
 
 class FactoryConfig(_Model):
@@ -140,6 +179,14 @@ class FactoryConfig(_Model):
                         f"project {pname!r}: role {role!r} uses unknown "
                         f"profile {assignment.profile!r}"
                     )
+        publisher_vars = {p.token_env for p in self.projects.values() if p.scm}
+        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+        for profile in self.profiles.values():
+            key = profile.api_key_env
+            if isinstance(profile, AcpProfile) and profile.auth == "api_key":
+                key = profile.effective_api_key_env
+            if key and key in publisher_vars:
+                raise ValueError("publisher token variables cannot be used as agent API keys")
         return self
 
 

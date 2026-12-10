@@ -1,0 +1,85 @@
+# OpenHands station interoperability
+
+The factory complements the [OpenHands extension stations](https://github.com/OpenHands/extensions/tree/main/skills).
+It uses the OpenHands SDK for agent conversations and ACP execution, while coordinating
+separate planner, plan reviewer, implementer and diff reviewer roles. The station
+behavior described here was checked against extensions commit
+`c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8` and SDK 1.67.0.
+
+## Before the factory: issue triage
+
+Run [github-issue-triage](https://github.com/OpenHands/extensions/tree/main/skills/github-issue-triage)
+to clarify requirements and acceptance criteria. Its configured publication policy
+can apply `ready-for-dev`. Set the existing factory project configuration to match:
+
+```toml
+[projects.sandbox]
+ready_label = "ready-for-dev"
+```
+
+The default remains `factory:ready`. The planner already receives the complete
+saved issue body, including triage acceptance criteria. **`Depends on: #N`
+semantics are not yet honored here**: a ready label does not establish that
+dependencies are complete. Keep dependency readiness under manual control.
+
+Intake binds a hash of the issue title and body. A changed title or body blocks
+publication with `RequirementsChanged`; reconcile the saved task, spec and
+implementation and obtain fresh checks and reviews before retrying. Saved deliveries
+without an intake snapshot also require reconciliation; a retry cannot silently
+adopt the current requirements.
+
+## After the factory: review and delivery watchdog
+
+The factory publishes a draft with the issue link, exact reviewed SHA, stage
+evidence identifiers, check summaries and AI disclosure of the roles/models used.
+Verbose description sections are limited to a 50,000-character summary, with
+ownership and evidence metadata appended afterward. Full output remains in local
+evidence. This follows the description convention in
+[github-issue-to-pr](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/github-issue-to-pr/scripts/main.py#L861-L868).
+
+Use [github-pr-reviewer](https://github.com/OpenHands/extensions/tree/main/skills/github-pr-reviewer)
+for a subsequent PR review. **Drafts need an explicit review trigger**, such as
+the station's configured trigger label or an explicit reviewer request; do not
+expect an unrequested draft to be discovered for review. Maintainers decide when
+to mark the draft ready.
+
+For [github-delivery-watchdog](https://github.com/OpenHands/extensions/tree/main/skills/github-delivery-watchdog),
+set its `branch_prefix` to **`factory/issue`** for the factory's default
+`factory/issue-N` branches (the factory itself uses `branch_prefix = "factory/"`).
+Align its base branch with the factory's. Watchdog merge gates require an open,
+non-draft, mergeable PR, a current base, passing CI, and successful
+`software-factory/tests` and `software-factory/review` statuses on the exact head.
+Other reported commit statuses must also pass.
+
+**No producer of `software-factory/tests` or `software-factory/review` exists yet
+in this factory or the audited relevant station bundles.** A later upstream review
+does not automatically publish those statuses. Configuring the branch prefix and
+running the reviewer therefore does not complete an automatic merge handoff.
+Status publishing is tracked in a follow-up issue.
+
+## Revision ownership and retained custom code
+
+Revisions from upstream stations are **not fed back into the coordinator**.
+`tick` skips published jobs, and publication rejects unexpected remote heads.
+Upstream issue-to-PR revisions or watchdog base updates can change that head;
+they do not re-enter the factory's planner/reviewer pipeline. Keep revisions
+manually coordinated until a separately reviewed integration preserves these
+boundaries. A published job is not an automatic revision loop.
+
+The retained custom pieces provide per-role profile/model selection, independent
+cross-model reviews, durable role coordination, and an exact-SHA publication gate.
+Credential isolation keeps publisher tokens out of agent/check environments,
+keeps remotes credential-free, and pushes through a trusted staging repository.
+The audited station workflows and SDK do not replace this combination of role
+coordination and credential boundaries. Existing SDK execution, SCM injection,
+ownership checks, leases and review protocols remain in use.
+
+Skill loading, a pinned upstream transport adapter, status publication and
+`Depends on:` handling are deferred to the follow-up issue; this integration
+guide does not implement them.
+
+## Recovery and edge cases
+
+- **`RequirementsChanged`.** If an issue's title or body changes after intake, the factory blocks and will not publish against stale requirements. There is no automated re-plan yet: restore the original issue text to continue. A `retry` command is tracked in issue #15.
+- **Edited after publication.** `submit` checks the snapshot before anything else, so editing an already published issue moves the stored status from `published` to `blocked`; the recorded draft URL is kept.
+- **Commits.** Implementers leave changes uncommitted; the coordinator commits them, so the reviewed and published commit is always created by trusted code.

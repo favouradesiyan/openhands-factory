@@ -11,6 +11,8 @@ by FAKE_ACP_LOG so tests can assert the handshake really happened.
 import json
 import os
 import sys
+import subprocess
+from pathlib import Path
 
 AUTH_REQUIRED = "--auth-required" in sys.argv
 PROMPT_AUTH_ERROR = "--prompt-auth-error" in sys.argv  # expired login mid-turn
@@ -39,7 +41,9 @@ def main():
         method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
         if method is None:
             continue  # a response to something we never sent
-        log({"method": method})
+        log({"method": method, "publisher_present": any(
+            k in os.environ for k in ("PUBLISHER_SECRET", "GH_TOKEN", "GITHUB_TOKEN")
+        )})
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": mid, "result": {
                 "protocolVersion": 1,
@@ -52,6 +56,8 @@ def main():
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32000, "message": "Authentication required"}})
             else:
+                if "--delivery" in sys.argv:
+                    os.chdir(params["cwd"])
                 send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1"}})
         elif method in ("session/set_model", "session/set_config_option"):
             model = params.get("modelId") or params.get("value") or model
@@ -67,11 +73,22 @@ def main():
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32000, "message": "Authentication required"}})
                 continue
+            reply = f"fake-acp[{model}] saw: {text}"
+            if "--delivery" in sys.argv:
+                if text.startswith("Write a scoped"):
+                    reply = "Add answer.txt containing 42. Check its contents."
+                elif text.startswith("Implement the approved"):
+                    Path("answer.txt").write_text("42\n")
+                    subprocess.run(["git", "add", "answer.txt"], check=True)
+                    subprocess.run(["git", "commit", "-m", "Add answer"], check=True, stdout=subprocess.DEVNULL)
+                    reply = "Implemented and committed."
+                else:
+                    reply = "Meets the acceptance criteria.\nVERDICT: APPROVE"
             send({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": params["sessionId"],
                 "update": {"sessionUpdate": "agent_message_chunk",
                            "content": {"type": "text",
-                                       "text": f"fake-acp[{model}] saw: {text}"}},
+                                       "text": reply}},
             }})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         elif mid is not None:

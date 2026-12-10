@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import os
 import re
-import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .auth import check_profile
-from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
+from .config import ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
+from .environment import agent_environment
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
 
@@ -43,7 +43,16 @@ class Coordinator:
     ):
         self.config, self.store = config, store
         self.executor_factory = executor_factory
-        self.env = os.environ if env is None else env
+        self.publisher_env = dict(os.environ if env is None else env)
+        publisher_vars = {p.token_env for p in config.projects.values() if p.token_env}
+        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+        secrets = {source[k] for source in (os.environ, self.publisher_env)
+                   for k in publisher_vars if source.get(k)}
+        self.env = {k: v for k, v in self.publisher_env.items()
+                    if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
+        self.agent_env = {k: v for k, v in os.environ.items()
+                          if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
+        self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
 
     def run_job(self, project_name: str, job_id: str, task: str) -> list[StageRow]:
@@ -84,8 +93,6 @@ class Coordinator:
                 f"job {job_id!r} already exists with a different task; "
                 f"use a new job id or the original task text"
             )
-        persistence_dir = Path(self.store.path).parent / "conversations" \
-            if self.store.path != ":memory:" else None
         workspace = Path(project.workspace).expanduser().resolve()
         rows = {r.stage: r for r in self.store.stages(job_id)}
         previous: StageRow | None = None
@@ -94,35 +101,13 @@ class Coordinator:
             if row.status == "completed":
                 previous = row
                 continue
-            if row.status == "running":
-                # The coordinator died mid-turn; that conversation is abandoned.
-                self.store.mark_interrupted(job_id, stage.name)
-            assignment = project.roles[stage.role]
-            self.store.reassign(
-                job_id, stage.name, assignment.profile,
-                assignment.model or getattr(self.config.profiles[assignment.profile], "model", None),
-            )
-            row = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
-            profile = self.config.profiles[row.profile]
             try:
-                if not self.skip_preflight:
-                    check_profile(row.profile, profile, self.env)
                 prompt = render(
-                    stage.prompt,
-                    task=task,
+                    stage.prompt, task=task,
                     previous_stage=previous.stage if previous else "",
                     previous_output=(previous.output or "") if previous else "",
                 )
-                self.store.start_attempt(job_id, stage.name)
-                result = self.executor_factory(row.profile, profile, self.env).run_stage(
-                    prompt,
-                    workspace,
-                    row.model,
-                    lambda cid, s=stage.name: self.store.record_conversation(
-                        job_id, s, cid
-                    ),
-                    persistence_dir,
-                )
+                self.execute_stage(project_name, job_id, stage.name, prompt, workspace)
             except StageBlocked as exc:
                 self.store.block(job_id, stage.name, exc.code, str(exc))
                 break
@@ -131,6 +116,50 @@ class Coordinator:
                     job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}"
                 )
                 break
-            self.store.complete(job_id, stage.name, result.output, result.evidence)
             previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
         return self.store.stages(job_id)
+
+    def execute_stage(self, project_name, job_id, stage, prompt, workspace,
+                      independent_from=None, require_independent=False, lease=None):
+        row = next(r for r in self.store.stages(job_id) if r.stage == stage)
+        if row.status != "completed":
+            if row.status == "running":
+                self.store.mark_interrupted(job_id, stage)
+            assignment = self.config.projects[project_name].roles[row.role]
+            self.store.reassign(
+                job_id, stage, assignment.profile,
+                assignment.model or self.config.profiles[assignment.profile].model,
+            )
+            row = next(r for r in self.store.stages(job_id) if r.stage == stage)
+        if require_independent and (
+            not independent_from or not row.model or independent_from == row.model
+        ):
+            raise StageBlocked("independent review requires different known model IDs", "ModelConflict")
+        if row.status == "completed":
+            return row
+        profile = self.config.profiles[row.profile]
+        if not self.skip_preflight:
+            check_profile(row.profile, profile, self.env)
+        if lease:
+            lease.check()
+        self.store.start_attempt(job_id, stage)
+        persistence_dir = Path(self.store.path).parent / "conversations" \
+            if self.store.path != ":memory:" else None
+        with agent_environment(self.agent_env):
+            result = self.executor_factory(row.profile, profile, self.agent_env).run_stage(
+                prompt, workspace, row.model,
+                lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
+            )
+        if lease:
+            lease.check()
+        evidence = {**result.evidence, "input_sha": row.input_sha, "model": row.model}
+        self.store.complete(job_id, stage, result.output, evidence)
+        return next(r for r in self.store.stages(job_id) if r.stage == stage)
+
+    def tick(self, project_name, scm=None):
+        from .delivery import Delivery
+        return Delivery(self, project_name, scm).tick()
+
+    def submit(self, project_name, issue_number, scm=None):
+        from .delivery import Delivery
+        return Delivery(self, project_name, scm).submit(issue_number)

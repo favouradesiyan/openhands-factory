@@ -1,0 +1,146 @@
+"""GitHub wire format and guarded publication without network or pushes."""
+
+import json
+import subprocess
+
+import pytest
+
+from oh_factory.errors import StageBlocked
+from oh_factory.scm import GitHub
+from test_delivery import FakeSCM
+
+
+@pytest.fixture
+def github():
+    return GitHub("owner/repo", "PUBLISHER_SECRET", env={"PUBLISHER_SECRET": "sentinel"})
+
+
+def issue_json(number=3, **extra):
+    return {"number": number, "title": "Title", "body": "Body", "html_url": f"https://github.com/owner/repo/issues/{number}",
+            "labels": [{"name": "factory:ready"}], "state": "open", **extra}
+
+
+def draft_json(**extra):
+    return {"number": 7, "html_url": "https://github.com/owner/repo/pull/7",
+            "base": {"repo": {"full_name": "owner/repo"}, "ref": "main"},
+            "head": {"repo": {"full_name": "owner/repo"}, "ref": "factory/issue-3", "sha": "reviewed"},
+            "body": "<!-- oh-factory issue: https://github.com/owner/repo/issues/3 -->",
+            "draft": True, "state": "open", **extra}
+
+
+def test_api_uses_explicit_publisher_environment(github, monkeypatch):
+    def run(command, **kwargs):
+        assert command[:5] == ["gh", "api", "--hostname", "github.com", "repos/owner/repo/issues/3"]
+        assert kwargs["env"]["GH_TOKEN"] == "sentinel"
+        return subprocess.CompletedProcess(command, 0, json.dumps(issue_json()), "")
+    monkeypatch.setattr(subprocess, "run", run)
+    assert github.get_issue(3).number == 3
+    assert "sentinel" not in github.agent_env.values()
+
+
+def test_intake_paginates_and_excludes_pull_requests(github, monkeypatch):
+    def api(path, **kwargs):
+        assert "labels=factory%3Aready" in path and kwargs["pages"]
+        return [[issue_json(), issue_json(4, pull_request={})], [issue_json(5)]]
+    monkeypatch.setattr(github, "_api", api)
+    assert [i.number for i in github.eligible_issues("factory:ready")] == [3, 5]
+
+
+def test_explicit_source_cannot_be_a_pr(github, monkeypatch):
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: issue_json(pull_request={}))
+    with pytest.raises(StageBlocked, match="must be an issue"):
+        github.get_issue(3)
+
+
+def test_lookup_uses_stable_branch_and_rejects_ambiguity(github, monkeypatch):
+    def api(path, **kwargs):
+        assert "state=all" in path and "owner%3Afactory%2Fissue-3" in path
+        return [[draft_json()]]
+    monkeypatch.setattr(github, "_api", api)
+    assert github.find_draft("factory/issue-3").sha == "reviewed"
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: [[draft_json(), draft_json()]])
+    with pytest.raises(StageBlocked, match="multiple PRs"):
+        github.find_draft("factory/issue-3")
+
+
+def test_remote_lookup_does_not_accept_prefix_matches(github, monkeypatch):
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: [
+        {"ref": "refs/heads/factory/issue-30", "object": {"sha": "other"}}
+    ])
+    assert github.remote_head("factory/issue-3") is None
+
+
+@pytest.mark.parametrize("expected", [None, "previous"])
+def test_push_uses_trusted_repo_and_exact_remote_lease(github, monkeypatch, tmp_path, expected):
+    calls = []
+    def fake_git(workspace, *args, env):
+        calls.append((workspace, args, env))
+        if args[0] != "push":
+            assert "sentinel" not in env.values()
+        return ""
+    monkeypatch.setattr("oh_factory.scm.git", fake_git)
+    github.push(tmp_path, "factory/issue-3", "reviewed", expected)
+    workspace, args, env = calls[-1]
+    assert workspace != tmp_path
+    assert args == ("push", f"--force-with-lease=refs/heads/factory/issue-3:{expected or ''}",
+                    "https://github.com/owner/repo.git", "reviewed:refs/heads/factory/issue-3")
+    assert env["GH_TOKEN"] == "sentinel"
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert not (tmp_path / ".git").exists()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_publication_creates_or_updates_one_linked_draft(github, monkeypatch, existing):
+    issue = FakeSCM().issues[3]
+    draft = github._draft(draft_json()) if existing else None
+    monkeypatch.setattr(github, "find_draft", lambda branch: draft)
+    def api(path, method, data):
+        assert method == ("PATCH" if existing else "POST")
+        assert path == ("repos/owner/repo/pulls/7" if existing else "repos/owner/repo/pulls")
+        assert data["body"] == draft_json()["body"]
+        if not existing:
+            assert data["draft"] is True
+        return draft_json()
+    monkeypatch.setattr(github, "_api", api)
+    assert github.publish(issue, "main", "factory/issue-3", "reviewed", draft_json()["body"]).number == 7
+
+
+def test_publish_rechecks_ready_for_review_before_update(github, monkeypatch):
+    monkeypatch.setattr(github, "find_draft", lambda branch: github._draft(draft_json(draft=False)))
+    with pytest.raises(StageBlocked, match="does not match"):
+        github.publish(FakeSCM().issues[3], "main", "factory/issue-3", "reviewed", "body")
+
+
+def test_provider_errors_do_not_persist_output_or_credentials(github, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 1, "sentinel", "sentinel"))
+    with pytest.raises(StageBlocked) as error:
+        github.get_issue(3)
+    assert "sentinel" not in str(error.value)
+
+
+def test_bundle_staging_contains_reviewed_commit_without_pushing(github, monkeypatch, tmp_path):
+    from oh_factory.scm import git
+    scm = FakeSCM()
+    workspace = tmp_path / "workspace"
+    scm.checkout(workspace, "main", "factory/issue-3")
+    sha = git(workspace, "rev-parse", "HEAD")
+    called = []
+    def local_git(path, *args, env):
+        if args[0] == "push":
+            called.append(args)
+            assert path != workspace
+            assert git(path, "rev-parse", "FETCH_HEAD") == sha
+            return ""
+        return git(path, *args, env=env)
+    monkeypatch.setattr("oh_factory.scm.git", local_git)
+    github.push(workspace, "factory/issue-3", sha, None)
+    assert len(called) == 1
+
+
+def test_missing_gh_is_an_actionable_block(github, monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("gh")
+    monkeypatch.setattr(subprocess, "run", missing)
+    with pytest.raises(StageBlocked, match="check gh"):
+        github.get_issue(3)

@@ -42,3 +42,24 @@ def test_smoke_runs_fixture_roles_and_status(mixed_config, fake_env, monkeypatch
 def test_doctor_rejects_unknown_project(mixed_config, capsys):
     assert main(["doctor", "-c", str(mixed_config), "--project", "nope"]) == 2
     assert "unknown project 'nope'" in capsys.readouterr().err
+
+
+def test_delivery_commands_dispatch_and_report(mixed_config, monkeypatch, capsys):
+    calls = []
+    class DeliveryCoordinator:
+        def __init__(self, cfg, store):
+            pass
+
+        def tick(self, project):
+            calls.append(("tick", project))
+            return None
+
+        def submit(self, project, number):
+            calls.append(("submit", project, number))
+            return {"job_id": "demo:issue-3", "status": "blocked", "error_code": "CheckFailed", "error": "check failed"}
+
+    monkeypatch.setattr("oh_factory.cli.Coordinator", DeliveryCoordinator)
+    assert main(["tick", "-c", str(mixed_config), "--project", "demo"]) == 0
+    assert main(["submit", "-c", str(mixed_config), "--project", "demo", "--issue", "3"]) == 2
+    assert calls == [("tick", "demo"), ("submit", "demo", 3)]
+    assert "CheckFailed" in capsys.readouterr().out

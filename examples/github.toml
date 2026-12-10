@@ -1,0 +1,32 @@
+# Replace the model IDs and repository with an approved sandbox before use.
+state_db = ".oh-factory/state.db"
+
+[profiles.implementer]
+kind = "acp"
+provider = "codex"
+model = "set-your-codex-model"
+
+[profiles.reviewer]
+kind = "api"
+model = "openai/set-your-review-model"
+api_key_env = "REVIEWER_API_KEY"
+
+[projects.sandbox]
+scm = "github"
+repo = "owner/sandbox"
+token_env = "FACTORY_GITHUB_TOKEN"
+base_branch = "main"
+workspace = ".oh-factory/work"
+ready_label = "factory:ready"
+branch_prefix = "factory/"
+checks = ["python -m pytest"]
+check_timeout = 600
+lease_seconds = 120
+publication = "dry-run"
+
+# Delivery-aware defaults supply these four stages; no stages list is needed.
+[projects.sandbox.roles]
+planner = "implementer"
+plan_reviewer = "reviewer"
+implementer = "implementer"
+diff_reviewer = "reviewer"

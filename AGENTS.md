@@ -1,0 +1,22 @@
+# Agent instructions
+
+## Companion to OpenHands: reuse first
+
+This project is a companion to OpenHands, not a replacement. Reuse the OpenHands SDK, Agent
+Server, Agent Canvas, Automations, and the skills in
+https://github.com/OpenHands/extensions/tree/main/skills wherever they already do the job.
+
+Custom code is limited to what OpenHands does not provide:
+- selecting a model or agent per role (Claude Code, Codex, API profiles), and
+- coordinating roles (role pipeline, independent cross-model review, state that survives restarts).
+
+Before designing or coding any issue:
+1. Survey the extensions skills and the SDK for existing behavior (for example `github-issue-to-pr`,
+   `github-pr-reviewer`, `gitlab-issue-to-mr`, `jira-issue-to-pr`, `github-delivery-watchdog`).
+2. In the plan, list what is reused and justify each piece of new custom code.
+3. Plan reviewers reject custom code that duplicates an existing skill or SDK feature.
+
+## Working rules
+- Run tests with `python -m pytest`; tests must be credential-free.
+- Do not commit, push, or call real provider or GitHub APIs from an implementation stage.
+- Keep authentication out of config, prompts, and CI.
