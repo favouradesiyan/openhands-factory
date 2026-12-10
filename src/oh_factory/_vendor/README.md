@@ -7,3 +7,6 @@ Only GitHubRepository.dependencies_complete is called, with an injected completi
 callback that records references and always continues. The repository class is
 never constructed and its authentication or transport functions are never called.
 Keep this module intact when updating the pin; test the adapter before upgrading.
+
+`feedback_checks.py` contains the pinned watchdog CI gate and reviewer selection
+helpers. See NOTICE.md and docs/feedback-plan.md for sources and reuse boundaries.

@@ -1,0 +1,521 @@
+"""Durable same-branch feedback coordination with local Git and fake SCM/executors."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from oh_factory.coordinator import Coordinator
+from oh_factory.feedback import Finding, FeedbackSnapshot
+from oh_factory.errors import StageBlocked
+from oh_factory.scm import git
+from oh_factory.state import StateStore
+from test_delivery import delivery, submit, enable, new_head
+
+
+def finding(delivery, source="pr-agent", **changes):
+    scm = delivery[2]
+    return replace(Finding(scm.draft.repo, scm.draft.number, scm.draft.sha, source, "signal-1",
+        "Missing validation in answer.txt; add a regression check.", "qodo[bot]", 42, True), **changes)
+
+
+def publish(delivery):
+    enable(delivery)
+    delivery[0].projects["demo"].feedback.review_bots = {"qodo[bot]": 42}
+    result = submit(delivery)
+    assert result["status"] == "published", result
+    return result
+
+
+def repair(delivery):
+    # A real working-tree edit, independently checked and committed by Delivery.
+    agents = delivery[3]
+    agents.hooks["implementer"] = lambda ws: (ws / "validation.txt").write_text(
+        str(agents.calls.count("implementer")))
+
+
+def restart(delivery):
+    cfg, store, scm, agents, _ = delivery
+    store.close()
+    store = StateStore(cfg.state_db)
+    return cfg, store, scm, agents, Coordinator(cfg, store, agents.factory, skip_preflight=True)
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize("source", ["pr-agent", "github-check", "gitlab-job"])
+def test_confirmed_feedback_repairs_same_branch_with_fresh_checks_and_review(delivery, provider, source):
+    cfg, store, scm, agents, c = delivery
+    cfg.projects["demo"].scm = provider
+    scm.canonical_repo = "https://gitlab.example/api/v4/projects/42"
+    scm.repo_aliases = {cfg.projects["demo"].repo, scm.canonical_repo}
+    old = publish(delivery)
+    scm.findings = [finding(delivery, source)]
+    repair(delivery)
+    result = c.tick("demo", scm)
+    assert result["status"] == "published", result
+    sha = result["reviewed_sha"]
+    assert sha != old["reviewed_sha"]
+    assert scm.creates == 1 and scm.updates == 1 and scm.pushes == 2
+    assert scm.draft.number == old["draft_number"]
+    assert scm.draft.branch == "factory/issue-3"
+    assert git(Path(result["workspace"]), "rev-parse", "HEAD^") == old["reviewed_sha"]
+    assert agents.calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer",
+                            "diff_reviewer", "implementer", "diff_reviewer"]
+    rows = store.stages(result["job_id"])
+    assert rows[-1].input_sha == result["checks"]["sha"] == sha
+    assert result["checks"]["status"] == "passed" and rows[-1].attempts == 2
+    assert result["ci"] == {"sha": sha, "status": "pending"}
+    assert len(result["repairs"]) == 1 and result["repairs"][0]["status"] == "published"
+    receipt = next(iter(result["feedback_receipts"].values()))
+    assert receipt["status"] == "repaired" and receipt["evidence_id"]
+    assert len(store.attempt_log(result["job_id"], "diff_reviewer")) == 2
+    assert result["repairs"][0]["review_model"] != result["repairs"][0]["model"]
+    calls = list(agents.calls)
+    c.tick("demo", scm)  # old feedback is now stale
+    assert c.tick("demo", scm) is None
+    assert agents.calls == calls and scm.pushes == 2
+
+
+@pytest.mark.parametrize("changes", [
+    {"sha": "obsolete"}, {"repo": "foreign/repo"}, {"draft_number": 999},
+    {"actor": "lookalike[bot]"}, {"actor_id": 43}, {"bot": False},
+    {"source": "comment"}, {"body": ""},
+])
+def test_stale_foreign_and_spoofed_findings_never_invalidate_head(delivery, changes):
+    old = publish(delivery)
+    scm, agents = delivery[2:4]
+    scm.findings = [finding(delivery, **changes)]
+    result = submit(delivery)
+    assert result["status"] == "published" and result["reviewed_sha"] == old["reviewed_sha"]
+    assert len(agents.calls) == 4 and scm.pushes == 1
+    assert not result.get("repairs")
+    assert delivery[1].stages(result["job_id"])[-1].input_sha == old["reviewed_sha"]
+
+
+def test_verifier_rejects_noise_and_duplicate_receipt_does_not_run_again(delivery):
+    old = publish(delivery)
+    scm, agents = delivery[2:4]
+    f = finding(delivery)
+    scm.findings = [f, f]
+    agents.replies["diff_reviewer"] = "No defect.\nVERDICT: REJECT"
+    result = submit(delivery)
+    assert result["feedback_receipts"][f.key]["status"] == "ignored"
+    assert result["reviewed_sha"] == old["reviewed_sha"]
+    assert len(agents.calls) == 5 and not result.get("repairs")
+    delivery = restart(delivery)
+    assert delivery[-1].tick("demo", scm) is None
+    assert len(agents.calls) == 5 and scm.pushes == 1
+
+
+@pytest.mark.parametrize("verdict", ["APPROVE", "VERDICT: APPROVE\ntrailing", "VERDICT: REJECT\nVERDICT: APPROVE"])
+def test_malformed_verification_never_admits_repair(delivery, verdict):
+    old = publish(delivery)
+    delivery[2].findings = [finding(delivery)]
+    delivery[3].replies["diff_reviewer"] = verdict
+    result = submit(delivery)
+    assert result["error_code"] == "ReviewRejected"
+    assert not result.get("repairs") and delivery[2].pushes == 1
+    assert result["reviewed_sha"] == old["reviewed_sha"]
+    assert submit(delivery)["error_code"] == "ReviewRejected"
+
+
+@pytest.mark.parametrize("model", [None, "implementation-model"])
+def test_verifier_requires_an_independent_known_model(delivery, model):
+    from oh_factory.config import AcpProfile
+    publish(delivery)
+    delivery[2].findings = [finding(delivery)]
+    delivery[0].profiles["diff_reviewer"] = AcpProfile(kind="acp", provider="codex", model=model)
+    assert submit(delivery)["error_code"] == "ModelConflict"
+    assert len(delivery[3].calls) == 4 and delivery[2].pushes == 1
+
+
+@pytest.mark.parametrize("mutation,code", [
+    (lambda ws: (ws / "dirty").write_text("bad"), "DirtyWorkspace"),
+    (new_head, "HeadMismatch"),
+])
+def test_verifier_may_not_edit_the_input(delivery, mutation, code):
+    publish(delivery)
+    delivery[2].findings = [finding(delivery)]
+    delivery[3].hooks["diff_reviewer"] = mutation
+    result = submit(delivery)
+    assert result["error_code"] == code and not result.get("repairs")
+    assert delivery[2].pushes == 1
+
+
+def test_finding_retracted_during_verification_does_not_consume_budget(delivery):
+    old = publish(delivery)
+    scm, agents = delivery[2:4]
+    f = finding(delivery)
+    scm.findings = [f]
+    agents.hooks["diff_reviewer"] = lambda ws: scm.findings.clear()
+    result = submit(delivery)
+    assert result["feedback_receipts"][f.key]["status"] == "obsolete"
+    assert result["reviewed_sha"] == old["reviewed_sha"] and not result.get("repairs")
+    assert scm.pushes == 1
+
+
+def test_remote_move_during_verification_blocks_before_edit(delivery):
+    publish(delivery)
+    scm, agents = delivery[2:4]
+    scm.findings = [finding(delivery)]
+    def move(ws):
+        scm.remote = "maintainer-head"
+        scm.draft = replace(scm.draft, sha=scm.remote)
+    agents.hooks["diff_reviewer"] = move
+    assert submit(delivery)["error_code"] == "HeadMismatch"
+    assert agents.calls.count("implementer") == 1 and scm.pushes == 1
+
+
+@pytest.mark.parametrize("mode", ["no-change", "failed-check", "rejected-review", "same-model"])
+def test_replacement_must_pass_new_checks_and_independent_review(delivery, mode):
+    old = publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    if mode == "no-change":
+        agents.hooks.pop("implementer")
+    elif mode == "failed-check":
+        cfg.projects["demo"].checks = ["test ! -f validation.txt"]
+    elif mode == "same-model":
+        agents.hooks["implementer"] = lambda ws: (
+            (ws / "validation.txt").write_text("fixed"),
+            setattr(cfg.profiles["diff_reviewer"], "model", "implementation-model"))
+    else:
+        # Change the review reply in the implementer, after the verifier has returned.
+        agents.hooks["implementer"] = lambda ws: (
+            (ws / "validation.txt").write_text("fixed"),
+            agents.replies.update(diff_reviewer="VERDICT: REJECT"))
+    result = submit(delivery)
+    assert result["status"] == "blocked", result
+    assert result["error_code"] == {"no-change": "EmptyRepair", "failed-check": "CheckFailed",
+        "rejected-review": "ReviewRejected", "same-model": "ModelConflict"}[mode]
+    assert scm.pushes == 1 and scm.remote == old["reviewed_sha"]
+    assert len(result["repairs"]) == 1
+
+
+def test_budget_exhaustion_is_durable_and_cannot_be_raised_by_restart(delivery):
+    delivery[0].projects["demo"].feedback.max_repairs = 1
+    publish(delivery)
+    scm, agents = delivery[2:4]
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    assert submit(delivery)["status"] == "published"
+    head = scm.remote
+    scm.findings = [finding(delivery, id="second")]
+    result = submit(delivery)
+    assert result["error_code"] == "RepairBudgetExhausted"
+    assert len(result["repairs"]) == result["repair_limit"] == 1
+    assert any(r["status"] == "exhausted" for r in result["feedback_receipts"].values())
+    calls = list(agents.calls)
+    delivery = restart(delivery)
+    delivery[0].projects["demo"].feedback.max_repairs = 99
+    assert submit(delivery)["error_code"] == "RepairBudgetExhausted"
+    assert delivery[-1].tick("demo", scm) is None
+    assert agents.calls == calls and scm.remote == head and scm.pushes == 2
+
+
+def test_published_dry_run_records_preview_without_turns_edits_or_receipts(delivery):
+    old = publish(delivery)
+    scm, agents = delivery[2:4]
+    scm.findings = [finding(delivery)]
+    delivery[0].projects["demo"].publication = "dry-run"
+    repair(delivery)
+    result = submit(delivery)
+    assert result["feedback_preview"] and not result.get("feedback_receipts")
+    assert len(agents.calls) == 4 and scm.remote == old["reviewed_sha"] and scm.pushes == 1
+    enable(delivery)
+    assert submit(delivery)["status"] == "published" and scm.pushes == 2
+
+
+@pytest.mark.parametrize("boundary", ["verifier", "admission", "implementer", "reviewer", "push", "publish"])
+def test_restart_reuses_receipts_budget_roles_and_publication_intent(delivery, monkeypatch, boundary):
+    old = publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery), finding(delivery)]
+    repair(delivery)
+    def crash(*args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        if boundary in ("verifier", "implementer", "reviewer"):
+            role = "implementer" if boundary == "implementer" else "diff_reviewer"
+            original = store.complete
+            def complete(job, stage, output, evidence):
+                result = original(job, stage, output, evidence)
+                if stage == role and ((":feedback:" in job) == (boundary == "verifier")):
+                    crash()
+                return result
+            m.setattr(store, "complete", complete)
+        elif boundary == "admission":
+            original = store.start_repair
+            def admit(*args):
+                original(*args)
+                crash()
+            m.setattr(store, "start_repair", admit)
+        elif boundary == "push":
+            original = scm.push
+            def push(*args):
+                original(*args)
+                crash()
+            m.setattr(scm, "push", push)
+        else:
+            scm.crash_after_create = True
+        with pytest.raises(KeyboardInterrupt):
+            submit(delivery)
+    if boundary in ("push", "publish"):
+        pending = store.delivery(old["job_id"])
+        assert pending["publication_intent"] == {"expected": old["reviewed_sha"], "sha": scm.remote}
+    delivery = restart(delivery)
+    result = submit(delivery)
+    assert result["status"] == "published", result
+    assert len(result["repairs"]) == 1 and result["repairs"][0]["status"] == "published"
+    assert agents.calls.count("planner") == agents.calls.count("plan_reviewer") == 1
+    assert agents.calls.count("implementer") == 2 and agents.calls.count("diff_reviewer") == 3
+    assert scm.pushes == 2 and scm.creates == 1
+    assert result["checks"]["sha"] == scm.remote == result["reviewed_sha"] != old["reviewed_sha"]
+
+
+def test_feedback_respects_lease_and_capacity(delivery):
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    assert store.claim("demo:issue-3", "other", 60)
+    assert c.tick("demo", scm) is None
+    store.release("demo:issue-3", "other")
+    assert store.claim("demo:other", "capacity", 60, project="demo", global_limit=4, project_limit=1)
+    cfg.projects["demo"].max_active = 1
+    assert c.tick("demo", scm) is None
+    assert len(agents.calls) == 4
+    store.release("demo:other", "capacity")
+    assert c.tick("demo", scm)["status"] == "published" and scm.pushes == 2
+
+
+def test_lost_lease_cannot_consume_feedback_or_publish(delivery):
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    def expire(ws):
+        with store.db:
+            store.db.execute("UPDATE leases SET expires=0 WHERE job_id='demo:issue-3'")
+    agents.hooks["diff_reviewer"] = expire
+    with pytest.raises(StageBlocked, match="lease ownership lost"):
+        submit(delivery)
+    assert not store.delivery("demo:issue-3").get("repairs") and scm.pushes == 1
+
+
+def test_label_revocation_and_requirement_changes_block_repairs(delivery):
+    publish(delivery)
+    scm, agents = delivery[2:4]
+    scm.findings = [finding(delivery)]
+    agents.hooks["diff_reviewer"] = lambda ws: scm.issues.update({3: replace(scm.issues[3], body="Changed")})
+    result = submit(delivery)
+    assert result["error_code"] == "RequirementsChanged" and not result.get("repairs")
+    assert scm.pushes == 1
+
+
+def test_idle_published_issue_does_not_starve_next_issue(delivery):
+    publish(delivery)
+    scm = delivery[2]
+    # First tick records exact-head CI state; subsequent idle polls must move on.
+    submit(delivery)
+    scm.issues[4] = replace(scm.issues[3], number=4, url="https://github.com/owner/repo/issues/4")
+    # FakeSCM has one branch, so dry-run the second delivery.
+    delivery[0].projects["demo"].publication = "dry-run"
+    submit(delivery)
+    result = delivery[-1].tick("demo", scm)
+    assert result["job_id"] == "demo:issue-4" and result["status"] == "dry-run"
+
+
+@pytest.mark.parametrize("invalid", [
+    {"max_repairs": -1}, {"review_bots": {"bot": 0}}, {"review_bots": {"bot": True}},
+    {"review_bots": {"bot": "42"}}, {"review_bots": {" ": 42}},
+])
+def test_feedback_config_rejects_invalid_limits_or_identities(invalid):
+    from oh_factory.config import FeedbackPolicy
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        FeedbackPolicy.model_validate(invalid)
+
+
+def test_ci_observation_tracks_only_current_head(delivery):
+    old = publish(delivery)
+    scm = delivery[2]
+    scm.ci = "passed"
+    result = submit(delivery)
+    assert result["ci"] == {"sha": old["reviewed_sha"], "status": "passed"}
+    scm.findings = [finding(delivery, "github-check")]
+    repair(delivery)
+    result = submit(delivery)
+    assert result["ci"] == {"sha": scm.remote, "status": "pending"}
+    assert scm.remote != old["reviewed_sha"]
+    scm.findings = []
+    scm.ci = "pending"
+    assert submit(delivery)["ci"] == {"sha": scm.remote, "status": "pending"}
+
+
+def test_wrong_snapshot_sha_cannot_invalidate_role_inputs(delivery, monkeypatch):
+    old = publish(delivery)
+    scm = delivery[2]
+    monkeypatch.setattr(scm, "feedback", lambda *a: FeedbackSnapshot("old", (finding(delivery),), "passed"))
+    result = submit(delivery)
+    assert result["error_code"] == "HeadMismatch" and not result.get("feedback_receipts")
+    assert delivery[1].stages(old["job_id"])[-1].input_sha == old["reviewed_sha"]
+    assert scm.pushes == 1
+
+
+def test_lease_expiry_during_snapshot_cannot_save_a_receipt(delivery, monkeypatch):
+    old = publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    def feedback(draft, bots):
+        with store.db:
+            store.db.execute("UPDATE leases SET expires=0 WHERE job_id='demo:issue-3'")
+        return FeedbackSnapshot(draft.sha, (finding(delivery),), "failed")
+    monkeypatch.setattr(scm, "feedback", feedback)
+    with pytest.raises(StageBlocked, match="lease ownership lost"):
+        submit(delivery)
+    assert store.delivery(old["job_id"]) == {k: v for k, v in old.items() if k != "job_id"}
+    assert len(agents.calls) == 4 and scm.pushes == 1
+
+
+def test_interrupted_implementation_retries_with_one_repair_budget_entry(delivery):
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    def interrupt(ws):
+        (ws / "partial.txt").write_text("partial repair")
+        raise KeyboardInterrupt
+    agents.hooks["implementer"] = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        submit(delivery)
+    assert len(store.delivery("demo:issue-3")["repairs"]) == 1
+    delivery = restart(delivery)
+    repair(delivery)
+    result = submit(delivery)
+    assert result["status"] == "published" and len(result["repairs"]) == 1
+    assert delivery[1].attempt_log("demo:issue-3", "implementer")[-2]["outcome"] == "interrupted"
+    assert scm.pushes == 2
+
+
+def test_new_head_after_crashed_repair_review_cannot_reuse_approval(delivery, monkeypatch):
+    old = publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    complete = store.complete
+    def crash(job, stage, output, evidence):
+        result = complete(job, stage, output, evidence)
+        if job == old["job_id"] and stage == "diff_reviewer":
+            raise KeyboardInterrupt
+        return result
+    with monkeypatch.context() as m:
+        m.setattr(store, "complete", crash)
+        with pytest.raises(KeyboardInterrupt):
+            submit(delivery)
+    data = store.delivery(old["job_id"])
+    reviewed = store.stages(old["job_id"])[-1].input_sha
+    new_head(Path(data["workspace"]))
+    result = submit(restart(delivery))
+    assert result["error_code"] == "HeadMismatch" and scm.pushes == 1
+    assert reviewed != git(Path(data["workspace"]), "rev-parse", "HEAD")
+
+
+def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
+    import sqlite3
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    job = "demo:issue-3"
+    data = store.delivery(job)
+    f = finding(delivery)
+    data.update(feedback_pending=f.key, feedback_receipts={f.key: {"finding": {}, "status": "confirmed"}})
+    store.save_delivery(job, data)
+    saved = store.delivery(job)
+    old_review = store.stages(job)[-1]
+    assert store.claim(job, "worker", 60)
+    data.update(repair={"receipt": f.key}, repairs=[{"receipt": f.key}])
+    data.pop("feedback_pending")
+    with store.db:
+        store.db.execute("CREATE TEMP TRIGGER fail_admission BEFORE UPDATE ON deliveries "
+                         "BEGIN SELECT RAISE(ABORT, 'simulated crash'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="simulated crash"):
+        store.start_repair(job, data, "worker")
+    assert store.delivery(job) == saved
+    assert store.stages(job)[-1] == old_review
+    with store.db:
+        store.db.execute("DROP TRIGGER fail_admission")
+    store.start_repair(job, data, "worker")
+    assert store.stages(job)[-1].status == "pending"
+    with pytest.raises(StageBlocked, match="already consumed"):
+        store.start_repair(job, data, "worker")
+    assert len(store.delivery(job)["repairs"]) == 1
+    store.release(job, "worker")
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch, after_commit):
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    admit = store.start_repair
+    def fail(*args):
+        if after_commit:
+            admit(*args)
+        raise RuntimeError("admission interrupted")
+    with monkeypatch.context() as m:
+        m.setattr(store, "start_repair", fail)
+        result = submit(delivery)
+        assert result["status"] == "blocked"
+    row = store.stages("demo:issue-3")[-1]
+    if after_commit:
+        assert len(result["repairs"]) == 1 and "checks" not in result
+        assert row.status == "pending" and row.input_sha is None
+    else:
+        assert not result.get("repairs") and result["checks"]["status"] == "passed"
+        assert row.status == "completed" and row.input_sha == result["reviewed_sha"]
+    result = submit(restart(delivery))
+    assert result["status"] == "published" and len(result["repairs"]) == 1
+    assert scm.pushes == 2
+
+
+def test_zero_budget_records_the_confirmed_blocker_without_editing(delivery):
+    delivery[0].projects["demo"].feedback.max_repairs = 0
+    old = publish(delivery)
+    delivery[2].findings = [finding(delivery)]
+    repair(delivery)
+    result = submit(delivery)
+    assert result["error_code"] == "RepairBudgetExhausted"
+    assert result["repair_limit"] == 0 and not result.get("repairs")
+    assert result["reviewed_sha"] == old["reviewed_sha"] and delivery[2].pushes == 1
+    assert delivery[3].calls.count("implementer") == 1
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_repair_publication_preparation_recovers_without_rebuilding(delivery, monkeypatch, provider):
+    cfg, store, scm, agents, c = delivery
+    cfg.projects["demo"].scm = provider
+    scm.canonical_repo = "https://gitlab.example/api/v4/projects/42"
+    scm.repo_aliases = {cfg.projects["demo"].repo, scm.canonical_repo}
+    initial = publish(delivery)
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    original = scm.publish
+    first = [True]
+    def publish_then_wait(*args):
+        draft = original(*args)
+        if first[0]:
+            first[0] = False
+            raise StageBlocked("MR head is being prepared", "MRNotReady")
+        return draft
+    monkeypatch.setattr(scm, "publish", publish_then_wait)
+    waiting = c.tick("demo", scm)
+    assert waiting["status"] == waiting["repairs"][-1]["status"] == "waiting"
+    assert waiting["reviewed_sha"] != initial["reviewed_sha"]
+    assert waiting["reviewed_sha"] == waiting["checks"]["sha"] == scm.draft.sha
+    calls = list(agents.calls)
+    delivery = restart(delivery)
+    resumed = delivery[-1].tick("demo", scm)
+    assert resumed["status"] == resumed["repairs"][-1]["status"] == "published"
+    assert resumed["reviewed_sha"] == waiting["reviewed_sha"]
+    assert "repair" not in resumed and len(resumed["repairs"]) == 1
+    assert next(iter(resumed["feedback_receipts"].values()))["status"] == "repaired"
+    assert agents.calls == calls and scm.pushes == 2 and scm.creates == 1

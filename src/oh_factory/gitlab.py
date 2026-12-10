@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import time
 from urllib.error import HTTPError, URLError
@@ -12,6 +13,7 @@ from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
 from .config import validate_gitlab_api_url
 from .scm import Draft, GitRemote, Issue, WorkItem, validate_draft
+from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 
 
 _FIELDS = """id iid title description webUrl state workItemType { name }
@@ -61,6 +63,12 @@ class GitLab(GitRemote):
 
     def _path(self, suffix=""):
         return self.transport.path(self.repo, suffix).rstrip("/")
+
+    def _job_trace(self, job_id):
+        raw = self._call(self.transport.request, "GET", self._path(f"jobs/{job_id}/trace"),
+                         raw_limit=DIAGNOSTIC_LIMIT + 1)
+        return diagnostic_text(raw.decode("utf-8", errors="replace"), self.token,
+                               truncated=len(raw) > DIAGNOSTIC_LIMIT)
 
     def _project(self):
         if self._project_data is None:
@@ -175,6 +183,63 @@ class GitLab(GitRemote):
     def pipelines(self, number):
         """Read MR pipeline IDs, SHAs, statuses and URLs without interpreting merge readiness."""
         return self._api(self._path(f"merge_requests/{number}/pipelines"), pages=True)
+
+    def feedback(self, draft, bots):
+        findings = []
+        users = {}
+        if bots:
+            for discussion in self.discussions(draft.number):
+                if discussion.get("resolved"):
+                    continue
+                for note in discussion.get("notes", []):
+                    actor = note.get("author") or {}
+                    position = note.get("position") or {}
+                    if (note.get("system") or note.get("resolved")
+                            or position.get("head_sha") != draft.sha
+                            or type(actor.get("id")) is not int
+                            or bots.get(actor.get("username")) != actor.get("id")):
+                        continue
+                    uid = actor["id"]
+                    if uid not in users:
+                        users[uid] = self._api(f"/users/{uid}")
+                    if not bot_matches(users[uid], bots, gitlab=True) or users[uid]["username"] != actor["username"]:
+                        continue
+                    findings.append(Finding(self.repo, draft.number, draft.sha, "pr-agent",
+                        f"note:{note['id']}", note.get("body") or "", actor["username"], uid, True))
+        # Latest pipeline per source/ref; a newer pending run supersedes an old failure.
+        latest = {}
+        project_id = self._project()["id"]
+        for summary in sorted(self.pipelines(draft.number), key=lambda p: p["id"], reverse=True):
+            if summary.get("sha") != draft.sha:
+                continue
+            pipeline = self._api(self._path(f"pipelines/{summary['id']}"))
+            ref = pipeline.get("ref")
+            owned_ref = (ref == draft.branch or (ref == f"refs/merge-requests/{draft.number}/head"
+                         and pipeline.get("source") == "merge_request_event"))
+            if (pipeline.get("sha") != draft.sha or not owned_ref
+                    or pipeline.get("project_id") != project_id):
+                continue
+            latest.setdefault((pipeline.get("source"), pipeline["ref"]), pipeline)
+        for pipeline in latest.values():
+            if pipeline["status"] != "failed":
+                continue
+            jobs = self._api(self._path(f"pipelines/{pipeline['id']}/jobs"),
+                             params={"include_retried": "false"}, pages=True)
+            failed = [j for j in jobs if j.get("status") == "failed" and not j.get("allow_failure")
+                      and (j.get("commit") or {}).get("id") == draft.sha]
+            for job in failed:
+                body = {k: job.get(k) for k in ("name", "stage", "failure_reason", "web_url")}
+                body["trace"] = self._job_trace(job["id"])
+                findings.append(Finding(self.repo, draft.number, draft.sha, "gitlab-job",
+                    str(job["id"]), json.dumps(body, sort_keys=True).replace(self.token, "[REDACTED]"),
+                    "gitlab-ci", project_id, True))
+            if not jobs:
+                findings.append(Finding(self.repo, draft.number, draft.sha, "gitlab-pipeline",
+                    str(pipeline["id"]), json.dumps({k: pipeline.get(k) for k in (
+                        "status", "web_url", "yaml_errors")}, sort_keys=True), "gitlab-ci", project_id, True))
+        ci = ("passed" if latest and all(p["status"] == "success" for p in latest.values()) else
+              "failed" if any(p["status"] == "failed" for p in latest.values()) else "pending")
+        return FeedbackSnapshot(draft.sha, tuple(findings), ci)
 
     def discussions(self, number, resource="merge_requests"):
         if resource not in ("issues", "merge_requests"):
