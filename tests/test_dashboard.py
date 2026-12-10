@@ -694,8 +694,11 @@ def test_short_values_under_unknown_names_and_unexpected_shell_settings():
     assert json.loads(Redactor().clean('{"tokens": {"prompt_tokens": 17}}'))['tokens']['prompt_tokens'] == 17
 
 
-def test_tail_is_bounded_to_last_200_sdk_events(dashboard):
+def test_tail_is_bounded_to_last_200_sdk_events(dashboard, monkeypatch):
     dash, store = dashboard
+    # Test slicing independently of fingerprint budgets and platform login-path lengths.
+    # Cold-cache budget exhaustion and redaction are covered by separate HTTP tests.
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
     seed(store)
     root, log = event_log(dash, store)
     for n in range(205):
