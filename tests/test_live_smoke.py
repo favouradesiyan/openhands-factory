@@ -20,7 +20,8 @@ live = pytest.mark.skipif(
 @live
 def test_live_doctor_and_smoke(tmp_path):
     cfg = os.environ["OH_FACTORY_LIVE_CONFIG"]
-    assert main(["doctor", "-c", cfg]) == 0
-    assert main(["smoke", "-c", cfg, "--project", os.environ.get("OH_FACTORY_LIVE_PROJECT", "demo"),
+    project = os.environ.get("OH_FACTORY_LIVE_PROJECT", "demo")
+    assert main(["doctor", "-c", cfg, "--project", project]) == 0
+    assert main(["smoke", "-c", cfg, "--project", project,
                  "--job-id", "live-smoke", "--task", "Reply with the single word: ready",
                  "--state-db", str(tmp_path / "live.db")]) == 0

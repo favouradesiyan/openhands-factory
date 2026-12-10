@@ -53,3 +53,18 @@ def test_claude_native_login_via_credentials_file(tmp_path):
     (tmp_path / ".credentials.json").write_text("{}")
     check_profile("claude", prof, env)
     check_profile("claude", prof, {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+
+
+def test_empty_oauth_variable_still_conflicts_with_api_key():
+    prof = AcpProfile(kind="acp", provider="claude-code", auth="api_key")
+    with pytest.raises(StageBlocked) as e:
+        check_profile("claude", prof, {"ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": ""})
+    assert e.value.code == "AuthConflict"
+
+
+def test_codex_api_key_blocked_when_chatgpt_login_would_win(fake_env):
+    prof = AcpProfile(kind="acp", provider="codex", auth="api_key")
+    with pytest.raises(StageBlocked) as e:
+        check_profile("codex", prof, {**fake_env, "OPENAI_API_KEY": "k"})
+    assert e.value.code == "AuthConflict" and "CODEX_HOME" in str(e.value)
+    check_profile("codex", prof, {"OPENAI_API_KEY": "k", "CODEX_HOME": "/nonexistent-dir"})

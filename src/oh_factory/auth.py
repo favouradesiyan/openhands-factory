@@ -35,11 +35,19 @@ def check_profile(
 
     display = ACP_PROVIDERS[profile.provider].display_name
     if profile.auth == "api_key":
-        if profile.provider == "claude-code" and env.get(CLAUDE_OAUTH_ENV):
+        if profile.provider == "claude-code" and CLAUDE_OAUTH_ENV in env:
             raise StageBlocked(
                 f"Profile {name!r} (Claude Code ACP): {CLAUDE_OAUTH_ENV} is set, and the SDK "
                 f"then drops ANTHROPIC_API_KEY so Claude would run on the account session "
                 f"instead of the API key. Unset {CLAUDE_OAUTH_ENV} for this coordinator.",
+                "AuthConflict",
+            )
+        if profile.provider == "codex" and codex_auth_file_is_chatgpt(dict(env)):
+            raise StageBlocked(
+                f"Profile {name!r} (Codex ACP): auth = \"api_key\", but a ChatGPT sign-in "
+                f"exists at {codex_auth_file(dict(env))} and the adapter would prefer it over "
+                f"the key. Point CODEX_HOME at a directory without auth.json for this "
+                f"coordinator (or run `codex logout`) so the configured key is used.",
                 "AuthConflict",
             )
         var = profile.effective_api_key_env

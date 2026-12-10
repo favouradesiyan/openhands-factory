@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -23,10 +24,12 @@ def default_executor_factory(name: str, profile: Profile, env: Mapping[str, str]
 
 
 def render(template: str, **values: str) -> str:
-    """Substitute {name} placeholders only, so literal braces in prompts are safe."""
-    for key, value in values.items():
-        template = template.replace("{" + key + "}", value)
-    return template
+    """Substitute {name} placeholders in one pass, so inserted values stay literal."""
+    return re.sub(
+        r"\{(" + "|".join(map(re.escape, values)) + r")\}",
+        lambda m: values[m.group(1)],
+        template,
+    )
 
 
 class Coordinator:
@@ -52,6 +55,13 @@ class Coordinator:
         if existing and existing["project"] != project_name:
             raise ConfigError(
                 f"job {job_id!r} belongs to project {existing['project']!r}"
+            )
+        stored = [r.stage for r in self.store.stages(job_id)]
+        configured = [s.name for s in project.stages]
+        if stored and stored != configured:
+            raise ConfigError(
+                f"job {job_id!r} was started with stages {stored}, but the config now "
+                f"has {configured}. Use a new job id after changing the stage sequence."
             )
         self.store.seed_job(
             job_id,

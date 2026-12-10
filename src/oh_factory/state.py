@@ -99,10 +99,22 @@ class StateStore:
 
     def reassign(self, job_id: str, stage: str, profile: str, model: str | None) -> None:
         """Pick up role changes from config for a stage that has not completed."""
+        row = self.db.execute(
+            "SELECT profile, model, status FROM stages WHERE job_id=? AND stage=?",
+            (job_id, stage),
+        ).fetchone()
+        if row["status"] == "completed" or (row["profile"], row["model"]) == (profile, model):
+            return
         with self.db:
+            # Keep the old conversation in the attempt log; status must not show it
+            # next to the new profile.
+            self._log_attempt(
+                job_id, stage, "reassigned",
+                f"{row['profile']}/{row['model']} -> {profile}/{model}",
+            )
             self.db.execute(
-                "UPDATE stages SET profile=?, model=? WHERE job_id=? AND stage=?"
-                " AND status != 'completed'",
+                "UPDATE stages SET profile=?, model=?, conversation_id=NULL"
+                " WHERE job_id=? AND stage=?",
                 (profile, model, job_id, stage),
             )
 

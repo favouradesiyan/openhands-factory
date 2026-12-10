@@ -80,3 +80,10 @@ def test_conversation_is_persisted_for_evidence(tmp_path):
                                    persistence_dir=tmp_path / "conv")
     assert result.evidence["persistence_dir"] == str(tmp_path / "conv")
     assert any((tmp_path / "conv").iterdir())
+
+
+def test_custom_key_variable_is_mapped_to_the_providers_expected_name():
+    prof = AcpProfile(kind="acp", provider="claude-code", auth="api_key",
+                      api_key_env="ORG_CLAUDE_KEY")
+    secrets = AcpExecutor("c", prof, env={"ORG_CLAUDE_KEY": "org-secret"}).secrets()
+    assert secrets == {"ANTHROPIC_API_KEY": "org-secret"}

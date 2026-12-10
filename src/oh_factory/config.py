@@ -54,8 +54,10 @@ class AcpProfile(_Model):
             )
         if self.command is not None and not self.command:
             raise ValueError("command must be a non-empty argv list")
-        if self.auth == "api_key" and not self.effective_api_key_env:
-            raise ValueError(f"{self.provider} has no API key variable; set api_key_env")
+        if self.auth == "api_key" and ACP_PROVIDERS[self.provider].api_key_env_var is None:
+            raise ValueError(
+                f"{self.provider} has no API key variable, so auth = \"api_key\" is unsupported"
+            )
         return self
 
     @property

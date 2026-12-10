@@ -125,8 +125,37 @@ def test_prompt_braces_and_changed_task(mixed_config, fake_env):
     from oh_factory.errors import ConfigError
 
     assert render('json {"a": 1} for {task}', task="T") == 'json {"a": 1} for T'
+    # Inserted values are never re-scanned for placeholders.
+    assert render("{task} | {previous_output}", task="keep {previous_output}",
+                  previous_output="OUT") == "keep {previous_output} | OUT"
     cfg, store = _setup(mixed_config)
     c = Coordinator(cfg, store, Scripted([], {}).factory, env=fake_env)
     c.run_job("demo", "j", "original")
     with pytest.raises(ConfigError, match="different task"):
         c.run_job("demo", "j", "something else")
+
+
+def test_changed_stage_sequence_requires_a_new_job(mixed_config, fake_env):
+    from oh_factory.errors import ConfigError
+
+    cfg, store = _setup(mixed_config)
+    c = Coordinator(cfg, store, Scripted([], {"claude": [StageBlocked("x")]}).factory, env=fake_env)
+    c.run_job("demo", "j", "t")
+    stages = cfg.projects["demo"].stages
+    cfg.projects["demo"].stages = [stages[0], stages[0].model_copy(update={"name": "extra"}), *stages[1:]]
+    with pytest.raises(ConfigError, match="new job id"):
+        c.run_job("demo", "j", "t")
+
+
+def test_reassigning_clears_the_old_conversation_but_keeps_it_in_the_log(mixed_config, fake_env):
+    cfg, store = _setup(mixed_config)
+    s = Scripted([], {"claude": [StageBlocked("no login")]})
+    Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
+    assert store.stages("j")[1].conversation_id is not None
+
+    cfg.projects["demo"].roles["review"].profile = "internal"
+    # The API key is missing, so preflight blocks before any new conversation starts.
+    env = {k: v for k, v in fake_env.items() if k != "INTERNAL_LLM_API_KEY"}
+    rows = Coordinator(cfg, store, s.factory, env=env).run_job("demo", "j", "t")
+    assert rows[1].profile == "internal" and rows[1].conversation_id is None
+    assert "reassigned" in [a["outcome"] for a in store.attempt_log("j", "review")]

@@ -27,6 +27,10 @@ def _cmd_validate(args) -> int:
 
 def _cmd_doctor(args) -> int:
     cfg = load_config(args.config)
+    if args.project is not None and args.project not in cfg.projects:
+        raise ConfigError(
+            f"unknown project {args.project!r}; configured: {', '.join(cfg.projects)}"
+        )
     used = {
         a.profile
         for pname, proj in cfg.projects.items()

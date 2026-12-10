@@ -24,6 +24,7 @@ def test_doctor_flags_missing_sign_in(mixed_config, monkeypatch, tmp_path, capsy
 
 
 def test_smoke_runs_fixture_roles_and_status(mixed_config, fake_env, monkeypatch, capsys):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     for k, v in fake_env.items():
         monkeypatch.setenv(k, v)
     # Only the two ACP roles are exercised here; the API role would need a live endpoint.
@@ -36,3 +37,8 @@ def test_smoke_runs_fixture_roles_and_status(mixed_config, fake_env, monkeypatch
     assert main(["status", "-c", str(mixed_config), "--job-id", "s1"]) == 0
     out = capsys.readouterr().out
     assert out.count("completed") >= 2 and "profile=claude" in out
+
+
+def test_doctor_rejects_unknown_project(mixed_config, capsys):
+    assert main(["doctor", "-c", str(mixed_config), "--project", "nope"]) == 2
+    assert "unknown project 'nope'" in capsys.readouterr().err

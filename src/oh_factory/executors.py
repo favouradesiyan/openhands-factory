@@ -172,7 +172,9 @@ class AcpExecutor:
         out: dict[str, str] = {}
         var = p.effective_api_key_env
         if p.auth == "api_key" and var and self.env.get(var):
-            out[var] = self.env[var]
+            # The key may live under an org-specific name; the provider reads its own.
+            target = ACP_PROVIDERS[p.provider].api_key_env_var
+            out[target] = self.env[var]
         data_dir = ACP_PROVIDERS[p.provider].data_dir_env_var
         if p.auth == "native" and data_dir in ("CODEX_HOME", "CLAUDE_CONFIG_DIR") \
                 and self.env.get(data_dir):
@@ -185,6 +187,7 @@ class AcpExecutor:
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
         agent = self.build_agent(model)
+        conversation = None
         try:
             conversation = Conversation(
                 agent=agent, workspace=str(workspace), secrets=self.secrets() or None,
@@ -193,4 +196,7 @@ class AcpExecutor:
             return _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
                           _persist(persistence_dir))
         finally:
+            # Closing the conversation also unregisters its atexit hook.
+            if conversation is not None:
+                conversation.close()
             agent.close()

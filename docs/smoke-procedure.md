@@ -38,9 +38,12 @@ oh-factory status -c examples/mixed.toml --job-id smoke-1
 ```
 
 Expected: `implement` (Codex ACP) completes, then `verify` (API profile) receives its output.
-Swap roles in the config to exercise Claude Code. Each stage shows its own conversation ID.
-Interrupt with Ctrl-C mid-stage, rerun the same command, and confirm completed stages are not
-repeated and the interrupted stage shows `attempts=2`.
+Each stage shows its own conversation ID.
+
+To exercise Claude Code, swap the roles in the config and use a **new job ID** (for example
+`smoke-2`); rerunning `smoke-1` would skip its completed stages without starting Claude.
+Use `smoke-1` only for the resume check: interrupt with Ctrl-C mid-stage, rerun the same command,
+and confirm completed stages are not repeated and the interrupted stage shows `attempts=2`.
 
 ## 5. Optional pytest wrapper
 
