@@ -2,12 +2,20 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore:
-      - '**/AGENTS.md'
+    paths: &ci-paths
+      - 'src/**'
+      - 'tests/**'
+      - 'examples/**'
+      - 'scripts/**'
+      - '**/*.py'
+      - 'pyproject.toml'
+      - 'requirements*.txt'
+      - '*.lock'
+      - '.github/workflows/**'
+      - '!**/*.md'
   push:
     branches: [main]
-    paths-ignore:
-      - '**/AGENTS.md'
+    paths: *ci-paths
 
 permissions:
   contents: read
