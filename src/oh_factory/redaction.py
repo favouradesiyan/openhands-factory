@@ -98,7 +98,7 @@ class Redactor:
         value = redact_url_credentials_in_text(value)
         # Mask the whole header before assignment redaction can remove its scheme.
         value = re.sub(
-            r'(?i)(\bauthorization["\x27]?[^\S\r\n]*[:=][^\S\r\n]*)'
+            r'(?i)(\b(?:authorization|(?:set-)?cookie)["\x27]?[^\S\r\n]*[:=][^\S\r\n]*)'
             r'("[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\r\n]+)',
             r'\1[REDACTED]', value,
         )

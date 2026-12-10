@@ -767,3 +767,18 @@ def test_gitlab_delivery_branch_links_use_source_project_url(dashboard, repo):
     detail = dash.snapshot("fixture")[0]
     assert detail["branch_url"] == project + "/-/tree/factory/fix%233"
     assert detail["draft_url"] == project + "/-/merge_requests/7"
+
+
+@pytest.mark.parametrize("header", ["Cookie", "Set-Cookie"])
+def test_cookie_headers_hide_all_credentials_across_http(dashboard, header):
+    dash, store = dashboard
+    seed(store)
+    secrets = ("fixture-session-credential", "fixture-opaque-credential")
+    text = f"{header}: session={secrets[0]}; opaque={secrets[1]}\npublic activity"
+    event_log(dash, store, text)
+    store.complete("fixture", "implement", text, {"message": text})
+    with http(dash) as base:
+        for path in ("/api/run?id=fixture", "/api/log?id=fixture&stage=implement"):
+            encoded = json.dumps(get(base + path))
+            assert all(secret not in encoded for secret in secrets)
+            assert "activity" in encoded
