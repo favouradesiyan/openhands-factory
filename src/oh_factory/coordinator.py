@@ -124,6 +124,7 @@ class Coordinator:
                 }
                 for s in project.stages
             ],
+            source_kind="manual",
         )
         stored_task = self.store.job(job_id)["task"]
         if stored_task != task:

@@ -172,12 +172,14 @@ class StateStore:
     def close(self) -> None:
         self.db.close()
 
-    def seed_job(self, job_id: str, project: str, task: str, stages: list[dict]) -> None:
+    def seed_job(self, job_id: str, project: str, task: str, stages: list[dict], *,
+                 source_kind: str = "brief") -> None:
         """Idempotently create a job and its stage rows (existing rows untouched)."""
         with self.db:
             self.db.execute(
-                "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at) VALUES (?,?,?,?)",
-                (job_id, project, time.time(), time.time()),
+                "INSERT OR IGNORE INTO runs(job_id,project,source_kind,created_at,updated_at)"
+                " VALUES (?,?,?,?,?)",
+                (job_id, project, source_kind, time.time(), time.time()),
             )
             self.db.execute(
                 "INSERT OR IGNORE INTO jobs VALUES (?,?,?,?)",
