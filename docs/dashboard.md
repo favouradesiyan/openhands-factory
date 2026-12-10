@@ -99,6 +99,15 @@ prose are recursively sanitized, including JSON strings containing further
 encoded objects or arrays. Matching structured
 evidence values are masked too; matching numbers, booleans and null values are
 also masked after decoding. Unmatched scalars retain their original types.
+Presentation work is bounded: strings over 8,192 characters are omitted whole,
+with a 262,144-character response budget and a 262,144-window fingerprint-scan
+budget. Values that exceed a budget show a redaction-limit notice; raw text is
+never cut where it could expose part of a credential. Log files are read at most
+32 KiB per event, with the SDK unreadable-event placeholder for larger events;
+`/api/log` reports `truncated: true` when content is omitted. Persisted artifacts
+remain intact. Unchanged sanitized strings are cached across refreshes with
+hashed content/policy keys, at most 512 entries and four million characters.
+Capturing new fingerprints invalidates earlier cache entries.
 Fingerprinting environment values intentionally favors
 privacy and may also mask ordinary words or paths. The on-disk database and SDK
 artifacts remain trusted local data, not sanitized exports; protect their access.

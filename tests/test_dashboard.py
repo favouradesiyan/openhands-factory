@@ -788,3 +788,77 @@ def test_cookie_headers_hide_all_credentials_across_http(dashboard, header, form
             encoded = json.dumps(get(base + path))
             assert all(secret not in encoded for secret in secrets)
             assert "activity" in encoded
+
+
+def test_dashboard_omits_oversized_values_without_scanning_or_leaking(dashboard, monkeypatch):
+    from oh_factory.redaction import MAX_TEXT, OMITTED
+    dash, store = dashboard
+    seed(store)
+    secret = 'opaque-secret-spanning-the-cutoff'
+    store.capture_environment({'OPAQUE': secret})
+    text = 'a' * (MAX_TEXT - 10) + secret + 'z' * 10000
+    store.complete('fixture', 'implement', text, {})
+    event_log(dash, store, text)
+    scanned = []
+    original = Redactor._mask_fingerprints
+    def inspect(self, value, **kwargs):
+        scanned.append(len(value))
+        return original(self, value, **kwargs)
+    monkeypatch.setattr(Redactor, '_mask_fingerprints', inspect)
+    with http(dash) as base:
+        detail = get(base + '/api/run?id=fixture')
+        tail = get(base + '/api/log?id=fixture&stage=implement')
+    assert detail['stages'][0]['output'] == OMITTED
+    assert tail['truncated']
+    assert secret not in json.dumps([detail, tail])
+    assert max(scanned) <= MAX_TEXT
+
+
+def test_redaction_work_budget_and_response_budget_fail_closed():
+    from oh_factory.redaction import MAX_FINGERPRINT_WINDOWS, MAX_RESPONSE_TEXT, OMITTED
+    redactor = Redactor(environments=[{str(n): 'x' * n for n in range(1, 80)}])
+    assert redactor.clean('public text ' * 600) == OMITTED
+    assert 0 <= redactor.remaining_windows <= MAX_FINGERPRINT_WINDOWS
+    redactor = Redactor()
+    result = redactor.clean(['a' * 8000 for _ in range(100)])
+    assert OMITTED in result
+    assert sum(len(x) for x in result if x != OMITTED) <= MAX_RESPONSE_TEXT
+
+
+def test_unchanged_dashboard_content_is_cached_and_policy_changes_invalidate(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    text = 'public activity ' * 100 + 'opaque-new-credential'
+    store.complete('fixture', 'implement', text, {})
+    root, log = event_log(dash, store, text)
+    dash.snapshot('fixture')
+    dash.tail('fixture', 'implement')
+    calls = []
+    original = Redactor._mask_fingerprints
+    def inspect(self, value, **kwargs):
+        if text in value:
+            calls.append(value)
+        return original(self, value, **kwargs)
+    monkeypatch.setattr(Redactor, '_mask_fingerprints', inspect)
+    assert text == dash.snapshot('fixture')[0]['stages'][0]['output']
+    assert text in dash.tail('fixture', 'implement')['events'][0]['text']
+    assert not calls
+    # A newly captured fingerprint must invalidate earlier sanitized cache entries.
+    store.capture_environment({'OPAQUE': 'opaque-new-credential'})
+    assert 'opaque-new-credential' not in json.dumps(dash.snapshot('fixture'))
+    assert 'opaque-new-credential' not in json.dumps(dash.tail('fixture', 'implement'))
+    assert calls
+    log.append(MessageEvent(source='agent', llm_message=Message(
+        role='assistant', content=[TextContent(text='fresh uncached event')])))
+    assert 'fresh uncached event' in dash.tail('fixture', 'implement')['events'][-1]['text']
+    assert 'opaque-new-credential' not in str(dash.redaction_cache.values)
+
+
+def test_oversized_sdk_files_are_bounded_before_decoding(dashboard):
+    dash, store = dashboard
+    seed(store)
+    event_log(dash, store, 'private-oversized-value' * 10000)
+    tail = dash.tail('fixture', 'implement')
+    assert tail['available'] and tail['truncated']
+    assert 'private-oversized-value' not in json.dumps(tail)
+    assert 'UnreadableEventFile' in tail['events'][0]['text']

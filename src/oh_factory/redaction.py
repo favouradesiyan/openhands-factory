@@ -3,12 +3,52 @@
 import hashlib
 import json
 import re
+from collections import OrderedDict
+from threading import Lock
 
 from openhands.sdk.utils.redact import is_secret_key, redact_text_secrets, redact_url_credentials_in_text
 
 
 _USAGE_FIELDS = frozenset({"prompt_tokens", "completion_tokens", "cache_read_tokens",
                            "cache_write_tokens", "reasoning_tokens"})
+MAX_TEXT = 8192
+MAX_RESPONSE_TEXT = 262144
+MAX_FINGERPRINT_WINDOWS = 262144
+OMITTED = '[Content omitted: dashboard redaction limit]'
+
+
+class RedactionCache:
+    """Bounded, shared sanitized strings; keys never retain raw content."""
+
+    def __init__(self):
+        self.values = OrderedDict()
+        self.lock = Lock()
+        self.size = 0
+        self.policy = None
+
+    def activate(self, policy):
+        with self.lock:
+            if self.policy != policy:
+                self.values.clear()
+                self.size = 0
+                self.policy = policy
+
+    def get(self, key):
+        with self.lock:
+            if key in self.values:
+                self.values.move_to_end(key)
+                return self.values[key]
+
+    def put(self, key, value):
+        with self.lock:
+            if key[0] != self.policy:
+                return  # An older concurrent request must not refill an invalidated cache.
+            previous = self.values.pop(key, '')
+            self.size -= len(previous)
+            self.values[key] = value
+            self.size += len(value)
+            while len(self.values) > 512 or self.size > 4 * 1024 * 1024:
+                self.size -= len(self.values.popitem(last=False)[1])
 
 
 def fingerprints(environments):
@@ -40,12 +80,39 @@ def fingerprints(environments):
 
 
 class Redactor:
-    def __init__(self, hashes=(), environments=()):
+    def __init__(self, hashes=(), environments=(), *, cache=None):
         self.hashes = {}
-        for length, digest in set(hashes) | fingerprints(environments):
+        self.policy = frozenset(set(hashes) | fingerprints(environments))
+        for length, digest in self.policy:
             self.hashes.setdefault(length, set()).add(digest)
+        self.cache = cache if cache is not None else RedactionCache()
+        self.cache.activate(self.policy)
+        self.remaining_text = MAX_RESPONSE_TEXT
+        self.remaining_windows = MAX_FINGERPRINT_WINDOWS
+        self.omissions = 0
+
+    def _string(self, value, mode, sanitize):
+        # Omit whole values: cutting raw text could split a credential or its header.
+        if len(value) > min(MAX_TEXT, self.remaining_text):
+            self.omissions += 1
+            return OMITTED
+        self.remaining_text -= len(value)
+        key = (self.policy, mode, len(value), hashlib.sha256(value.encode()).hexdigest())
+        cached = self.cache.get(key) if len(value) >= 128 else None
+        if cached is not None:
+            return cached
+        omissions = self.omissions
+        result = sanitize(value)
+        if len(value) >= 128 and self.omissions == omissions:
+            self.cache.put(key, result)
+        return result
 
     def _mask_fingerprints(self, value, *, json_values=False):
+        work = sum(max(0, len(value) - length + 1) for length in self.hashes)
+        if work > self.remaining_windows:
+            self.omissions += 1
+            return json.dumps(OMITTED) if json_values else OMITTED
+        self.remaining_windows -= work
         spans = []
         # Error prefixes and log prose can contain JSON without being JSON themselves.
         decoder = json.JSONDecoder()
@@ -78,6 +145,9 @@ class Redactor:
         return value
 
     def text(self, value):
+        return self._string(value, 'text', self._text)
+
+    def _text(self, value):
         # Decode complete JSON fragments before masking can break their escaping.
         decoder = json.JSONDecoder()
         end = 0
@@ -115,19 +185,7 @@ class Redactor:
 
     def clean(self, value, *, redact_keys=True):
         if isinstance(value, str):
-            # Decoding a JSON-valued credential would discard its whole-value fingerprint.
-            if hashlib.sha256(value.encode()).hexdigest() in self.hashes.get(len(value), ()):
-                return '[REDACTED]'
-            if value.lstrip().startswith(('{', '[')):
-                try:
-                    # Mask embedded credentials while their original spans still exist.
-                    parsed = json.loads(self._mask_fingerprints(value, json_values=True))
-                except ValueError:
-                    pass
-                else:
-                    cleaned = self.clean(parsed)
-                    return cleaned if cleaned == '[REDACTED]' else json.dumps(cleaned)
-            return self.text(value)
+            return self._string(value, 'clean', self._clean_string)
         if isinstance(value, (dict, list)):
             # Keep matching fingerprints captured before canonical forms were added.
             for encoded in (json.dumps(value), json.dumps(value, sort_keys=True, separators=(',', ':'))):
@@ -153,3 +211,18 @@ class Redactor:
             if self.text(encoded) != encoded:
                 return '[REDACTED]'
         return value
+
+    def _clean_string(self, value):
+        # Decoding a JSON-valued credential would discard its whole-value fingerprint.
+        if hashlib.sha256(value.encode()).hexdigest() in self.hashes.get(len(value), ()):
+            return '[REDACTED]'
+        if value.lstrip().startswith(('{', '[')):
+            try:
+                # Mask embedded credentials while their original spans still exist.
+                parsed = json.loads(self._mask_fingerprints(value, json_values=True))
+            except ValueError:
+                pass
+            else:
+                cleaned = self.clean(parsed)
+                return cleaned if cleaned == '[REDACTED]' else json.dumps(cleaned)
+        return self._text(value)

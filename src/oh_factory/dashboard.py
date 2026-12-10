@@ -23,7 +23,21 @@ from openhands.sdk.io import LocalFileStore
 
 from .auth import check_profile
 from .errors import ConfigError, StageBlocked
-from .redaction import Redactor
+from .redaction import RedactionCache, Redactor
+
+
+class BoundedLogStore(LocalFileStore):
+    """Keep SDK event decoding bounded even for huge tool output files."""
+
+    omitted = False
+
+    def read(self, path):
+        with open(self.get_full_path(path), 'rb') as source:
+            raw = source.read(32769)
+        if len(raw) > 32768:
+            self.omitted = True
+            return ''  # Let the SDK supply its unreadable-event placeholder.
+        return raw.decode('utf-8')
 
 
 def run_key(job_id):
@@ -39,6 +53,7 @@ class Dashboard:
         if not math.isfinite(stale_after) or stale_after <= 0:
             raise ConfigError("stale-after must be positive")
         self.config, self.path, self.stale_after = config, Path(path).expanduser().resolve(), stale_after
+        self.redaction_cache = RedactionCache()
         if not self.path.is_file():
             raise ConfigError("state database does not exist; start a factory run first")
 
@@ -78,7 +93,7 @@ class Dashboard:
                 return [dict(r) for r in db.execute(f'SELECT * FROM {table}')] if table in tables else []
 
             hashes = [(r['length'], r['digest']) for r in rows('redactions')]
-            redactor = Redactor(hashes, [dict(os.environ)])
+            redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
             jobs = {r['job_id']: r for r in rows('jobs')}
             records = {r['job_id']: r for r in rows('runs')}
             deliveries = {r['job_id']: json.loads(r['data']) for r in rows('deliveries')}
@@ -176,13 +191,15 @@ class Dashboard:
         if path is None:
             return {'events': [], 'available': False}
         # Fresh SDK reader avoids its per-instance file cache hiding new events.
-        events = EventLog(LocalFileStore(str(path.parent)))[-200:]
+        source = BoundedLogStore(str(path.parent))
+        events = EventLog(source)[-200:]
         # Expose event content, never serialized agent settings, secrets or environment maps.
-        redactor = Redactor(hashes, [dict(os.environ)])
-        data = [{'kind': e.kind, 'timestamp': redactor.text(e.timestamp),
-                 'text': json.dumps(redactor.clean(e.model_dump(mode='json', exclude={'llm_usage'})))}
-                for e in events]
-        return {'events': data, 'available': True}
+        redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
+        data = redactor.clean([{'kind': e.kind, 'timestamp': e.timestamp,
+                               'text': json.dumps(e.model_dump(mode='json', exclude={'llm_usage'}))}
+                              for e in events], redact_keys=False)
+        return {'events': data, 'available': True,
+                'truncated': source.omitted or redactor.omissions > 0}
 
     def agents(self):
         profiles = []
@@ -201,7 +218,7 @@ class Dashboard:
         with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             hashes = list(db.execute('SELECT length,digest FROM redactions')) if 'redactions' in tables else []
-        redactor = Redactor(hashes, [dict(os.environ)])
+        redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
         projects = {redactor.text(p): {redactor.text(r): a for r, a in roles.items()}
                     for p, roles in projects.items()}
         return redactor.clean({'profiles': profiles, 'projects': projects}, redact_keys=False)
