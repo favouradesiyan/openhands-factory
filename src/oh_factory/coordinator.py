@@ -55,6 +55,9 @@ class Coordinator:
                           if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
         self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
+        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env)
+
+
         self.scms = {} if scms is None else dict(scms)
 
     def scm(self, project_name):
@@ -128,6 +131,11 @@ class Coordinator:
                 f"job {job_id!r} already exists with a different task; "
                 f"use a new job id or the original task text"
             )
+        rows = self.store.stages(job_id)
+        if rows and all(r.status == "completed" for r in rows):
+            self.store.finish_run(job_id, "completed")
+            return rows
+        self.store.begin_run(job_id, project_name)
         workspace = Path(project.workspace).expanduser().resolve()
         rows = {r.stage: r for r in self.store.stages(job_id)}
         previous: StageRow | None = None
@@ -152,7 +160,11 @@ class Coordinator:
                 )
                 break
             previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
-        return self.store.stages(job_id)
+        rows = self.store.stages(job_id)
+        blocked = next((r for r in rows if r.status == "blocked"), None)
+        self.store.finish_run(job_id, "blocked" if blocked else "completed",
+                              blocked.error_code if blocked else None, blocked.error if blocked else None)
+        return rows
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None):
@@ -180,14 +192,24 @@ class Coordinator:
         self.store.start_attempt(job_id, stage)
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
-        with agent_environment(self.agent_env):
-            result = self.executor_factory(row.profile, profile, self.agent_env).run_stage(
-                prompt, workspace, row.model,
-                lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
-            )
+        try:
+            with agent_environment(self.agent_env):
+                result = self.executor_factory(row.profile, profile, self.agent_env).run_stage(
+                    prompt, workspace, assignment.model or profile.model,
+                    lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
+                )
+        except BaseException as exc:
+            if lease:
+                lease.check()
+            if hasattr(exc, "stage_metadata"):
+                self.store.stage_metadata(job_id, stage, exc.stage_metadata)
+            raise
         if lease:
             lease.check()
-        evidence = {**result.evidence, "input_sha": row.input_sha, "model": row.model}
+        self.store.stage_metadata(job_id, stage, result.metadata)
+        effective = next(r for r in self.store.stages(job_id) if r.stage == stage).model
+        evidence = {**result.evidence, "input_sha": row.input_sha, "model": effective,
+                    "usage": result.metadata}
         self.store.complete(job_id, stage, result.output, evidence)
         return next(r for r in self.store.stages(job_id) if r.stage == stage)
 
