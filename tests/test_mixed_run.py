@@ -37,6 +37,7 @@ def test_mixed_roles_run_independent_conversations(mixed_config, tmp_path, fake_
     assert StubConversation.prompts == [f"VERIFY after review: {review.output}"]
     assert verify.output == "api-stub reply"
     assert rows[1].model == "claude-review-model"
+    assert rows[2].model == "openai/internal-model"  # effective model from the profile
     # The role's model override actually reached the ACP server, not just the DB.
     assert [e["model"] for e in acp_log() if "model" in e] == ["fake-default", "claude-review-model"]
     assert review.output.startswith("fake-acp[claude-review-model]")

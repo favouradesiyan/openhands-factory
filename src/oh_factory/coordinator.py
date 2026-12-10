@@ -72,7 +72,8 @@ class Coordinator:
                     "stage": s.name,
                     "role": s.role,
                     "profile": project.roles[s.role].profile,
-                    "model": project.roles[s.role].model,
+                    "model": project.roles[s.role].model
+                    or getattr(self.config.profiles[project.roles[s.role].profile], "model", None),
                 }
                 for s in project.stages
             ],
@@ -97,7 +98,10 @@ class Coordinator:
                 # The coordinator died mid-turn; that conversation is abandoned.
                 self.store.mark_interrupted(job_id, stage.name)
             assignment = project.roles[stage.role]
-            self.store.reassign(job_id, stage.name, assignment.profile, assignment.model)
+            self.store.reassign(
+                job_id, stage.name, assignment.profile,
+                assignment.model or getattr(self.config.profiles[assignment.profile], "model", None),
+            )
             row = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
             profile = self.config.profiles[row.profile]
             try:

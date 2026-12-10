@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 from pathlib import Path
 from collections.abc import Mapping
 
@@ -16,6 +18,20 @@ from .config import AcpProfile, ApiProfile, Profile
 from .errors import StageBlocked
 
 CLAUDE_OAUTH_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def claude_keychain_login() -> bool:
+    """True if macOS Keychain holds a Claude Code login (existence only; never read)."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        return subprocess.run(
+            ["security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE],
+            capture_output=True, timeout=10,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def check_profile(
@@ -70,12 +86,15 @@ def check_profile(
             )
     elif profile.provider == "claude-code":
         config_dir = Path(env.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-        if not env.get(CLAUDE_OAUTH_ENV) and not (config_dir / ".credentials.json").is_file():
+        if (
+            not env.get(CLAUDE_OAUTH_ENV)
+            and not (config_dir / ".credentials.json").is_file()
+            and not claude_keychain_login()
+        ):
             raise StageBlocked(
                 f"Profile {name!r} (Claude Code ACP): no native sign-in found (looked for "
                 f"{CLAUDE_OAUTH_ENV} and {config_dir / '.credentials.json'}). Sign in with "
                 f"`claude` as the coordinator's user, or for unattended runs use "
-                f"auth = \"api_key\" with an approved Anthropic API key. A macOS "
-                f"Keychain-only login is not detected; use the OAuth token or API key.",
+                f"auth = \"api_key\" with an approved Anthropic API key.",
                 "ACPAuthRequired",
             )

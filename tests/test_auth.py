@@ -45,7 +45,8 @@ def test_claude_api_key_blocked_when_oauth_token_would_override_it():
     assert e.value.code == "AuthConflict"
 
 
-def test_claude_native_login_via_credentials_file(tmp_path):
+def test_claude_native_login_via_credentials_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("oh_factory.auth.claude_keychain_login", lambda: False)
     prof = AcpProfile(kind="acp", provider="claude-code", auth="native")
     env = {"CLAUDE_CONFIG_DIR": str(tmp_path)}
     with pytest.raises(StageBlocked, match="no native sign-in"):
@@ -68,3 +69,9 @@ def test_codex_api_key_blocked_when_chatgpt_login_would_win(fake_env):
         check_profile("codex", prof, {**fake_env, "OPENAI_API_KEY": "k"})
     assert e.value.code == "AuthConflict" and "CODEX_HOME" in str(e.value)
     check_profile("codex", prof, {"OPENAI_API_KEY": "k", "CODEX_HOME": "/nonexistent-dir"})
+
+
+def test_claude_native_login_via_keychain(tmp_path, monkeypatch):
+    prof = AcpProfile(kind="acp", provider="claude-code", auth="native")
+    monkeypatch.setattr("oh_factory.auth.claude_keychain_login", lambda: True)
+    check_profile("claude", prof, {"CLAUDE_CONFIG_DIR": str(tmp_path)})
