@@ -482,11 +482,13 @@ def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch,
     assert scm.pushes == 2
 
 
-@pytest.mark.parametrize("old_status,receipt_matches", [
-    ("pending", True), ("pending", False), ("running", True),
+@pytest.mark.parametrize("old_status,receipt_matches,after_binding,proof_matches", [
+    ("pending", True, False, True), ("pending", False, False, True),
+    ("running", True, False, True), ("pending", True, True, True),
+    ("pending", True, True, False), ("pending", True, False, False),
 ])
 def test_parent_admitted_repair_restarts_with_discarded_review_only(
-    delivery, monkeypatch, old_status, receipt_matches,
+    delivery, monkeypatch, old_status, receipt_matches, after_binding, proof_matches,
 ):
     publish(delivery)
     cfg, store, scm, agents, _ = delivery
@@ -494,24 +496,37 @@ def test_parent_admitted_repair_restarts_with_discarded_review_only(
     scm.findings = [finding(delivery)]
     repair(delivery)
     admit = store.start_repair
+    bind = store.bind_input
     def parent_admission(*args):
         admit(*args)
         # Exact persisted difference in 56dfeb5: discarded review ledger was SQL NULL.
         with store.db:
             store.db.execute("UPDATE stages SET models=NULL,status=? WHERE job_id=?"
                              " AND stage='diff_reviewer'", (old_status, job))
-        raise RuntimeError("parent runner stopped after admission")
+        if not after_binding:
+            raise RuntimeError("parent runner stopped after admission")
+    def parent_binding(bound_job, stage, sha):
+        bind(bound_job, stage, sha)
+        if after_binding and bound_job == job and stage == "diff_reviewer":
+            raise RuntimeError("parent runner stopped after binding replacement SHA")
     with monkeypatch.context() as m:
         m.setattr(store, "start_repair", parent_admission)
+        m.setattr(store, "bind_input", parent_binding)
         result = submit(delivery)
     assert result["status"] == "blocked" and len(result["repairs"]) == 1
     if not receipt_matches:
         result["repair"]["receipt"] = "not-the-admitted-receipt"
+    if not proof_matches:
+        if after_binding:
+            result["checks"]["sha"] = "not-the-checked-replacement"
+        else:
+            result["repair"]["prior_review_evidence"] = "not-the-discarded-review"
+    if not receipt_matches or not proof_matches:
         store.save_delivery(job, result)
     resumed = restart(delivery)
     contributors = resumed[1].contributing_models(job, "diff_reviewer")
     assert resumed[1].contributing_models(job, "implementer") == ["implementation-model"]
-    if old_status != "pending" or not receipt_matches:
+    if old_status != "pending" or not receipt_matches or not proof_matches:
         assert contributors == [None]
     else:
         assert contributors == []

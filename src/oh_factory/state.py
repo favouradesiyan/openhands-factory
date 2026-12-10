@@ -130,18 +130,24 @@ class StateStore:
             self.db.execute("UPDATE stages SET model=NULL")
         # The previous runner used NULL for reviews discarded by an admitted repair.
         for row in self.db.execute(
-            "SELECT s.job_id,d.data FROM stages s JOIN deliveries d USING(job_id)"
+            "SELECT s.job_id,s.attempts,s.input_sha,d.data FROM stages s JOIN deliveries d USING(job_id)"
             " WHERE s.stage='diff_reviewer' AND s.role='diff_reviewer' AND s.status='pending'"
             " AND s.models IS NULL AND s.model IS NULL AND s.attempts>0"
-            " AND s.input_sha IS NULL AND s.conversation_id IS NULL"
+            " AND s.conversation_id IS NULL"
             " AND s.evidence_id IS NULL AND s.output IS NULL",
         ).fetchall():
             try:
                 data = json.loads(row["data"])
-                receipt = data["repair"]["receipt"]
+                repair = data["repair"]
+                receipt = repair["receipt"]
                 if (not isinstance(receipt, str) or not receipt
                         or data["feedback_receipts"][receipt]["status"] != "confirmed"
-                        or data["repairs"][-1]["receipt"] != receipt):
+                        or data["repairs"][-1]["receipt"] != receipt
+                        or repair["prior_review_evidence"] != f"{row['job_id']}:diff_reviewer:{row['attempts']}"):
+                    continue
+                if row["input_sha"] is not None and (
+                    data["checks"]["status"] != "passed" or data["checks"]["sha"] != row["input_sha"]
+                ):
                     continue
             except (ValueError, TypeError, KeyError, IndexError):
                 continue
