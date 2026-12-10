@@ -100,3 +100,21 @@ suite: tests use fake SCM, local Git repositories and the fixture ACP subprocess
 
 See the pull request description for which acceptance criteria are verified by automated
 tests and which depend on the live smoke procedure.
+
+## Feature factory
+
+Import an approved upstream spec or an existing parent's normalized children, then
+advance its persistent dependency graph with bounded parallel delivery workers:
+
+```bash
+oh-factory feature-import -c examples/github.toml --feature-id launch --spec examples/feature.json
+oh-factory feature-tick -c examples/github.toml --feature-id launch
+oh-factory feature-status -c examples/github.toml --feature-id launch
+```
+
+Edit the example references for your sandbox. Parent approval defaults to
+`factory:approved`; children still require their configured ready label. Tracker
+writes are opt-in. Dependencies wait for owned PRs merged into the configured base,
+including across restarts. Ordinary delivery shares approval and capacity gates.
+See [feature configuration, manifest format and recovery](docs/features.md) and
+[the upstream reuse survey](docs/feature-plan.md).

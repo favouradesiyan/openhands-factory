@@ -37,6 +37,7 @@ class Draft:
     body: str
     draft: bool = True
     open: bool = True
+    merged: bool = False
 
 
 def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue):
@@ -47,6 +48,14 @@ def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue
         raise StageBlocked("existing PR does not match this open draft delivery", "DraftMismatch")
 
 
+def merged_delivery(draft, repo, base, branch, issue, sha=None):
+    """A closed issue alone is never merge evidence; keep delivery ownership checks."""
+    return bool(draft and draft.merged and not draft.open
+                and draft.repo == repo and draft.head_repo == repo and draft.base == base
+                and draft.branch == branch and (sha is None or draft.sha == sha)
+                and f"<!-- oh-factory issue: {issue.url} -->" in draft.body)
+
+
 class SCM(Protocol):
     def eligible_issues(self, label: str) -> list[Issue]: ...
     def get_issue(self, number: int) -> Issue: ...
@@ -55,6 +64,8 @@ class SCM(Protocol):
     def remote_head(self, branch: str) -> str | None: ...
     def push(self, workspace: Path, branch: str, sha: str, expected: str | None) -> None: ...
     def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str) -> Draft: ...
+    def find_issue(self, marker: str) -> Issue | None: ...
+    def create_issue(self, title: str, body: str) -> Issue: ...
 
 
 def git(workspace: Path, *args: str, env=None) -> str:
@@ -114,12 +125,24 @@ class GitHub:
             raise StageBlocked("source must be an issue", "IneligibleIssue")
         return self._issue(data)
 
+    def find_issue(self, marker):
+        pages = self._api(f"repos/{self.repo}/issues?state=all&per_page=100", pages=True)
+        matches = [self._issue(i) for page in pages for i in page
+                   if "pull_request" not in i and marker in (i["body"] or "")]
+        if len(matches) > 1:
+            raise StageBlocked("multiple issues match the feature task marker", "FeatureConflict")
+        return matches[0] if matches else None
+
+    def create_issue(self, title, body):
+        # Created children are deliberately unlabeled until a maintainer admits them.
+        return self._issue(self._api(f"repos/{self.repo}/issues", "POST", {"title": title, "body": body}))
+
     @staticmethod
     def _draft(p):
         return Draft(p["number"], p["html_url"], p["base"]["repo"]["full_name"],
                      p["head"]["repo"]["full_name"] if p["head"]["repo"] else "",
                      p["base"]["ref"], p["head"]["ref"], p["head"]["sha"],
-                     p["body"] or "", p["draft"], p["state"] == "open")
+                     p["body"] or "", p["draft"], p["state"] == "open", bool(p.get("merged_at")))
 
     def find_draft(self, branch):
         query = urlencode({"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}",
