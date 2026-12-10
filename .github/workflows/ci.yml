@@ -42,7 +42,8 @@ jobs:
           persist-credentials: false
       - name: Explain bootstrap state
         if: ${{ hashFiles('pyproject.toml') == '' }}
-        run: echo "Python tests start when issue #2 adds the package and its test extra."
+        run: |
+          echo "Python tests start when issue #2 adds the package and its test extra."
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: ${{ hashFiles('pyproject.toml') != '' }}
         with:
