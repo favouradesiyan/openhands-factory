@@ -110,7 +110,9 @@ class Dashboard:
             stage_status = ('blocked' if any(r['status'] == 'blocked' for r in parts) else
                             'completed' if parts and all(r['status'] == 'completed' for r in parts) else
                             'running' if any(r['status'] == 'running' for r in parts) else 'pending')
-            status = delivery.get('status') or record.get('status') or stage_status
+            delivery_running = bool(delivery and record.get('status') == 'running')
+            status = ('running' if delivery_running else
+                      delivery.get('status') or record.get('status') or stage_status)
             if status == 'pending' and parts:
                 status = stage_status
             # Delivery completion includes checks and publication, not just agent stages.
@@ -138,15 +140,15 @@ class Dashboard:
                 'branch_url': branch_url,
                 'draft_url': delivery.get('draft_url') or record.get('draft_url'),
                 'status': status,
-                'current_stage': (delivery.get('phase') if delivery.get('status') == 'running'
+                'current_stage': (record.get('current_stage') or delivery.get('phase') if delivery_running
                                   and all(r['status'] == 'completed' for r in parts) else
                                   active['stage'] if active else record.get('current_stage')),
                 'started_at': started, 'updated_at': updated, 'last_activity': updated,
                 'elapsed_seconds': max(0, (finished or now) - started) if started else None,
                 'inactive_seconds': max(0, now - updated),
-                'error_code': (delivery.get('error_code') if delivery else record.get('error_code') or
+                'error_code': (None if delivery_running else delivery.get('error_code') if delivery else record.get('error_code') or
                                (active.get('error_code') if active else None)),
-                'error': (delivery.get('error') if delivery else record.get('error') or
+                'error': (None if delivery_running else delivery.get('error') if delivery else record.get('error') or
                           (active.get('error') if active else None)),
             }
             if job_id is not None:

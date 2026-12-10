@@ -59,6 +59,7 @@ def test_confirmed_feedback_repairs_same_branch_with_fresh_checks_and_review(del
     assert scm.draft.number == old["draft_number"]
     assert scm.draft.branch == "factory/issue-3"
     assert git(Path(result["workspace"]), "rev-parse", "HEAD^") == old["reviewed_sha"]
+    assert git(Path(result["workspace"]), "log", "-1", "--format=%s") == 'fix: implement demo:issue-3'
     assert agents.calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer",
                             "diff_reviewer", "implementer", "diff_reviewer"]
     rows = store.stages(result["job_id"])
@@ -519,3 +520,26 @@ def test_repair_publication_preparation_recovers_without_rebuilding(delivery, mo
     assert "repair" not in resumed and len(resumed["repairs"]) == 1
     assert next(iter(resumed["feedback_receipts"].values()))["status"] == "repaired"
     assert agents.calls == calls and scm.pushes == 2 and scm.creates == 1
+
+
+def test_timestamp_only_published_poll_reaches_next_issue_after_restart(delivery, monkeypatch):
+    from oh_factory.delivery import Delivery
+    from oh_factory.scm import Issue
+    old = publish(delivery)
+    submit(delivery)  # Save the first CI snapshot before testing a no-change poll.
+    cfg, store, scm, agents, coordinator = restart(delivery)
+    scm.issues[4] = Issue(4, 'Next issue', 'Independent work',
+                          'https://github.com/owner/repo/issues/4', ('factory:ready',))
+    reached = []
+    def checkout(workspace, base, branch):
+        reached.append(branch)
+        raise StageBlocked('Reached the next eligible issue', 'FixtureReached')
+    monkeypatch.setattr(scm, 'checkout', checkout)
+    result = coordinator.tick('demo', scm)
+    assert result['job_id'] == 'demo:issue-4' and result['error_code'] == 'FixtureReached'
+    assert reached == ['factory/issue-4']
+    saved = store.delivery(old['job_id'])
+    assert saved['status'] == 'published' and saved['reviewed_sha'] == old['reviewed_sha']
+    assert not saved.get('repairs') and scm.pushes == 1
+    assert Delivery(coordinator, 'demo', scm).tick() is None
+    store.close()

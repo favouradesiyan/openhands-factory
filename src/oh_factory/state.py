@@ -148,6 +148,11 @@ class StateStore:
                 (status, now, now, error_code, error, job_id, status, error_code, error),
             )
 
+    def run_phase(self, job_id, phase):
+        with self.db:
+            self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
+                            (phase, time.time(), job_id))
+
     def _stage_event(self, job_id, stage, event):
         row = dict(self.db.execute("SELECT * FROM stages WHERE job_id=? AND stage=?",
                                    (job_id, stage)).fetchone())
@@ -305,13 +310,11 @@ class StateStore:
         now = time.time()
         data.setdefault("created_at", now)
         data["updated_at"] = now
-        terminal = data["status"] in ("published", "dry-run", "blocked")
         with self.db:
             self.db.execute(
                 "UPDATE runs SET source_kind='issue',source_ref=?,branch=?,draft_url=?,"
-                "status=?,updated_at=?,finished_at=?,error_code=?,error=? WHERE job_id=?",
-                (data.get("issue"), data.get("branch"), data.get("draft_url"), data["status"],
-                 now, now if terminal else None, data.get("error_code"), data.get("error"), job_id),
+                "updated_at=? WHERE job_id=?",
+                (data.get("issue"), data.get("branch"), data.get("draft_url"), now, job_id),
             )
             self.db.execute(
                 "INSERT INTO deliveries VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",

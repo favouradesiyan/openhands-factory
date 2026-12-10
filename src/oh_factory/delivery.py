@@ -68,8 +68,11 @@ class Delivery:
             )):
                 continue
             result = self.submit(issue.number)
-            if result is not None and result != ({"job_id": job_id, **data} if data else None):
-                return result
+            if result is not None:
+                previous = {"job_id": job_id, **data} if data else {}
+                fields = (result.keys() | previous.keys()) - {"created_at", "updated_at", "phase"}
+                if any(result.get(k) != previous.get(k) for k in fields):
+                    return result
         return None
 
     def _job_id(self, number):
@@ -162,8 +165,7 @@ class Delivery:
                             "task": f"{issue.title}\n\n{issue.body}\n\nSource: {issue.url}"}
                     self.store.save_delivery(job_id, data)
                 try:
-                    data.update(status="running", phase="checkout", error=None, error_code=None)
-                    self.store.save_delivery(job_id, data)
+                    self.store.run_phase(job_id, "checkout")
                     if any(data[k] != v for k, v in identity.items()):
                         raise StageBlocked("delivery repository, base, branch or source changed", "SourceMismatch")
                     self._check_requirements(issue, data)
@@ -181,6 +183,8 @@ class Delivery:
                     running = [r for r in self.store.stages(job_id) if r.status == "running"]
                     if running:
                         self.store.block(job_id, running[0].stage, data["error_code"], str(exc))
+                lease.check()
+                self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
                 return {"job_id": job_id, **data}
 
     def _deliver(self, job_id, issue, data, lease):
@@ -195,8 +199,7 @@ class Delivery:
             self.store.save_delivery(job_id, data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
-        data["phase"] = "stages"
-        self.store.save_delivery(job_id, data)
+        self.store.run_phase(job_id, "stages")
         task = data["task"]
         existing_job = self.store.job(job_id)
         if existing_job and (existing_job["project"] != self.name or existing_job["task"] != task
@@ -244,7 +247,7 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
-        self._commit_work(workspace, job_id)
+        self._commit_work(workspace, job_id, repair=bool(repair))
         sha = self._head(workspace)
         self._clean(workspace)
         if repair:
@@ -260,8 +263,7 @@ class Delivery:
         diff = self._git(workspace, "diff", data["base_sha"], sha, "--")
         if not diff:
             raise StageBlocked("implementation has no changes", "EmptyDiff")
-        data["phase"] = "checks"
-        self.store.save_delivery(job_id, data)
+        self.store.run_phase(job_id, "checks")
         checks = data.get("checks")
         if checks and (checks["sha"] != sha or checks["commands"] != p.checks):
             raise StageBlocked("HEAD or configured checks differ from saved check input", "HeadMismatch")
@@ -316,8 +318,7 @@ class Delivery:
             data.update(status="dry-run", reviewed_sha=sha, error=None, error_code=None)
             self.store.save_delivery(job_id, data)
             return
-        data["phase"] = "publication"
-        self.store.save_delivery(job_id, data)
+        self.store.run_phase(job_id, "publication")
         existing = self.scm.find_draft(data["branch"])
         if existing:
             validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
@@ -494,14 +495,15 @@ class Delivery:
     def _git(self, workspace, *args):
         return git(workspace, *args, env=self.c.agent_env)
 
-    def _commit_work(self, workspace, job_id):
+    def _commit_work(self, workspace, job_id, *, repair=False):
         """Commit the implementer's working-tree changes with the coordinator's identity.
 
         Idempotent: a clean tree (already committed, or a restart after this step) is left as is.
         """
         if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
             self._git(workspace, "add", "-A")
-            self._git(workspace, "commit", "-m", f"Implement {job_id}")
+            kind = "fix" if repair else "feat"
+            self._git(workspace, "commit", "-m", f"{kind}: implement {job_id}")
 
     def _head(self, workspace):
         return self._git(workspace, "rev-parse", "HEAD")
