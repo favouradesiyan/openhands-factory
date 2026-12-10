@@ -102,6 +102,24 @@ def _cmd_delivery(args) -> int:
         store.close()
 
 
+def _cmd_serve(args) -> int:
+    from .dashboard import Dashboard, make_server
+    cfg = load_config(args.config)
+    dashboard = Dashboard(cfg, args.state_db or cfg.state_db, args.stale_after)
+    server = make_server(dashboard, args.host, args.port, args.allow_remote,
+                         not args.no_notifications)
+    address = server.server_address
+    host = f"[{address[0]}]" if ':' in address[0] else address[0]
+    print(f"Factory dashboard: http://{host}:{address[1]}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oh-factory")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -123,6 +141,14 @@ def main(argv: list[str] | None = None) -> int:
     sp = add("status", _cmd_status, "show persisted stage state for a job")
     sp.add_argument("--job-id", required=True)
     sp.add_argument("--state-db")
+
+    sp = add("serve", _cmd_serve, "serve the local read-only run dashboard")
+    sp.add_argument("--state-db")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8080)
+    sp.add_argument("--allow-remote", action="store_true")
+    sp.add_argument("--stale-after", type=float, default=900, metavar="SECONDS")
+    sp.add_argument("--no-notifications", action="store_true")
 
     for name in ("tick", "submit"):
         sp = add(name, _cmd_delivery, "deliver one admitted GitHub issue")

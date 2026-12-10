@@ -29,6 +29,20 @@ Authentication stays out of repository config, prompts and GitHub Actions: confi
 only environment-variable *names*. See [docs/smoke-procedure.md](docs/smoke-procedure.md)
 for the live checks that need your login.
 
+## Local dashboard
+
+```bash
+oh-factory serve -c examples/mixed.toml  # http://127.0.0.1:8080
+```
+
+View runs, stage models and usage, attempt history, output/evidence, live SDK log
+tails, and profile readiness. The read-only page refreshes automatically and
+tracks elapsed time, last activity and stale runs. macOS notifications announce
+blocked, stale and finished runs. Use `--stale-after SECONDS` to change the
+15-minute threshold or `--no-notifications` to disable alerts. It reads the same
+state database as CLI and scheduled runs; start a run first or pass `--state-db`.
+See [dashboard safety, JSON API and Canvas reuse](docs/dashboard.md).
+
 ## GitHub issue to draft
 
 See [OpenHands station interoperability](docs/interop.md) for triage, review and

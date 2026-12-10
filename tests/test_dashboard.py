@@ -1,0 +1,756 @@
+"""Credential-free read-only HTTP, lifecycle, SDK tails and privacy checks."""
+
+import hashlib
+import json
+import os
+import socket
+import sqlite3
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+from openhands.sdk import Message, TextContent
+from openhands.sdk.conversation.conversation_stats import ConversationStats
+from openhands.sdk.conversation.event_store import EventLog
+from openhands.sdk.event import MessageEvent
+from openhands.sdk.io import LocalFileStore
+from openhands.sdk.llm.utils.metrics import Metrics
+
+from oh_factory.config import load_config
+from oh_factory.coordinator import Coordinator
+from oh_factory.dashboard import Dashboard, Notifications, make_server, notify_macos
+from oh_factory.errors import ConfigError, StageBlocked
+from oh_factory.executors import ApiExecutor
+from oh_factory.redaction import Redactor
+from oh_factory.state import StateStore
+
+from conftest import StubConversation
+from test_mixed_run import _factory
+from test_delivery import delivery
+
+
+@pytest.fixture
+def dashboard(mixed_config, monkeypatch):
+    # Keep ambient single-character OS values from obscuring fixture identifiers.
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {
+        'CODEX_HOME': str(mixed_config.parent / 'no-codex-login'),
+        'CLAUDE_CONFIG_DIR': str(mixed_config.parent / 'no-claude-login')})
+    monkeypatch.setattr('oh_factory.auth.claude_keychain_login', lambda: False)
+    cfg = load_config(mixed_config)
+    store = StateStore(cfg.state_db)
+    yield Dashboard(cfg, cfg.state_db, stale_after=60), store
+    store.close()
+
+
+def seed(store, job='fixture'):
+    store.begin_run(job, 'demo')
+    store.seed_job(job, 'demo', 'a brief', [{'stage': 'implement', 'role': 'implement',
+                                          'profile': 'codex', 'model': 'fake-default'}])
+    store.start_attempt(job, 'implement')
+
+
+@contextmanager
+def http(dashboard):
+    server = make_server(dashboard, port=0, notifications=False)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}'
+    finally:
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+
+def get(url):
+    with urlopen(url, timeout=10) as response:
+        return json.load(response)
+
+
+def disk_snapshot(path):
+    return {str(p.relative_to(path)): (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in path.rglob('*') if p.is_file()}
+
+
+def test_http_refresh_read_only_and_static_bundle(dashboard):
+    dash, store = dashboard
+    seed(store)
+    with http(dash) as base:
+        before = disk_snapshot(dash.path.parent)
+        assert get(base + '/api/runs')[0]['status'] == 'running'
+        detail = get(base + '/api/run?id=fixture')
+        assert detail['stages'][0]['model'] == 'fake-default'
+        assert detail['elapsed_seconds'] >= 0
+        assert detail['stages'][0]['duration_seconds'] >= 0
+        assert detail['stages'][0]['events'][0]['event'] == 'started'
+        for path in ('/', '/app.js', '/style.css', '/api/agents'):
+            with urlopen(base + path) as response:
+                assert response.status == 200
+                assert "frame-ancestors 'none'" in response.headers['Content-Security-Policy']
+        with urlopen(Request(base + '/api/runs', method='HEAD')) as response:
+            assert response.read() == b''
+        for method in ('POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'TRACE'):
+            with pytest.raises(HTTPError) as error:
+                urlopen(Request(base + '/api/runs', method=method, data=b'{}'))
+            assert error.value.code in (405, 501)
+        for path in ('/state.db', '/../state.db', '/api/run?id=missing', '/api/log?id=x&stage=y'):
+            with pytest.raises(HTTPError) as error:
+                urlopen(base + path)
+            assert error.value.code == 404
+        with pytest.raises(HTTPError) as error:
+            urlopen(Request(base + '/', headers={'Host': 'attacker.example'}))
+        assert error.value.code == 403
+        assert disk_snapshot(dash.path.parent) == before
+        store.block('fixture', 'implement', 'ACPAuthRequired', 'Run codex login and retry')
+        store.finish_run('fixture', 'blocked', 'ACPAuthRequired', 'Run codex login and retry')
+        detail = get(base + '/api/run?id=fixture')
+        assert detail['status'] == 'blocked'
+        assert detail['error_code'] == 'ACPAuthRequired'
+        assert 'codex login' in detail['error']
+        assert [e['event'] for e in detail['stages'][0]['events']] == ['started', 'blocked']
+
+
+def test_loopback_bind_and_explicit_override(dashboard):
+    dash, _ = dashboard
+    with pytest.raises(ConfigError, match='allow-remote'):
+        make_server(dash, '0.0.0.0', port=0)
+    with pytest.raises(ConfigError):
+        make_server(dash, 'external.example', port=0)
+    for host, remote in [('127.0.0.1', False), ('localhost', False), ('0.0.0.0', True)]:
+        server = make_server(dash, host, 0, remote, notifications=False)
+        server.server_close()
+    for value in (0, -1, float('nan'), float('inf')):
+        with pytest.raises(ConfigError):
+            Dashboard(dash.config, dash.path, stale_after=value)
+    with pytest.raises(ConfigError):
+        make_server(dash, port=-1)
+
+
+def test_idle_connection_does_not_block_requests_or_notifications(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    server = make_server(dash, port=0)
+    accepted, polled = threading.Event(), threading.Event()
+    setup = server.RequestHandlerClass.setup
+
+    def mark_accepted(handler):
+        setup(handler)
+        accepted.set()
+
+    monkeypatch.setattr(server.RequestHandlerClass, 'setup', mark_accepted)
+    monkeypatch.setattr(server.notifier, 'poll', polled.set)
+    server.next_poll = float('inf')
+    worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+    worker.start()
+    try:
+        with socket.create_connection(server.server_address, timeout=2):
+            assert accepted.wait(2)
+            server.next_poll = 0
+            with urlopen(f'http://127.0.0.1:{server.server_port}/api/runs', timeout=2) as response:
+                assert json.load(response)[0]['status'] == 'running'
+            assert polled.wait(2)
+    finally:
+        server.shutdown()
+        worker.join()
+        server.server_close()
+
+
+def event_log(dash, store, text='stage is working'):
+    cid = uuid.uuid4()
+    store.record_conversation('fixture', 'implement', str(cid))
+    root = dash.path.parent / 'conversations' / cid.hex
+    log = EventLog(LocalFileStore(str(root)))
+    log.append(MessageEvent(source='agent', llm_message=Message(
+        role='assistant', content=[TextContent(text=text)])))
+    return root, log
+
+
+def test_sdk_tail_damaged_files_order_refresh_and_no_writes(dashboard):
+    dash, store = dashboard
+    seed(store)
+    root, log = event_log(dash, store)
+    (root / 'events' / f'event-00001-{uuid.uuid4()}.json').write_text('damaged')
+    before = disk_snapshot(root)
+    tail = dash.tail('fixture', 'implement')
+    assert tail['available']
+    assert 'stage is working' in tail['events'][0]['text']
+    assert 'UnreadableEventFile' in tail['events'][1]['text']
+    assert disk_snapshot(root) == before
+    # A newly appended SDK event appears without restarting the dashboard.
+    log = EventLog(LocalFileStore(str(root)))
+    log.append(MessageEvent(source='agent', llm_message=Message(
+        role='assistant', content=[TextContent(text='new activity')])))
+    assert 'new activity' in dash.tail('fixture', 'implement')['events'][-1]['text']
+
+
+def test_log_paths_and_symlinks_cannot_read_arbitrary_files(dashboard, tmp_path):
+    dash, store = dashboard
+    seed(store)
+    root, _ = event_log(dash, store)
+    store.db.execute('UPDATE stages SET log_path=?', (str(tmp_path),))
+    store.db.commit()
+    assert not dash.tail('fixture', 'implement')['available']
+    store.db.execute('UPDATE stages SET log_path=NULL')
+    store.db.commit()
+    (root / 'events' / 'leak.json').symlink_to(dash.path)
+    assert not dash.tail('fixture', 'implement')['available']
+
+
+def test_redaction_across_errors_output_evidence_and_logs_with_different_env(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    secrets = ['tiny42', 'opaque-value-from-scheduler', 'z9', 'url-password']
+    store.capture_environment({'SERVICE_TOKEN': secrets[0], 'UNRECOGNIZED': secrets[1],
+                               'TINY_SECRET': secrets[2]})
+    monkeypatch.setitem(os.environ, 'ANOTHER_OPAQUE_NAME', 'only-in-server')
+    text = ' '.join(secrets[:3]) + ' https://user:url-password@host.invalid/path only-in-server'
+    event_log(dash, store, text)
+    store.complete('fixture', 'implement', text, {'evidence': text})
+    store.block('fixture', 'implement', 'TestError', text)
+    store.finish_run('fixture', 'blocked', 'TestError', text)
+    with http(dash) as base:
+        responses = [get(base + path) for path in (
+            '/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement', '/api/agents')]
+        encoded = json.dumps(responses)
+        assert all(secret not in encoded for secret in secrets + ['only-in-server'])
+        assert '[REDACTED]' in encoded
+        assert Redactor(environments=[{'K': 'q'}]).text('q') == '[REDACTED]'
+        assert 'SERVICE_TOKEN=tiny42' not in Redactor().text('SERVICE_TOKEN=tiny42')
+        assert 'url-password' not in Redactor().text('https://u:url-password@host.invalid')
+    registry = [tuple(r) for r in store.db.execute('SELECT * FROM redactions')]
+    assert all(secret not in str(registry) for secret in secrets)
+
+
+@pytest.mark.parametrize('secret', ['918273645', '918273.645', 'true', 'null'])
+def test_parsed_secret_scalars_are_redacted_without_changing_public_types(secret):
+    redactor = Redactor(environments=[{'SERVICE_PIN': secret}])
+    payload = {'result': [json.loads(secret)], 'public': [17, 0.25, False, 'activity']}
+    expected = {'result': ['[REDACTED]'], 'public': payload['public']}
+    assert redactor.clean(payload) == expected
+    assert json.loads(redactor.clean(json.dumps(payload))) == expected
+    assert redactor.clean(json.loads(secret)) == '[REDACTED]'
+
+
+@pytest.mark.parametrize('secret', [
+    '{"private_key": "fixture-secret"}',
+    '["fixture-secret", "second-credential"]',
+])
+def test_json_valued_environment_secrets_are_matched_before_decoding(secret):
+    redactor = Redactor(environments=[{'SERVICE_CREDENTIALS': secret}])
+    assert redactor.clean(secret) == '[REDACTED]'
+    assert redactor.clean({'result': secret}) == {'result': '[REDACTED]'}
+    assert json.loads(redactor.clean(json.dumps({'result': secret}))) == {'result': '[REDACTED]'}
+
+
+@pytest.mark.parametrize('secret', [
+    '{"private_key": "fixture-secret"}',
+    '["fixture-secret", "second-credential"]',
+    '{"private_key":"fixture-secret"}',
+    '{ "z": "fixture-secret", "a": {"y": "second-credential", "b": 17} }',
+    '[ "fixture-secret", {"z": "second-credential", "a": 17} ]',
+])
+def test_embedded_json_credentials_are_redacted_before_decoding(secret):
+    redactor = Redactor(environments=[{'OPAQUE_SETTING': secret}])
+    payload = {'result': json.loads(secret), 'public': 'activity'}
+    expected = {'result': '[REDACTED]', 'public': 'activity'}
+    for options in ({}, {'sort_keys': True, 'indent': 2},
+                    {'sort_keys': True, 'separators': (',', ':')}):
+        assert json.loads(redactor.clean(json.dumps(payload, **options))) == expected
+        assert redactor.clean(json.dumps(payload['result'], **options)) == '[REDACTED]'
+        for clean in (redactor.text, redactor.clean):
+            message = clean('FixtureBlocked: ' + json.dumps(payload, **options))
+            assert 'fixture-secret' not in message
+            assert 'second-credential' not in message
+            assert 'activity' in message
+    assert redactor.clean(payload['result']) == '[REDACTED]'
+    assert redactor.clean(payload) == expected
+
+
+def test_structured_credentials_still_match_legacy_fingerprints():
+    secret = '{"opaque": "fixture-secret"}'
+    redactor = Redactor(hashes=[(len(secret), hashlib.sha256(secret.encode()).hexdigest())])
+    assert redactor.clean({'result': json.loads(secret)}) == {'result': '[REDACTED]'}
+
+
+@pytest.mark.parametrize('secret', [
+    '{"private_key":"fixture-secret"}',
+    '{"opaque":"fixture-secret"}',
+    '["fixture-secret", "second-credential"]',
+])
+@pytest.mark.parametrize('depth', [1, 3])
+def test_prefixed_messages_recursively_redact_json_strings(secret, depth):
+    redactor = Redactor(environments=[{'SERVICE_CREDENTIALS': secret}])
+    encoded = json.dumps(json.loads(secret))
+    for _ in range(depth):
+        encoded = json.dumps({'result': encoded, 'public': 'activity'})
+    message = 'Request failed: ' + encoded + ' retry later'
+    for clean in (redactor.text, redactor.clean):
+        result = clean(message)
+        assert 'fixture-secret' not in result
+        assert 'second-credential' not in result
+        assert '[REDACTED]' in result
+        assert result.startswith('Request failed: ')
+        assert result.endswith(' retry later')
+        assert 'activity' in result
+
+
+@pytest.mark.parametrize('field', ['accessToken', 'refreshToken', 'idToken'])
+def test_native_login_token_fields_are_redacted_without_environment(field):
+    redactor = Redactor()
+    payload = {'claudeAiOauth': {field: 'fixture-login-credential'},
+               'tokens': {'prompt_tokens': 17, 'completion_tokens': 8}, 'public': 'activity'}
+    expected = {**payload, 'claudeAiOauth': {field: '[REDACTED]'}}
+    assert redactor.clean(payload) == expected
+    assert json.loads(redactor.clean(json.dumps(payload))) == expected
+    for text in (json.dumps(payload), 'Request failed: ' + json.dumps(payload),
+                 json.dumps({'result': json.dumps(payload)}),
+                 f'{field}=fixture-login-credential public activity'):
+        assert 'fixture-login-credential' not in redactor.text(text)
+        assert 'activity' in redactor.text(text)
+
+
+@pytest.mark.parametrize('case', ['environment-private', 'environment-opaque', 'native-json', 'native-text'])
+def test_prefixed_json_and_native_login_credentials_are_redacted_across_api(dashboard, case):
+    dash, store = dashboard
+    seed(store)
+    secrets = ['fixture-secret', 'fixture-access-credential', 'fixture-refresh-credential']
+    if case.startswith('environment'):
+        key = 'private_key' if case == 'environment-private' else 'opaque'
+        secret = json.dumps({key: secrets[0]}, separators=(',', ':'))
+        store.capture_environment({'SERVICE_CREDENTIALS': secret})
+        payload = {'result': json.dumps(json.loads(secret)), 'public': 'activity'}
+    else:
+        payload = {'claudeAiOauth': {'accessToken': secrets[1], 'refreshToken': secrets[2]},
+                   'public': 'activity'}
+    text = 'Request failed: ' + json.dumps(payload)
+    if case == 'native-text':
+        text = f'accessToken={secrets[1]} refreshToken={secrets[2]} public activity'
+    event_log(dash, store, text)
+    store.complete('fixture', 'implement', text, {'message': text, 'result': payload})
+    store.block('fixture', 'implement', 'FixtureBlocked', text)
+    store.finish_run('fixture', 'blocked', 'FixtureBlocked', text)
+    with http(dash) as base:
+        for path in ('/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement'):
+            encoded = json.dumps(get(base + path))
+            assert all(secret not in encoded for secret in secrets)
+            assert '[REDACTED]' in encoded
+            assert 'activity' in encoded
+
+
+@pytest.mark.parametrize('secret', [
+    '{"private_key": "fixture-secret"}',
+    '["fixture-secret", "second-credential"]',
+    '{"private_key":"fixture-secret"}',
+    '{ "z": "fixture-secret", "a": {"y": "second-credential", "b": 17} }',
+    '[ "fixture-secret", {"z": "second-credential", "a": 17} ]',
+])
+@pytest.mark.parametrize('options', [{}, {'sort_keys': True, 'indent': 2}])
+def test_nested_json_environment_secrets_are_redacted_across_api(dashboard, secret, options):
+    dash, store = dashboard
+    seed(store)
+    store.capture_environment({'OPAQUE_SETTING': secret})
+    payload = {'result': json.loads(secret), 'public': 'activity'}
+    text = json.dumps(payload, **options)
+    event_log(dash, store, text)
+    store.complete('fixture', 'implement', text, payload)
+    store.block('fixture', 'implement', 'FixtureBlocked', text)
+    store.finish_run('fixture', 'blocked', 'FixtureBlocked', text)
+    with http(dash) as base:
+        for path in ('/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement'):
+            response = get(base + path)
+            encoded = json.dumps(response)
+            assert 'fixture-secret' not in encoded
+            assert 'second-credential' not in encoded
+            assert '[REDACTED]' in encoded
+            assert 'activity' in encoded
+            if path.startswith('/api/run?'):
+                stage = response['stages'][0]
+                expected = {'result': '[REDACTED]', 'public': 'activity'}
+                assert json.loads(stage['output']) == json.loads(stage['error']) == expected
+                assert json.loads(stage['attempt_history'][0]['detail']) == expected
+                assert json.loads(stage['events'][-1]['data']['error']) == expected
+
+
+def test_json_valued_environment_secret_is_redacted_across_api(dashboard):
+    dash, store = dashboard
+    seed(store)
+    secret = '{"private_key": "fixture-secret"}'
+    store.capture_environment({'SERVICE_CREDENTIALS': secret})
+    event_log(dash, store, secret)
+    store.complete('fixture', 'implement', secret, {'result': secret})
+    store.block('fixture', 'implement', 'FixtureBlocked', secret)
+    store.finish_run('fixture', 'blocked', 'FixtureBlocked', secret)
+    with http(dash) as base:
+        for path in ('/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement'):
+            response = get(base + path)
+            assert 'fixture-secret' not in json.dumps(response)
+            assert '[REDACTED]' in json.dumps(response)
+            if path.startswith('/api/run?'):
+                stage = response['stages'][0]
+                assert stage['output'] == stage['error'] == '[REDACTED]'
+                assert json.loads(stage['attempt_history'][0]['detail'])['result'] == '[REDACTED]'
+                assert stage['events'][-1]['data']['error'] == '[REDACTED]'
+
+
+def test_opaque_stage_handle_keeps_logs_navigable_when_display_fields_are_redacted(dashboard):
+    dash, store = dashboard
+    seed(store)
+    event_log(dash, store)
+    store.capture_environment({'PIN': '0', 'OPAQUE_VALUE': 'implement', 'RUN_NAME': 'fixture'})
+    with http(dash) as base:
+        before = disk_snapshot(dash.path.parent)
+        run = get(base + '/api/runs')[0]
+        detail = get(base + '/api/run?id=' + run['run_key'])
+        stage = detail['stages'][0]
+        assert detail['job_id'] == stage['stage'] == stage['seq'] == '[REDACTED]'
+        stage_key = stage['stage_key']
+        assert stage_key != '[REDACTED]'
+        path = f"/api/log?id={run['run_key']}&stage={stage_key}"
+        tail = get(base + path)
+        assert tail['available'] and 'stage is working' in tail['events'][0]['text']
+        assert get(base + '/api/run?id=' + run['run_key'])['stages'][0]['stage_key'] == stage_key
+        with pytest.raises(HTTPError) as error:
+            get(base + f"/api/log?id={run['run_key']}&stage=unknown-handle")
+        assert error.value.code == 404
+        assert disk_snapshot(dash.path.parent) == before
+
+
+@pytest.mark.parametrize('secret', ['918273645', '918273.645'])
+def test_numeric_environment_secrets_are_redacted_across_api(dashboard, secret):
+    dash, store = dashboard
+    seed(store)
+    # Capture in the worker, then read from the dashboard's different environment.
+    store.capture_environment({'SERVICE_PIN': secret})
+    payload = {'result': json.loads(secret), 'public': 17}
+    text = json.dumps(payload)
+    event_log(dash, store, text)
+    store.complete('fixture', 'implement', text, payload)
+    store.block('fixture', 'implement', 'FixtureBlocked', text)
+    store.finish_run('fixture', 'blocked', 'FixtureBlocked', text)
+    with http(dash) as base:
+        for path in ('/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement'):
+            response = get(base + path)
+            encoded = json.dumps(response)
+            assert secret not in encoded
+            assert '[REDACTED]' in encoded
+            if path.startswith('/api/run?'):
+                stage = response['stages'][0]
+                assert json.loads(stage['output']) == {'result': '[REDACTED]', 'public': 17}
+                assert json.loads(stage['attempt_history'][0]['detail'])['result'] == '[REDACTED]'
+                assert json.loads(stage['error'])['result'] == '[REDACTED]'
+
+
+@pytest.mark.parametrize('header', [
+    'Authorization: Bearer sk-native-login-token',
+    'authorization: Basic dXNlcjpzZWNyZXQ=',
+    'AUTHORIZATION = Custom sk-native-login-token extra-credential',
+    'Authorization: Digest username="operator", response="sk-native-login-token"',
+    '"Authorization": "Bearer sk-native-login-token"',
+    "'Authorization': 'Bearer sk-native-login-token'",
+    'Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=',
+])
+def test_complete_authorization_value_is_redacted(header):
+    cleaned = Redactor().text(header + '\npublic activity')
+    assert cleaned.endswith('[REDACTED]\npublic activity')
+    for credential in ('sk-native-login-token', 'dXNlcjpzZWNyZXQ=', 'extra-credential', 'operator'):
+        assert credential not in cleaned
+
+
+def test_authorization_not_in_environment_is_redacted_across_api(dashboard):
+    dash, store = dashboard
+    seed(store)
+    text = 'Request failed\nAuthorization: Bearer sk-native-login-token\npublic activity'
+    event_log(dash, store, text)
+    store.complete('fixture', 'implement', text, {'evidence': text})
+    store.block('fixture', 'implement', 'RequestFailed', text)
+    store.finish_run('fixture', 'blocked', 'RequestFailed', text)
+    with http(dash) as base:
+        for path in ('/api/runs', '/api/run?id=fixture', '/api/log?id=fixture&stage=implement'):
+            encoded = json.dumps(get(base + path))
+            assert 'sk-native-login-token' not in encoded
+            assert '[REDACTED]' in encoded
+            assert 'public activity' in encoded
+
+
+def test_stale_uses_sdk_log_activity_and_notifications_poll_without_browser(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    clock = time.time()
+    monkeypatch.setattr('oh_factory.dashboard.time.time', lambda: clock)
+    seen = []
+    notices = Notifications(dash, seen.append)
+    clock += 120
+    assert dash.snapshot()[0]['status'] == 'stale'
+    notices.poll()
+    notices.poll()
+    assert seen == ['stale']
+    root, _ = event_log(dash, store)
+    for path in (root / 'events').glob('*.json'):
+        os.utime(path, (clock, clock))
+    assert dash.snapshot()[0]['status'] == 'running'
+    notices.poll()
+    store.block('fixture', 'implement', 'Fail', 'retry')
+    store.finish_run('fixture', 'blocked', 'Fail', 'retry')
+    notices.poll()
+    notices.poll()
+    assert seen == ['stale', 'blocked']
+    store.begin_run('fixture', 'demo')
+    store.start_attempt('fixture', 'implement')
+    notices.poll()
+    store.complete('fixture', 'implement', 'done', {})
+    store.finish_run('fixture', 'completed')
+    notices.poll()
+    assert seen == ['stale', 'blocked', 'completed']
+
+
+def test_macos_notification_uses_fixed_script(monkeypatch):
+    calls = []
+    monkeypatch.setattr('oh_factory.dashboard.sys.platform', 'darwin')
+    monkeypatch.setattr('oh_factory.dashboard.subprocess.run', lambda *a, **kw: calls.append((a, kw)))
+    for status in ('blocked', 'stale', 'completed', 'published', 'dry-run'):
+        notify_macos(status)
+    assert len(calls) == 5
+    assert all(call[0][0][0] == 'osascript' and call[1]['timeout'] == 5 for call in calls)
+
+
+def test_old_database_served_without_migration_and_migration_preserves_attempts(dashboard, tmp_path):
+    dash, _ = dashboard
+    path = tmp_path / 'legacy.db'
+    with sqlite3.connect(path) as db:
+        db.executescript('''
+            CREATE TABLE jobs(job_id TEXT PRIMARY KEY,project TEXT,task TEXT,created_at REAL);
+            CREATE TABLE stages(job_id TEXT,stage TEXT,seq INTEGER,role TEXT,profile TEXT,model TEXT,
+                status TEXT,attempts INTEGER,conversation_id TEXT,evidence_id TEXT,output TEXT,
+                error_code TEXT,error TEXT,updated_at REAL,PRIMARY KEY(job_id,stage));
+            CREATE TABLE attempts(job_id TEXT,stage TEXT,attempt INTEGER,conversation_id TEXT,
+                outcome TEXT,detail TEXT,at REAL);
+            CREATE TABLE deliveries(job_id TEXT PRIMARY KEY,data TEXT);
+            INSERT INTO jobs VALUES ('old','demo','task',100);
+            INSERT INTO stages VALUES ('old','implement',0,'implement','api','old-model',
+                'completed',1,'cid','evidence','done',NULL,NULL,200);
+            INSERT INTO attempts VALUES ('old','implement',1,'cid','completed','{}',200);
+        ''')
+        db.execute('INSERT INTO deliveries VALUES (?,?)', ('orphan', json.dumps(
+            {'status': 'blocked', 'error_code': 'CheckoutFailed', 'error': 'Check git access',
+             'issue': 'https://github.com/o/r/issues/3'})))
+    before = path.read_bytes()
+    legacy = Dashboard(dash.config, path)
+    assert {r['job_id'] for r in legacy.snapshot()} == {'old', 'orphan'}
+    assert legacy.snapshot('old')[0]['stages'][0]['model'] == 'old-model'
+    assert legacy.snapshot('orphan')[0]['error_code'] == 'CheckoutFailed'
+    assert path.read_bytes() == before
+    migrated = StateStore(path)
+    assert migrated.stages('old')[0].model == 'old-model'
+    assert [r['outcome'] for r in migrated.attempt_log('old', 'implement')] == ['completed']
+    migrated.close()
+    reopened = StateStore(path)
+    assert len(reopened.stages('old')) == 1
+    reopened.close()
+
+
+def test_dashboard_mixed_acp_api_run(mixed_config, fake_env, monkeypatch):
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
+    cfg = load_config(mixed_config)
+    store = StateStore(cfg.state_db)
+    rows = Coordinator(cfg, store, _factory, env=fake_env).run_job('demo', 'mixed', 'work')
+    assert all(r.status == 'completed' for r in rows)
+    dash = Dashboard(cfg, cfg.state_db)
+    result = dash.snapshot('mixed')[0]
+    assert result['status'] == 'completed'
+    assert [r['model'] for r in result['stages']] == [
+        'fake-default', 'claude-review-model', 'openai/internal-model']
+    assert dash.tail('mixed', 'implement')['available']
+    assert all(r['evidence_id'] for r in result['stages'])
+    assert [r['event'] for r in result['stages'][0]['events']] == ['started', 'finished']
+    store.close()
+
+
+@pytest.mark.parametrize('outcome', ['blocked', 'completed'])
+def test_sdk_attempt_retains_usage_before_close(dashboard, outcome):
+    dash, store = dashboard
+    cfg = dash.config
+    project = cfg.projects['demo']
+    project.stages = [project.stages[-1]]
+    closed = []
+
+    class BlockedConversation(StubConversation):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            metrics = Metrics(model_name='openai/internal-model')
+            metrics.add_token_usage(prompt_tokens=17, completion_tokens=5, cache_read_tokens=0,
+                                    cache_write_tokens=0, context_window=4096, response_id='test')
+            metrics.add_cost(0.02)
+            self.conversation_stats = ConversationStats(usage_to_metrics={'test': metrics})
+
+        def run(self):
+            if outcome == 'blocked':
+                raise StageBlocked('endpoint refused; check access', 'FixtureBlocked')
+            super().run()
+
+        def close(self):
+            closed.append(True)
+            self.conversation_stats = None
+
+    def factory(name, profile, env):
+        return ApiExecutor(name, profile, conversation_factory=BlockedConversation, env=env)
+
+    rows = Coordinator(cfg, store, factory, env={}, skip_preflight=True).run_job('demo', 'blocked', 'work')
+    assert rows[0].status == outcome
+    row = dict(store.db.execute("SELECT * FROM stages WHERE job_id='blocked'").fetchone())
+    assert json.loads(row['tokens'])['prompt_tokens'] == 17
+    assert row['cost'] == pytest.approx(0.02)
+    assert closed == [True]
+    blocked = dash.snapshot('blocked')[0]['stages'][0]
+    assert blocked['tokens']['completion_tokens'] == 5
+    assert blocked['events'][-1]['event'] == ('blocked' if outcome == 'blocked' else 'finished')
+    assert blocked['events'][-1]['data']['tokens']['prompt_tokens'] == 17
+
+
+# Local Git and fake SCM exercise the delivery lifecycle without provider calls.
+def test_delivery_health_checkout_retry_and_publication_boundaries(monkeypatch, request):
+    # Isolate worker capture too: ambient short values can redact timing fields.
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
+    cfg, store, scm, agents, coordinator = request.getfixturevalue('delivery')
+    dash = Dashboard(cfg, cfg.state_db, stale_after=30)
+    notices_seen = []
+    notices = Notifications(dash, notices_seen.append)
+    checkout = scm.checkout
+
+    def failed_checkout(*args):
+        run = dash.snapshot()[0]
+        assert run['status'] == 'running'
+        assert run['started_at'] and run['last_activity']
+        assert dash.snapshot(run['run_key'])[0]['stages'] == []
+        raise StageBlocked('Check repository access and retry', 'CheckoutFailed')
+
+    monkeypatch.setattr(scm, 'checkout', failed_checkout)
+    result = coordinator.submit('demo', 3, scm)
+    assert store.job(result['job_id']) is None
+    run = dash.snapshot(result['job_id'])[0]
+    assert run['status'] == 'blocked'
+    assert run['error_code'] == 'CheckoutFailed'
+    assert run['source']['kind'] == 'issue'
+    assert run['source']['ref'].startswith('https://github.com/owner/repo/issues/')
+    assert run['elapsed_seconds'] >= 0
+    notices.poll()
+    assert notices_seen == ['blocked']
+    monkeypatch.setattr(scm, 'checkout', checkout)
+    cfg.projects['demo'].publication = 'enabled'
+    publish = scm.publish
+
+    def checked_publish(*args):
+        run = dash.snapshot(result['job_id'])[0]
+        assert all(s['status'] == 'completed' for s in run['stages'])
+        assert run['status'] == 'running'
+        assert run['error'] is None
+        assert run['current_stage'] == 'publication'
+        notices.poll()
+        assert notices_seen == ['blocked']  # no premature completion
+        # A stalled publication, even with every stage completed, is stale.
+        with monkeypatch.context() as clock:
+            clock.setattr('oh_factory.dashboard.time.time', lambda: run['updated_at'] + 35)
+            notices.poll()
+            assert notices_seen[-1] == 'stale'
+        return publish(*args)
+
+    def retry_is_active(workspace):
+        run = dash.snapshot(result['job_id'])[0]
+        assert run['status'] == 'running' and run['error'] is None
+        notices.poll()
+
+    agents.hooks['planner'] = retry_is_active
+    monkeypatch.setattr(scm, 'publish', checked_publish)
+    result = coordinator.submit('demo', 3, scm)
+    assert result['status'] == 'published'
+    notices.poll()
+    run = dash.snapshot(result['job_id'])[0]
+    assert run['status'] == 'published'
+    assert run['draft_url'].startswith('https://github.com/owner/repo/pull/')
+    assert run['branch'].startswith('factory/issue-')
+    assert run['checks']['status'] == 'passed'
+    assert notices_seen == ['blocked', 'stale', 'published']
+
+
+def test_opaque_escaped_environment_values_are_redacted():
+    secret = 'odd"opaque\nsecret'
+    redactor = Redactor(environments=[{'NOT_A_SECRET_NAME': secret}])
+    assert secret not in redactor.text(secret)
+    # Evidence and SDK events can carry JSON-escaped text.
+    assert json.dumps(secret)[1:-1] not in redactor.text(json.dumps({'result': secret}))
+    assert secret not in json.dumps(redactor.clean({secret: 'result'}))
+
+
+def test_short_values_under_unknown_names_and_unexpected_shell_settings():
+    redactor = Redactor(environments=[{'SHLVL': '3', 'PAGER': 'tiny42',
+                                      'OPAQUE': '7', 'SERVICE_TOKEN': 'xy'}])
+    assert redactor.text('3') == '3'
+    assert redactor.text('7 xy tiny42') == '[REDACTED] [REDACTED] [REDACTED]'
+    assert 'small spaced secret' not in Redactor().text('SERVICE_TOKEN="small spaced secret"')
+    assert 'some-secret' not in Redactor().clean('{"SERVICE_TOKEN": "some-secret"}')
+    assert json.loads(Redactor().clean('{"tokens": {"prompt_tokens": 17}}'))['tokens']['prompt_tokens'] == 17
+
+
+def test_tail_is_bounded_to_last_200_sdk_events(dashboard):
+    dash, store = dashboard
+    seed(store)
+    root, log = event_log(dash, store)
+    for n in range(205):
+        log.append(MessageEvent(source='agent', llm_message=Message(
+            role='assistant', content=[TextContent(text=f'event {n}')])) )
+    result = dash.tail('fixture', 'implement')
+    assert len(result['events']) == 200
+    assert 'event 5"' in result['events'][0]['text']
+    assert 'event 204"' in result['events'][-1]['text']
+
+
+def test_default_acp_model_retry_does_not_reassign_or_force_reported_default(mixed_config, fake_env, monkeypatch):
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
+    cfg = load_config(mixed_config)
+    cfg.projects['demo'].stages = [cfg.projects['demo'].stages[0]]
+    cfg.profiles['codex'].command.append('--prompt-auth-error')
+    store = StateStore(cfg.state_db)
+    c = Coordinator(cfg, store, env=fake_env)
+    first = c.run_job('demo', 'retry', 'work')[0]
+    assert first.status == 'blocked' and first.model == 'fake-default'
+    cfg.profiles['codex'].command.pop()
+    second = c.run_job('demo', 'retry', 'work')[0]
+    assert second.status == 'completed' and second.model == 'fake-default'
+    assert second.attempts == 2
+    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['blocked', 'completed']
+    events = [dict(r) for r in store.db.execute('SELECT * FROM stage_events ORDER BY at')]
+    assert [r['event'] for r in events] == ['started', 'blocked', 'started', 'finished']
+    assert json.loads(events[2]['data'])['model'] is None
+    assert json.loads(events[-1]['data'])['model'] == 'fake-default'
+    store.close()
+
+
+@pytest.mark.parametrize("field", ["private_key", "signingKey", "Cookie"])
+def test_sdk_sensitive_json_fields_redacted_without_environment_across_http(dashboard, field):
+    dash, store = dashboard
+    seed(store)
+    secret = "fixture-private-credential-not-in-environment"
+    payload = {field: secret, "tokens": {"prompt_tokens": 17, "completion_tokens": 8},
+               "public": "activity"}
+    cleaned = Redactor().clean(payload)
+    assert cleaned[field] == "[REDACTED]"
+    assert cleaned["tokens"] == payload["tokens"]
+    text = json.dumps(payload)
+    event_log(dash, store, text)
+    store.complete("fixture", "implement", text, {"result": payload})
+    with http(dash) as base:
+        for path in ("/api/run?id=fixture", "/api/log?id=fixture&stage=implement"):
+            encoded = json.dumps(get(base + path))
+            assert secret not in encoded
+            assert "activity" in encoded
+
+
+def test_credential_values_cannot_hide_under_token_usage_field_names():
+    payload = {"tokens": "fixture-token", "prompt_tokens": "fixture-token",
+               "completion_tokens": 8}
+    assert Redactor().clean(payload) == {"tokens": "[REDACTED]", "prompt_tokens": "[REDACTED]",
+                                        "completion_tokens": 8}
+    assert Redactor().clean({"tokens": None}) == {"tokens": None}

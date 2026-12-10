@@ -102,6 +102,7 @@ class Delivery:
                 except BlockingIOError:
                     return None
                 lease.check()
+                self.store.begin_run(job_id, self.name, "issue", issue.url)
                 data = self.store.delivery(job_id)
                 identity = {"repo": p.repo, "base": p.base_branch,
                             "branch": f"{p.branch_prefix}issue-{number}", "issue": issue.url}
@@ -111,6 +112,8 @@ class Delivery:
                             "task": f"{issue.title}\n\n{issue.body}\n\nSource: {issue.url}"}
                     self.store.save_delivery(job_id, data)
                 try:
+                    data.update(status="running", phase="checkout", error=None, error_code=None)
+                    self.store.save_delivery(job_id, data)
                     if any(data[k] != v for k, v in identity.items()):
                         raise StageBlocked("delivery repository, base, branch or source changed", "SourceMismatch")
                     self._check_requirements(issue, data)
@@ -138,6 +141,8 @@ class Delivery:
             self.store.save_delivery(job_id, data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
+        data["phase"] = "stages"
+        self.store.save_delivery(job_id, data)
         task = data["task"]
         existing_job = self.store.job(job_id)
         if existing_job and (existing_job["project"] != self.name or existing_job["task"] != task
@@ -172,6 +177,8 @@ class Delivery:
         diff = self._git(workspace, "diff", data["base_sha"], sha, "--")
         if not diff:
             raise StageBlocked("implementation has no changes", "EmptyDiff")
+        data["phase"] = "checks"
+        self.store.save_delivery(job_id, data)
         checks = data.get("checks")
         if checks and (checks["sha"] != sha or checks["commands"] != p.checks):
             raise StageBlocked("HEAD or configured checks differ from saved check input", "HeadMismatch")
@@ -222,6 +229,8 @@ class Delivery:
             data.update(status="dry-run", reviewed_sha=sha, error=None, error_code=None)
             self.store.save_delivery(job_id, data)
             return
+        data["phase"] = "publication"
+        self.store.save_delivery(job_id, data)
         existing = self.scm.find_draft(data["branch"])
         if existing:
             validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)

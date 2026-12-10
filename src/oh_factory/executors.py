@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -33,6 +33,7 @@ class StageResult:
     conversation_id: str
     output: str
     evidence: dict
+    metadata: dict = field(default_factory=dict)
 
 
 class Executor(Protocol):
@@ -86,7 +87,7 @@ def _classify(exc: BaseException, label: str) -> Exception:
     return exc if isinstance(exc, Exception) else RuntimeError(str(exc))
 
 
-def _drive(conversation, prompt: str, on_conversation, label: str, persist: str | None) -> StageResult:
+def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist: str | None) -> StageResult:
     """Send one message, run to completion, and map any non-success to StageBlocked."""
     cid = str(conversation.id)
     on_conversation(cid)
@@ -113,6 +114,33 @@ def _drive(conversation, prompt: str, on_conversation, label: str, persist: str 
         output=output,
         evidence={"executor": label, "events": len(events), "persistence_dir": persist},
     )
+
+
+def _metadata(conversation):
+    agent = getattr(conversation, "agent", None)
+    model = getattr(agent, "current_model_id", None)
+    if model is None and not isinstance(agent, ACPAgent):
+        model = getattr(getattr(agent, "llm", None), "model", None)
+    stats = getattr(conversation, "conversation_stats", None)
+    metrics = stats.get_combined_metrics() if stats is not None else None
+    usage = metrics.accumulated_token_usage if metrics is not None and metrics.token_usages else None
+    return {
+        "model": model,
+        "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
+                   "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
+        "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None,
+    }
+
+
+def _drive(conversation, prompt, on_conversation, label, persist):
+    try:
+        result = _drive_turn(conversation, prompt, on_conversation, label, persist)
+    except BaseException as exc:
+        # Snapshot before executor finally blocks close the SDK conversation.
+        exc.stage_metadata = _metadata(conversation)
+        raise
+    result.metadata = _metadata(conversation)
+    return result
 
 
 class ApiExecutor:

@@ -63,3 +63,45 @@ def test_delivery_commands_dispatch_and_report(mixed_config, monkeypatch, capsys
     assert main(["submit", "-c", str(mixed_config), "--project", "demo", "--issue", "3"]) == 2
     assert calls == [("tick", "demo"), ("submit", "demo", 3)]
     assert "CheckFailed" in capsys.readouterr().out
+
+
+def test_serve_defaults_options_and_shutdown(mixed_config, monkeypatch, capsys):
+    from oh_factory.config import load_config
+    from oh_factory.state import StateStore
+
+    cfg = load_config(mixed_config)
+    StateStore(cfg.state_db).close()
+    calls = []
+
+    class Server:
+        server_address = ('127.0.0.1', 8080)
+
+        def serve_forever(self):
+            calls.append('served')
+            raise KeyboardInterrupt
+
+        def server_close(self):
+            calls.append('closed')
+
+    def make(dashboard, host, port, remote, notifications):
+        calls.append((host, port, remote, notifications, dashboard.stale_after))
+        return Server()
+
+    monkeypatch.setattr('oh_factory.dashboard.make_server', make)
+    assert main(['serve', '-c', str(mixed_config)]) == 0
+    assert calls == [('127.0.0.1', 8080, False, True, 900), 'served', 'closed']
+    calls.clear()
+    assert main(['serve', '-c', str(mixed_config), '--host', '0.0.0.0', '--allow-remote',
+                 '--port', '9000', '--stale-after', '30', '--no-notifications']) == 0
+    assert calls[0] == ('0.0.0.0', 9000, True, False, 30)
+    assert 'http://127.0.0.1:8080' in capsys.readouterr().out
+
+
+def test_serve_missing_db_does_not_create_it(mixed_config, capsys):
+    from oh_factory.config import load_config
+    from pathlib import Path
+
+    cfg = load_config(mixed_config)
+    assert main(['serve', '-c', str(mixed_config)]) == 2
+    assert not Path(cfg.state_db).exists()
+    assert 'state database does not exist' in capsys.readouterr().err
