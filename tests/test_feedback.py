@@ -543,3 +543,37 @@ def test_timestamp_only_published_poll_reaches_next_issue_after_restart(delivery
     assert not saved.get('repairs') and scm.pushes == 1
     assert Delivery(coordinator, 'demo', scm).tick() is None
     store.close()
+
+
+@pytest.mark.parametrize('resolution', ['ignored', 'obsolete-before', 'obsolete-after'])
+def test_successful_feedback_retry_clears_error_across_delivery_run_and_dashboard(delivery, monkeypatch, resolution):
+    from oh_factory.dashboard import Dashboard
+    monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
+    old = publish(delivery)
+    cfg, store, scm, agents, coordinator = delivery
+    event = finding(delivery)
+    scm.findings = [event]
+    def unavailable(workspace):
+        raise StageBlocked('Temporary verifier outage', 'TransientVerifierError')
+    agents.hooks['diff_reviewer'] = unavailable
+    failed = submit(delivery)
+    assert failed['error_code'] == 'TransientVerifierError'
+    assert store.delivery(old['job_id'])['error_code'] == 'TransientVerifierError'
+    agents.hooks.pop('diff_reviewer')
+    agents.replies['diff_reviewer'] = 'No actionable defect.\nVERDICT: REJECT'
+    if resolution == 'obsolete-before':
+        scm.findings.clear()
+    elif resolution == 'obsolete-after':
+        agents.hooks['diff_reviewer'] = lambda workspace: scm.findings.clear()
+    cfg, store, scm, agents, coordinator = restart(delivery)
+    result = coordinator.submit('demo', 3, scm)
+    assert result['status'] == 'published' and result['error'] is result['error_code'] is None
+    expected = 'ignored' if resolution == 'ignored' else 'obsolete'
+    assert result['feedback_receipts'][event.key]['status'] == expected
+    run = store.db.execute('SELECT status,error,error_code FROM runs WHERE job_id=?',
+                           (old['job_id'],)).fetchone()
+    assert tuple(run) == ('published', None, None)
+    shown = Dashboard(cfg, cfg.state_db).snapshot(old['job_id'])[0]
+    assert shown['status'] == 'published' and shown['error'] is shown['error_code'] is None
+    assert not result.get('repairs') and scm.pushes == 1
+    store.close()

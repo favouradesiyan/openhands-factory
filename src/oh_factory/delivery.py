@@ -415,11 +415,12 @@ class Delivery:
         if key and key not in candidates:
             receipts[key]["status"] = "obsolete"
             data.pop("feedback_pending")
-            data["status"] = "published"
+            data.update(status="published", error=None, error_code=None)
             key = None
         if key is None:
             key = next((k for k in candidates if k not in receipts), None)
             if key is None:
+                data.update(status="published", error=None, error_code=None)
                 self.store.save_delivery(job_id, data)
                 return False
             receipts[key] = {"finding": asdict(candidates[key]), "status": "verifying"}
@@ -488,7 +489,7 @@ class Delivery:
         else:
             raise StageBlocked("feedback verification verdict is malformed", "ReviewRejected")
         data.pop("feedback_pending")
-        data["status"] = "published"
+        data.update(status="published", error=None, error_code=None)
         self.store.save_delivery(job_id, data)
         return False
 
