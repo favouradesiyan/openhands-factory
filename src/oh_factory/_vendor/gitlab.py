@@ -51,4 +51,3 @@ class GitLab:
     @staticmethod
     def path(project, suffix):
         return f"/projects/{quote(project, safe='')}/{suffix}"
-
