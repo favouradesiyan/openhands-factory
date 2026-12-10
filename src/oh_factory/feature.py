@@ -69,7 +69,7 @@ class FeatureFactory:
     def _mapped(self, repo, provider=None):
         matches = [(name, p) for name, p in self.c.config.projects.items()
                    if p.scm and (provider is None or p.scm == provider) and
-                   (p.repo == repo or (p.scm == "gitlab" and provider == "gitlab"
+                   (p.repo == repo or (p.scm == "gitlab" and (provider == "gitlab" or repo.startswith("https://"))
                                       and repo in self.c.scm(name).repo_aliases))]
         if len(matches) != 1:
             raise StageBlocked(f"repository needs exactly one project mapping: {repo}", "RepoMappingMissing")

@@ -631,3 +631,15 @@ def test_gitlab_alias_dependencies_cannot_hide_cycles(gitlab_feature):
         {'key': 'b', 'repo': '42', 'issue': 4, 'depends_on': ['gitlab:42#3']},
     ]})
     assert graph['status'] == 'blocked' and graph['error_code'] == 'DependencyCycle'
+
+
+def test_canonical_gitlab_manifest_repo_retains_admission(gitlab_feature):
+    from oh_factory.delivery import Delivery
+    _, _, issues, c, factory = gitlab_feature
+    graph = factory.import_spec('f', {'project': 'demo', 'approved': False, 'tasks': [
+        {'key': 'a', 'repo': f'{API}/projects/42', 'issue': 3},
+    ]})
+    assert graph['status'] == 'pending'
+    with pytest.raises(StageBlocked) as exc:
+        Delivery(c, 'demo')._admit(issues[3])
+    assert exc.value.code == 'ApprovalRequired'
