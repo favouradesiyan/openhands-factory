@@ -487,3 +487,35 @@ def test_zero_budget_records_the_confirmed_blocker_without_editing(delivery):
     assert result["repair_limit"] == 0 and not result.get("repairs")
     assert result["reviewed_sha"] == old["reviewed_sha"] and delivery[2].pushes == 1
     assert delivery[3].calls.count("implementer") == 1
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_repair_publication_preparation_recovers_without_rebuilding(delivery, monkeypatch, provider):
+    cfg, store, scm, agents, c = delivery
+    cfg.projects["demo"].scm = provider
+    scm.canonical_repo = "https://gitlab.example/api/v4/projects/42"
+    scm.repo_aliases = {cfg.projects["demo"].repo, scm.canonical_repo}
+    initial = publish(delivery)
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    original = scm.publish
+    first = [True]
+    def publish_then_wait(*args):
+        draft = original(*args)
+        if first[0]:
+            first[0] = False
+            raise StageBlocked("MR head is being prepared", "MRNotReady")
+        return draft
+    monkeypatch.setattr(scm, "publish", publish_then_wait)
+    waiting = c.tick("demo", scm)
+    assert waiting["status"] == waiting["repairs"][-1]["status"] == "waiting"
+    assert waiting["reviewed_sha"] != initial["reviewed_sha"]
+    assert waiting["reviewed_sha"] == waiting["checks"]["sha"] == scm.draft.sha
+    calls = list(agents.calls)
+    delivery = restart(delivery)
+    resumed = delivery[-1].tick("demo", scm)
+    assert resumed["status"] == resumed["repairs"][-1]["status"] == "published"
+    assert resumed["reviewed_sha"] == waiting["reviewed_sha"]
+    assert "repair" not in resumed and len(resumed["repairs"]) == 1
+    assert next(iter(resumed["feedback_receipts"].values()))["status"] == "repaired"
+    assert agents.calls == calls and scm.pushes == 2 and scm.creates == 1

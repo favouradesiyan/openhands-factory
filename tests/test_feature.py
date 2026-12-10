@@ -753,3 +753,34 @@ def test_published_feedback_cannot_bypass_feature_admission(feature, revocation,
     assert error.value.code == code
     assert agents.calls == calls and scm.pushes == 1
     assert store.delivery(old["job_id"])["reviewed_sha"] == old["reviewed_sha"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_feature_worker_reconciles_unprepared_publication_on_next_tick(feature, monkeypatch, legacy):
+    cfg, store, scm, agents, c, factory = feature
+    cfg.projects["demo"].publication = "enabled"
+    monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor",
+                        lambda max_workers, mp_context: ThreadPoolExecutor(max_workers=max_workers))
+    original_publish = scm.publish
+    first = [True]
+    def publish(issue, base, branch, sha, body):
+        draft = original_publish(issue, base, branch, sha, body)
+        scm.drafts[branch] = draft
+        if first[0]:
+            first[0] = False
+            raise StageBlocked("preparing merge request", "MRNotReady")
+        return draft
+    monkeypatch.setattr(scm, "publish", publish)
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+    waiting = factory.tick("f")
+    saved = store.delivery("demo:issue-42")
+    assert saved["status"] == "waiting" and saved["error_code"] == "MRNotReady"
+    assert waiting["status"] == "waiting"
+    if legacy:
+        saved["status"] = "blocked"
+        saved.pop("reviewed_sha")
+        store.save_delivery("demo:issue-42", saved)
+    resumed = factory.tick("f")
+    assert resumed["tasks"]["a"]["status"] == "published"
+    assert store.delivery("demo:issue-42")["status"] == "published"
+    assert len(agents.calls) == 4 and scm.pushes == scm.creates == 1
