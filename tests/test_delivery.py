@@ -639,3 +639,29 @@ def test_existing_runner_database_migrates_without_losing_stages(tmp_path):
     assert migrated.claim("new", "owner", 1)
     migrated.release("new", "owner")
     migrated.close()
+
+
+def test_first_targeted_submit_publishes_before_replay(delivery):
+    cfg, store, scm, agents, first_runner = delivery
+    enable(delivery)
+    assert store.delivery("demo:issue-3") is None
+    assert scm.draft is None
+
+    first = first_runner.submit("demo", 3, scm)
+    assert first["status"] == "published"
+    assert scm.creates == scm.pushes == 1
+    identity = (scm.draft.number, scm.draft.url, scm.draft.sha)
+    assert (first["draft_number"], first["draft_url"], first["reviewed_sha"]) == identity
+    calls = list(agents.calls)
+
+    reopened = StateStore(cfg.state_db)
+    try:
+        second_runner = Coordinator(cfg, reopened, agents.factory, skip_preflight=True)
+        second = second_runner.submit("demo", 3, scm)
+        assert second["status"] == "published"
+        assert (second["draft_number"], second["draft_url"], second["reviewed_sha"]) == identity
+        assert (scm.draft.number, scm.draft.url, scm.draft.sha) == identity
+        assert agents.calls == calls
+        assert scm.creates == scm.pushes == 1
+    finally:
+        reopened.close()

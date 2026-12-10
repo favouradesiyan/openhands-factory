@@ -1,0 +1,27 @@
+{
+  "name": "oh-factory",
+  "description": "Trigger the existing persistent factory coordinator in dry-run mode.",
+  "automation": {
+    "schema_version": "openhands.automation.plugin.v1",
+    "entrypoint": {
+      "runner": "script",
+      "command": "python3 scripts/run.py"
+    },
+    "config_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "cli_path", "config_path", "project", "state_db", "workspace", "repo", "ready_label"],
+      "properties": {
+        "mode": {"enum": ["poll", "github-issue"]},
+        "cli_path": {"type": "string", "minLength": 1},
+        "config_path": {"type": "string", "minLength": 1},
+        "project": {"type": "string", "minLength": 1},
+        "state_db": {"type": "string", "minLength": 1},
+        "workspace": {"type": "string", "minLength": 1},
+        "repo": {"type": "string", "minLength": 1},
+        "ready_label": {"type": "string", "minLength": 1},
+        "pass_env": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}}
+      }
+    }
+  }
+}

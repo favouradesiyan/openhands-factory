@@ -45,6 +45,9 @@ See [dashboard safety, JSON API and Canvas reuse](docs/dashboard.md).
 
 ## GitHub issue to draft
 
+See the [pinned OpenHands Automation recipes](docs/automation.md) for polling and GitHub
+issue events against the same coordinator in dry-run mode.
+
 See [OpenHands station interoperability](docs/interop.md) for triage, review and
 watchdog integration, current handoff limits and revision ownership.
 
