@@ -31,3 +31,9 @@ profile if you want it for planning.
 
 The effective model is recorded on every stage row (`oh-factory status`). A provider rejects an
 unsupported override, which blocks that stage with the provider's error.
+
+The tested native delivery models are `gpt-6.1-sol` and `gpt-6-astra`. Codex ACP 2.2.2 bundles
+Codex CLI 0.160.1, whose registry omits 6.2. The trusted launcher sets `CODEX_PATH` through its
+command argv to the installed CLI 0.175.0. The operator verified that ACP selected the exact
+effective IDs `gpt-6.2-sol` and `gpt-6.2-astra` using that client, with zero inference prompts.
+6.2 inference turns remain unverified.

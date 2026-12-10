@@ -326,6 +326,33 @@ def test_feature_and_expired_capacity_limits(feature):
     assert store.claim("b", "other", 60, **options)
 
 
+def _exit_during_planner(workspace):
+    # The first worker exits inside the delivery lease. The replacement can finish.
+    marker = workspace.parent / "interrupted-planner"
+    if not marker.exists():
+        marker.write_text(str(os.getpid()))
+        os._exit(42)
+
+
+def test_feature_can_retry_after_spawned_delivery_worker_dies(feature):
+    cfg, store, _, agents, _, factory = feature
+    agents.hooks["planner"] = _exit_during_planner
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+
+    interrupted = factory.tick("f")
+    assert interrupted["status"] == "waiting"
+    assert interrupted["tasks"]["a"]["error_code"] == "BrokenProcessPool"
+    job_id = "demo:issue-42"
+    assert store.stages(job_id)[0].status == "running"
+    assert store.delivery(job_id).get("draft_number") is None
+
+    restarted = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
+                            skip_preflight=True, scms=factory.c.scms)
+    resumed = FeatureFactory(restarted).tick("f")
+    assert resumed["tasks"]["a"]["status"] == "dry-run", resumed
+    assert store.delivery(job_id)["status"] == "dry-run"
+
+
 def test_spawned_workers_run_independently_with_fixture_acp(feature, tmp_path):
     cfg, store, scm, _, c, _ = feature
     cfg.projects["demo"].max_active = 2

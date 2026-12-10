@@ -95,3 +95,10 @@ model endpoint. Use an approved sandbox and a persistent trusted runner.
 5. Record instance version/tier, model IDs, sandbox issue/MR links, observed
    hierarchy and CI results, and which steps passed. Do not report live acceptance
    without running this procedure. Set publication back to dry-run afterward.
+
+## 7. OpenHands Automation dry-run
+
+Follow the [pinned automation install and smoke procedure](automation.md#operator-smoke-and-evidence)
+on a dedicated sandbox runner. Record the poll or installed event recipe run ID, reviewed SHA,
+stage attempts, replay outcome and write gate result. Authenticated desktop, browser, live webhook
+and publication acceptance are pending. Issue #26 owns the timeout teardown and checkout handoff.
