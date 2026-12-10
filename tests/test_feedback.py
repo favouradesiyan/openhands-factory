@@ -445,6 +445,10 @@ def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
         store.db.execute("DROP TRIGGER fail_admission")
     store.start_repair(job, data, "worker")
     assert store.stages(job)[-1].status == "pending"
+    reopened = StateStore(cfg.state_db)
+    assert reopened.contributing_models(job, "diff_reviewer") == []
+    assert reopened.contributing_models(job, "implementer") == ["implementation-model"]
+    reopened.close()
     with pytest.raises(StageBlocked, match="already consumed"):
         store.start_repair(job, data, "worker")
     assert len(store.delivery(job)["repairs"]) == 1

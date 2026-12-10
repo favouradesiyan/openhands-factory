@@ -353,6 +353,79 @@ def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
     assert store.delivery("j") == {"repair_limit": 2, "repairs": ["receipt"]}
 
 
+@pytest.mark.parametrize("already_upgraded", [False, True])
+@pytest.mark.parametrize("reset", [False, True])
+def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypatch, already_upgraded, reset):
+    import sqlite3
+    from oh_factory.scm import git
+    from oh_factory.state import SCHEMA
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    git(ws, "init", "-b", "main")
+    for key, value in {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+                       "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}.items():
+        monkeypatch.setenv(key, value)
+    (ws / "base.txt").write_text("clean baseline")
+    git(ws, "add", ".")
+    git(ws, "commit", "-m", "baseline")
+    baseline = git(ws, "rev-parse", "HEAD")
+    (ws / "partial.txt").write_text("legacy author's partial work")
+
+    raw = config(tmp_path).model_dump()
+    raw["projects"]["demo"].update(workspace=str(ws), roles={"implement": "fallback", "review": "primary"},
+        stages=[{"name": "implement", "role": "implement", "prompt": "{task}"},
+                {"name": "review", "role": "review", "prompt": "{previous_output}"}])
+    cfg = FactoryConfig.model_validate(raw)
+    cfg.profiles["fallback"].partial_work = "reset" if reset else "preserve"
+    # The historical schema has only a requested model, with no contributor ledger.
+    db = sqlite3.connect(cfg.state_db)
+    db.executescript(SCHEMA)
+    db.execute("ALTER TABLE stages ADD COLUMN input_sha TEXT")
+    db.execute("INSERT INTO jobs VALUES ('j','demo','t',0)")
+    db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,attempts,updated_at)"
+               " VALUES ('j','implement',0,'implement','primary','primary-model','blocked',1,0)")
+    db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,updated_at)"
+               " VALUES ('j','review',1,'review','primary','primary-model','pending',0)")
+    db.execute("INSERT INTO stage_baselines (job_id,stage,sha) VALUES ('j','implement',?)", (baseline,))
+    db.commit()
+    db.close()
+    store = StateStore(cfg.state_db)
+    if already_upgraded:
+        # A database opened by the previous migration already has the column, but lost this marker.
+        with store.db:
+            store.db.execute("UPDATE stages SET models=NULL WHERE stage='implement'")
+        store.close()
+        store = StateStore(cfg.state_db)
+    assert store.contributing_models("j", "implement") == [None]
+    assert store.stages("j")[1].models is None  # an unattempted stage has no unknown contribution
+    calls = []
+
+    def factory(name, *unused):
+        class Executor:
+            def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir):
+                calls.append(name)
+                assert (workspace / "partial.txt").exists() is not reset
+                return StageResult("resumed", "ok", {}, {"model": model})
+        return Executor()
+
+    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    assert rows[0].status == "completed"
+    if reset:
+        assert calls == ["fallback", "primary"]
+        assert store.contributing_models("j", "implement") == ["fallback-model"]
+        assert rows[1].status == "completed"
+        assert store.contributing_models("j", "review") == ["primary-model"]
+    else:
+        assert calls == ["fallback"]  # the possible original author never gets a review prompt
+        assert store.contributing_models("j", "implement") == [None, "fallback-model"]
+        assert rows[1].error_code == "ModelIdentityMissing"
+    store.close()
+    reopened = StateStore(cfg.state_db)
+    assert reopened.contributing_models("j", "implement") == (["fallback-model"] if reset else [None, "fallback-model"])
+    reopened.close()
+
+
 def test_expired_lease_cannot_checkpoint_acp_identity(tmp_path, monkeypatch, acp_log):
     from oh_factory.executors import VerifiedACPAgent
     from oh_factory.lease import Lease
