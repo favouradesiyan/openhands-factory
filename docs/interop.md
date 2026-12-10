@@ -62,12 +62,13 @@ Status publishing is tracked in a follow-up issue.
 
 ## Revision ownership and retained custom code
 
-Revisions from upstream stations are **not fed back into the coordinator**.
-`tick` skips published jobs, and publication rejects unexpected remote heads.
-Upstream issue-to-PR revisions or watchdog base updates can change that head;
-they do not re-enter the factory's planner/reviewer pipeline. Keep revisions
-manually coordinated until a separately reviewed integration preserves these
-boundaries. A published job is not an automatic revision loop.
+Published jobs now poll native PR-Agent review findings and CI failures through
+one [bounded feedback path](feedback-plan.md) shared with GitLab and feature
+workers. Configure immutable bot identities as described in the README. Verified
+findings re-enter implementation and independent review on the same owned draft
+branch, with fresh exact-SHA checks. Receipts and repair budgets survive restarts.
+Unexpected upstream commits (including watchdog base updates) remain blocked;
+the coordinator never adopts remote edits as repair input.
 
 The retained custom pieces provide per-role profile/model selection, independent
 cross-model reviews, durable role coordination, and an exact-SHA publication gate.
@@ -100,10 +101,10 @@ hardening and isolated publisher credentials.
 
 Use `gitlab-prd-refiner` for requirements refinement and `gitlab-mr-reviewer`
 for subsequent review. Scheduled reviewer discovery skips drafts; use a supported
-explicit trigger when reviewing a draft. The existing revision-ownership limits
-above also apply to MRs: upstream changes do not automatically re-enter factory
-checks and cross-model review. Pipeline/discussion reads preserve provider
-metadata for callers but do not implement repair or merge-status publication.
+explicit trigger when reviewing a draft. The bounded feedback path accepts
+native current-head diff notes from configured bot identities and current-project
+pipeline/job failures. Unexpected remote commits remain blocked. Merge-status
+publication remains external; reading CI does not authorize merging.
 Work Item hierarchy is read-only, with namespace/project identities retained;
 child scheduling, dependency resolution and tracker writes are not part of this
 adapter slice. Unsupported instance schema/widgets block explicitly.

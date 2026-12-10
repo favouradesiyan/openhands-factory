@@ -605,3 +605,151 @@ def test_unprepared_merge_request_recovers_on_next_tick_after_restart(feature, m
         assert recovered["tasks"]["a"]["status"] == "merged"
     finally:
         restarted_store.close()
+
+
+class RepairTracker(Tracker):
+    """Keep fake branch and PR reads coherent across a repair push."""
+    def find_draft(self, branch):
+        return self.draft if self.draft and self.draft.branch == branch else super().find_draft(branch)
+
+
+def write_repair(workspace):
+    (workspace / "repair.txt").write_text("validated")
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize("later_published", [False, True])
+@pytest.mark.parametrize("dispatch_crash", [False, True])
+def test_published_polling_does_not_starve_later_children_after_restart(
+        feature, monkeypatch, provider, later_published, dispatch_crash):
+    from oh_factory.feedback import Finding
+
+    cfg, store, original, agents, c, factory = feature
+    cfg.max_active = 1
+    project = cfg.projects["demo"]
+    project.scm, project.publication = provider, "enabled"
+    project.feedback.review_bots = {"qodo[bot]": 42}
+    scm = RepairTracker()
+    scm.issues = original.issues
+    scm.canonical_repo = "https://gitlab.example/api/v4/projects/42"
+    scm.repo_aliases = {project.repo, scm.canonical_repo}
+    c.scms["demo"] = scm
+    factory.import_spec("fair", spec(
+        {"key": "a", "repo": "owner/repo", "issue": 42},
+        {"key": "b", "repo": "owner/repo", "issue": 43}))
+    # A's worker below represents a recurring published poll with no feedback.
+    store.save_delivery("demo:issue-42", {"status": "published"})
+    old = None
+    if later_published:
+        old = c.submit("demo", 43)
+        assert old["status"] == "published"
+        scm.findings = [Finding(project.repo, scm.draft.number, scm.draft.sha, "pr-agent",
+                                "later-review", "Missing validation", "qodo[bot]", 42, True)]
+        agents.hooks["implementer"] = write_repair
+
+    dispatched = []
+
+    class DeferredPool:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def submit(self, fn, *args):
+            number = args[3]
+            dispatched.append(number)
+            if dispatch_crash and len(dispatched) == 1:
+                raise KeyboardInterrupt
+
+            class Worker:
+                def result(self):
+                    return {"status": "published"} if number == 42 else fn(*args)
+
+            # Keep the reservation until results are collected, like a busy worker.
+            return Worker()
+
+    monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor", DeferredPool)
+    if dispatch_crash:
+        with pytest.raises(KeyboardInterrupt):
+            factory.tick("fair")
+    else:
+        first = factory.tick("fair")
+        assert first["tasks"]["b"]["error_code"] == "CapacityUnavailable"
+    assert dispatched == [42]
+    assert store.feature("fair")["last_dispatched"] == "a"
+    store.close()
+
+    restarted_store = StateStore(cfg.state_db)
+    try:
+        restarted = Coordinator(cfg, restarted_store, agents.factory, skip_preflight=True,
+                                scms={"demo": scm})
+        factory = FeatureFactory(restarted)
+        second = factory.tick("fair")
+        assert dispatched == [42, 43]
+        assert second["tasks"]["b"]["status"] == "published", second
+        saved = restarted_store.delivery("demo:issue-43")
+        assert saved["checks"]["sha"] == saved["reviewed_sha"]
+        assert restarted_store.stages("demo:issue-43")[-1].input_sha == saved["reviewed_sha"]
+        if later_published:
+            assert saved["reviewed_sha"] != old["reviewed_sha"]
+            assert saved["branch"] == old["branch"]
+            assert saved["draft_number"] == old["draft_number"]
+            assert len(saved["repairs"]) == 1
+        factory.tick("fair")
+        assert dispatched == [42, 43, 42]
+    finally:
+        restarted_store.close()
+
+
+def test_feature_worker_reenters_a_published_child_through_shared_feedback(feature):
+    from oh_factory.feedback import Finding
+    cfg, store, original, agents, c, f = feature
+    scm = RepairTracker()
+    scm.issues = original.issues
+    c.scms["demo"] = scm
+    cfg.projects["demo"].publication = "enabled"
+    cfg.projects["demo"].feedback.review_bots = {"qodo[bot]": 42}
+    f.import_spec("feedback", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+    old = c.submit("demo", 42)
+    assert old["status"] == "published"
+    scm.findings = [Finding("owner/repo", scm.draft.number, scm.draft.sha, "pr-agent", "review-1",
+                           "Missing validation", "qodo[bot]", 42, True)]
+    agents.hooks["implementer"] = write_repair
+    result = f.tick("feedback")
+    assert result["tasks"]["a"]["status"] == "published", result
+    repaired = store.delivery("demo:issue-42")
+    assert repaired["reviewed_sha"] != old["reviewed_sha"]
+    assert repaired["draft_number"] == old["draft_number"]
+    assert len(repaired["repairs"]) == 1
+    assert repaired["checks"]["sha"] == repaired["reviewed_sha"]
+
+
+@pytest.mark.parametrize("revocation,code", [("approval", "ApprovalRequired"), ("dependency", "DependencyPending")])
+def test_published_feedback_cannot_bypass_feature_admission(feature, revocation, code):
+    from oh_factory.feedback import Finding
+    cfg, store, original, agents, c, f = feature
+    scm = RepairTracker()
+    scm.issues = original.issues
+    c.scms["demo"] = scm
+    cfg.projects["demo"].publication = "enabled"
+    cfg.projects["demo"].feedback.review_bots = {"qodo[bot]": 42}
+    f.import_spec("feedback", spec())
+    scm.merge(42)
+    old = c.submit("demo", 43)
+    assert old["status"] == "published"
+    scm.findings = [Finding("owner/repo", scm.draft.number, scm.draft.sha, "pr-agent", "review-1",
+                           "Missing validation", "qodo[bot]", 42, True)]
+    calls = list(agents.calls)
+    if revocation == "approval":
+        scm.issues[1] = replace(scm.issues[1], labels=())
+    else:
+        scm.merge(42, base="other")
+    with pytest.raises(StageBlocked) as error:
+        c.submit("demo", 43)
+    assert error.value.code == code
+    assert agents.calls == calls and scm.pushes == 1
+    assert store.delivery(old["job_id"])["reviewed_sha"] == old["reviewed_sha"]

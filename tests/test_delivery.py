@@ -19,6 +19,7 @@ from oh_factory.errors import StageBlocked
 from oh_factory.executors import StageResult
 from oh_factory.scm import Draft, Issue, git, validate_draft
 from oh_factory.state import StateStore
+from oh_factory.feedback import FeedbackSnapshot
 
 
 class FakeSCM:
@@ -32,6 +33,8 @@ class FakeSCM:
         self.updates = 0
         self.crash_after_create = False
         self.advance_before_push = False
+        self.findings = []
+        self.ci = "pending"
 
     def eligible_issues(self, label):
         # Deliberately return unlabeled issues too: the coordinator must filter them.
@@ -56,6 +59,9 @@ class FakeSCM:
     def remote_head(self, branch):
         return self.remote
 
+    def feedback(self, draft, bots):
+        return FeedbackSnapshot(draft.sha, tuple(self.findings), self.ci)
+
     def push(self, workspace, branch, sha, expected):
         self.pushes += 1
         if self.advance_before_push:
@@ -63,6 +69,8 @@ class FakeSCM:
         if self.remote != expected:
             raise StageBlocked("remote changed", "RemoteChanged")
         self.remote = sha
+        if self.draft:
+            self.draft = replace(self.draft, sha=sha)
 
     def publish(self, issue, base, branch, sha, body):
         assert len(body) <= 65_536

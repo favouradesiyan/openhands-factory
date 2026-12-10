@@ -18,12 +18,18 @@ class _OriginRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _request(url, method="GET", body=None, headers=None):
+def _request(url, method="GET", body=None, headers=None, raw_limit=None):
     req = urllib.request.Request(
         url, data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type": "application/json", **(headers or {})}, method=method,
     )
     with urllib.request.build_opener(_OriginRedirect()).open(req, timeout=30) as response:
+        if raw_limit is not None:
+            # Job traces are plain text; retain only a bounded tail while streaming.
+            tail = b""
+            while chunk := response.read(8192):
+                tail = (tail + chunk)[-raw_limit:]
+            return tail
         raw = response.read()
         return json.loads(raw) if raw.strip() else None
 
@@ -33,9 +39,9 @@ class GitLab:
         self.base = base
         self.headers = {"PRIVATE-TOKEN": token}
 
-    def request(self, method, path, params=None, body=None):
+    def request(self, method, path, params=None, body=None, raw_limit=None):
         suffix = "?" + urlencode(params) if params else ""
-        return _request(self.base + path + suffix, method, body, self.headers)
+        return _request(self.base + path + suffix, method, body, self.headers, raw_limit)
 
     def pages(self, path, params=None):
         page = 1
