@@ -383,7 +383,8 @@ def test_second_store_during_first_attempt_does_not_add_unknown_author(tmp_path)
 
 @pytest.mark.parametrize("already_upgraded", [False, True])
 @pytest.mark.parametrize("reset", [False, True])
-def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypatch, already_upgraded, reset):
+@pytest.mark.parametrize("committed", [False, True])
+def test_legacy_partial_work_keeps_unknown_author(tmp_path, monkeypatch, already_upgraded, reset, committed):
     import sqlite3
     from oh_factory.scm import git
     from oh_factory.state import SCHEMA
@@ -399,6 +400,10 @@ def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypa
     git(ws, "commit", "-m", "baseline")
     baseline = git(ws, "rev-parse", "HEAD")
     (ws / "partial.txt").write_text("legacy author's partial work")
+    if committed:
+        git(ws, "add", ".")
+        git(ws, "commit", "-m", "legacy partial work")
+        baseline = git(ws, "rev-parse", "HEAD")
 
     raw = config(tmp_path).model_dump()
     raw["projects"]["demo"].update(workspace=str(ws), roles={"implement": "fallback", "review": "primary"},
@@ -415,6 +420,8 @@ def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypa
                " VALUES ('j','implement',0,'implement','primary','primary-model','blocked',1,0)")
     db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,updated_at)"
                " VALUES ('j','review',1,'review','primary','primary-model','pending',0)")
+    # The parent runner did not record whether capture preceded the first attempt.
+    db.execute("ALTER TABLE stage_baselines DROP COLUMN captured_attempt")
     db.execute("INSERT INTO stage_baselines (job_id,stage,sha) VALUES ('j','implement',?)", (baseline,))
     db.commit()
     db.close()
@@ -433,24 +440,25 @@ def test_legacy_partial_work_keeps_unknown_author_until_reset(tmp_path, monkeypa
         class Executor:
             def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir):
                 calls.append(name)
-                assert (workspace / "partial.txt").exists() is not reset
+                assert (workspace / "partial.txt").exists()
                 return StageResult("resumed", "ok", {}, {"model": model})
         return Executor()
 
     rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
-    assert rows[0].status == "completed"
     if reset:
-        assert calls == ["fallback", "primary"]
-        assert store.contributing_models("j", "implement") == ["fallback-model"]
-        assert rows[1].status == "completed"
-        assert store.contributing_models("j", "review") == ["primary-model"]
+        assert rows[0].error_code == "ModelIdentityMissing"
+        assert not calls
+        assert store.contributing_models("j", "implement") == [None]
+        assert (ws / "partial.txt").exists()
+        assert git(ws, "rev-parse", "HEAD") == baseline
     else:
+        assert rows[0].status == "completed"
         assert calls == ["fallback"]  # the possible original author never gets a review prompt
         assert store.contributing_models("j", "implement") == [None, "fallback-model"]
         assert rows[1].error_code == "ModelIdentityMissing"
     store.close()
     reopened = StateStore(cfg.state_db)
-    assert reopened.contributing_models("j", "implement") == (["fallback-model"] if reset else [None, "fallback-model"])
+    assert reopened.contributing_models("j", "implement") == ([None] if reset else [None, "fallback-model"])
     reopened.close()
 
 
@@ -515,4 +523,86 @@ def test_resume_revalidates_legacy_required_reviews(tmp_path, all_completed):
     review = next(r for r in rows if r.stage == "plan_reviewer")
     assert review.status == "blocked" and review.error_code == "ModelIdentityMissing"
     assert store.db.execute("SELECT status FROM runs WHERE job_id='j'").fetchone()[0] == "blocked"
+    store.close()
+
+
+def test_pre_attempt_baseline_discards_unverified_interrupted_work(tmp_path, monkeypatch):
+    from oh_factory.scm import git
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    git(ws, "init", "-b", "main")
+    for key, value in {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+                       "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}.items():
+        monkeypatch.setenv(key, value)
+    (ws / "base.txt").write_text("clean")
+    git(ws, "add", ".")
+    git(ws, "commit", "-m", "baseline")
+    raw = config(tmp_path).model_dump()
+    raw["projects"]["demo"].update(workspace=str(ws), roles={"implement": "fallback", "review": "primary"},
+        stages=[{"name": "implement", "role": "implement", "prompt": "{task}"},
+                {"name": "review", "role": "review", "prompt": "{previous_output}"}])
+    cfg = FactoryConfig.model_validate(raw)
+    cfg.profiles["fallback"].partial_work = "reset"
+    calls = []
+
+    def factory(name, *unused):
+        class Executor:
+            def run_stage(self, prompt, workspace, model, *unused):
+                calls.append(name)
+                if len(calls) == 1:
+                    (workspace / "partial.txt").write_text("unverified author")
+                    raise KeyboardInterrupt
+                assert not (workspace / "partial.txt").exists()
+                return StageResult("resumed", "ok", {}, {"model": model})
+        return Executor()
+
+    store = StateStore(cfg.state_db)
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    assert store.db.execute("SELECT captured_attempt FROM stage_baselines").fetchone()[0] == 0
+    store.close()
+    store = StateStore(cfg.state_db)
+    def auth_required(*unused):
+        raise StageBlocked("sign in before a new turn", "ACPAuthRequired")
+    monkeypatch.setattr("oh_factory.coordinator.check_profile", auth_required)
+    blocked = Coordinator(cfg, store, factory).run_job("demo", "j", "t")
+    assert blocked[0].error_code == "ACPAuthRequired"
+    assert store.contributing_models("j", "implement") == []
+    assert calls == ["fallback"]
+    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    assert [r.status for r in rows] == ["completed", "completed"]
+    assert calls == ["fallback", "fallback", "primary"]
+    assert store.contributing_models("j", "implement") == ["fallback-model"]
+    store.close()
+
+
+def test_failed_reset_attempt_does_not_restore_discarded_unknown_author(tmp_path, monkeypatch):
+    from oh_factory.scm import git
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    git(ws, "init", "-b", "main")
+    for key, value in {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+                       "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}.items():
+        monkeypatch.setenv(key, value)
+    (ws / "base.txt").write_text("clean")
+    git(ws, "add", ".")
+    git(ws, "commit", "-m", "baseline")
+    cfg = config(tmp_path)
+    cfg.projects["demo"].workspace = str(ws)
+    cfg.profiles["primary"].partial_work = "reset"
+
+    def factory(*unused):
+        class Executor:
+            def run_stage(self, prompt, workspace, *unused):
+                (workspace / "partial.txt").write_text("unverified author")
+                raise ProviderFailure("unavailable", "UsageLimit")
+        return Executor()
+
+    store = StateStore(cfg.state_db)
+    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    assert rows[0].error_code == "UsageLimit"
+    assert not (ws / "partial.txt").exists()
+    assert store.contributing_models("j", "implement") == []
     store.close()

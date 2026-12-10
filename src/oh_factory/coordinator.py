@@ -162,11 +162,13 @@ class Coordinator:
                     independent_from=authors,
                     require_independent=bool(peer_role))
             except StageBlocked as exc:
-                self.store.block(job_id, stage.name, exc.code, str(exc))
+                self.store.block(job_id, stage.name, exc.code, str(exc),
+                                 no_retained_work=getattr(exc, "no_retained_work", False))
                 break
             except Exception as exc:  # persist, then stop: one stage at a time
                 self.store.block(
-                    job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}"
+                    job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}",
+                    no_retained_work=getattr(exc, "no_retained_work", False)
                 )
                 break
             previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
@@ -203,8 +205,7 @@ class Coordinator:
         reset = isinstance(primary, AcpProfile) and primary.partial_work == "reset"
         if lease:
             lease.check()
-        if reset:
-            self._baseline(job_id, stage, workspace, restore=bool(row.attempts))
+        no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
         repair_epoch = len((self.store.delivery(job_id) or {}).get("repairs", []))
         last_error = None
         for name in chain:
@@ -238,6 +239,7 @@ class Coordinator:
                     if not self.skip_preflight:
                         check_profile(name, profile, self.env)
                     self.store.start_attempt(job_id, stage)
+                    no_retained_work = False
                     executor = self.executor_factory(name, profile, self.agent_env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
@@ -280,6 +282,10 @@ class Coordinator:
                         lease.check()
                     if hasattr(exc, "stage_metadata"):
                         self._record_metadata(job_id, stage, name, exc.stage_metadata)
+                        if exc.stage_metadata.get("contributed") is False:
+                            no_retained_work = True
+                    if no_retained_work:
+                        exc.no_retained_work = True
                     if not isinstance(exc, Exception):
                         raise
                     if isinstance(profile, ApiProfile):
@@ -295,6 +301,7 @@ class Coordinator:
                         lease.check()
                     if reset:
                         self._baseline(job_id, stage, workspace, restore=True)
+                        no_retained_work = exc.no_retained_work = True
                     if (isinstance(exc, ProviderFailure) and exc.transient and not exc.sdk_retried
                             and retry < retries):
                         delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
@@ -311,7 +318,10 @@ class Coordinator:
                         until = exc.reset_at if exc.reset_at and exc.reset_at > time.time() else time.time() + profile.cooldown
                     self.store.fallback(job_id, stage, name, f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", until)
                     break
-        raise last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
+        error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
+        if no_retained_work:
+            error.no_retained_work = True
+        raise error
 
     def _record_metadata(self, job_id, stage, name, metadata):
         for fallback in metadata.get("fallbacks", []):
@@ -330,22 +340,31 @@ class Coordinator:
 
     def _baseline(self, job_id, stage, workspace, *, restore):
         from .scm import git
-        row = self.store.db.execute("SELECT sha, models FROM stage_baselines WHERE job_id=? AND stage=?",
+        row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
                                     (job_id, stage)).fetchone()
         if row is None:
             if git(workspace, "status", "--porcelain", "--untracked-files=all", env=self.agent_env):
                 raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
             sha = git(workspace, "rev-parse", "HEAD", env=self.agent_env)
             with self.store.db:
-                models = next(r for r in self.store.stages(job_id) if r.stage == stage).models or "[]"
-                self.store.db.execute("INSERT INTO stage_baselines (job_id,stage,sha,models) VALUES (?,?,?,?)",
-                                      (job_id, stage, sha, models))
+                current = next(r for r in self.store.stages(job_id) if r.stage == stage)
+                models = current.models or ("[null]" if current.attempts else "[]")
+                self.store.db.execute(
+                    "INSERT INTO stage_baselines (job_id,stage,sha,models,captured_attempt) VALUES (?,?,?,?,?)",
+                    (job_id, stage, sha, models, current.attempts))
         elif restore:
+            if (row["captured_attempt"] is None
+                    and None in self.store.contributing_models(job_id, stage)
+                    and None not in json.loads(row["models"])):
+                raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
+                                   "ModelIdentityMissing")
             git(workspace, "reset", "--hard", row[0], env=self.agent_env)
             git(workspace, "clean", "-fd", env=self.agent_env)
             with self.store.db:
                 self.store.db.execute("UPDATE stages SET models=?, model=NULL WHERE job_id=? AND stage=?",
                                       (row[1], job_id, stage))
+            return True
+        return False
 
     def tick(self, project_name, scm=None):
         from .delivery import Delivery

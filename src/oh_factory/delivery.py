@@ -182,7 +182,8 @@ class Delivery:
                     self.store.save_delivery(job_id, data)
                     running = [r for r in self.store.stages(job_id) if r.status == "running"]
                     if running:
-                        self.store.block(job_id, running[0].stage, data["error_code"], str(exc))
+                        self.store.block(job_id, running[0].stage, data["error_code"], str(exc),
+                                         no_retained_work=getattr(exc, "no_retained_work", False))
                 lease.check()
                 self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
                 return {"job_id": job_id, **data}

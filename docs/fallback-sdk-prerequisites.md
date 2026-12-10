@@ -79,6 +79,9 @@ Opt-in `partial_work = "reset"` requires a clean Git baseline at stage entry;
 on failure/restart it resets tracked changes and removes nonignored untracked
 files to that saved stage baseline. It retains ignored files and discards the
 failed attempts' contributor identities while retaining the baseline's authors.
+New baselines record whether capture preceded the first attempt. A legacy baseline
+without that evidence cannot clear unknown authorship; reset stops before changing
+the checkout rather than treating already-committed legacy work as a clean base.
 Use it only in a dedicated workspace. The baseline is invalidated with #6's repair
 transaction; earlier implementation authors remain excluded during repairs too.
 

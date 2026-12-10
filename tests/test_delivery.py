@@ -669,3 +669,45 @@ def test_pr_discloses_effective_fallback_profiles_and_retained_models(delivery):
     assert '"implementation-model", "fallback-implementation-model"' in row.models
     assert "profile implementation-fallback" in scm.draft.body
     assert "fallback-implementation-model" in scm.draft.body and "UsageLimit" in scm.draft.body
+
+
+def test_requirements_error_preserves_interrupted_unknown_author(delivery):
+    cfg, store, scm, agents, _ = delivery
+    enable(delivery)
+    original_issue = scm.issues[3]
+    original_author = cfg.profiles["implementer"].model
+    interrupted = False
+
+    def factory(name, profile, env):
+        nonlocal interrupted
+        if name == "implementer" and not interrupted:
+            class UnknownAuthor:
+                def run_stage(self, prompt, workspace, *unused):
+                    nonlocal interrupted
+                    interrupted = True
+                    (workspace / "partial.txt").write_text("uncheckpointed author work")
+                    raise KeyboardInterrupt
+            return UnknownAuthor()
+        return agents.factory(name, profile, env)
+
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
+    assert store.contributing_models("demo:issue-3", "implementer") == []
+    store.close()
+    store = StateStore(cfg.state_db)
+    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    scm.issues[3] = replace(original_issue, body="Changed requirements")
+    assert coordinator.submit("demo", 3, scm)["error_code"] == "RequirementsChanged"
+    assert store.contributing_models("demo:issue-3", "implementer") == [None]
+    store.close()
+    store = StateStore(cfg.state_db)
+    scm.issues[3] = original_issue
+    cfg.profiles["implementer"].model = "replacement-author"
+    cfg.profiles["diff_reviewer"].model = original_author
+    result = Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
+    assert result["error_code"] == "ModelIdentityMissing"
+    assert store.contributing_models("demo:issue-3", "implementer") == [None, "replacement-author"]
+    assert (Path(result["workspace"]) / "partial.txt").exists()
+    assert "diff_reviewer" not in agents.calls
+    assert scm.pushes == scm.creates == 0
+    store.close()

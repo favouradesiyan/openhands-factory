@@ -13,7 +13,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stage_baselines (
     job_id TEXT NOT NULL, stage TEXT NOT NULL, sha TEXT NOT NULL,
-    models TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(job_id,stage)
+    models TEXT NOT NULL DEFAULT '[]', captured_attempt INTEGER, PRIMARY KEY(job_id,stage)
 );
 CREATE TABLE IF NOT EXISTS profile_circuits (
     profile TEXT PRIMARY KEY, unavailable_until REAL NOT NULL, reason TEXT NOT NULL
@@ -158,6 +158,8 @@ class StateStore:
                         " AND (attempts>0 OR status IN ('running','completed'))")
         if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
+        if "captured_attempt" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
+            self.db.execute("ALTER TABLE stage_baselines ADD COLUMN captured_attempt INTEGER")
         self.db.execute(
             "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
             " SELECT job_id,project,created_at,created_at FROM jobs"
@@ -369,8 +371,17 @@ class StateStore:
             self._stage_event(job_id, stage, "finished")
         return evidence_id
 
-    def block(self, job_id: str, stage: str, code: str, error: str) -> None:
+    def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False) -> None:
         with self.db:
+            row = self.db.execute("SELECT status,model,models FROM stages WHERE job_id=? AND stage=?",
+                                  (job_id, stage)).fetchone()
+            # Preserve an interrupted contributor before a delivery error hides the running state.
+            if row["status"] == "running" and row["model"] is None and not no_retained_work:
+                models = json.loads(row["models"] or "[]")
+                if None not in models:
+                    models.append(None)
+                self.db.execute("UPDATE stages SET models=? WHERE job_id=? AND stage=?",
+                                (json.dumps(models), job_id, stage))
             self.db.execute(
                 "UPDATE stages SET status='blocked', error_code=?, error=?, finished_at=?, updated_at=?"
                 " WHERE job_id=? AND stage=?",

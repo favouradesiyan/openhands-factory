@@ -28,6 +28,8 @@ class Scripted:
                     error.stage_metadata = {"model": model or "fake-default"}
                     raise error
                 if isinstance(step, Exception):
+                    if getattr(step, "code", None) == "ACPAuthRequired":
+                        step.stage_metadata = {"model": None, "contributed": False}
                     raise step
                 return StageResult(f"conv-{len(outer.calls)}", f"{name}-output", {"n": 1}, {"model": model or "fake-default"})
 
@@ -124,6 +126,7 @@ def test_blocked_stage_persists_error_and_stops(mixed_config, fake_env):
     assert [r.status for r in rows] == ["completed", "blocked", "pending"]
     assert rows[1].error_code == "ACPAuthRequired" and "sign in" in rows[1].error
     assert "internal" not in calls
+    assert store.contributing_models("j", "review") == []
 
     rows = Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert [r.status for r in rows] == ["completed"] * 3
