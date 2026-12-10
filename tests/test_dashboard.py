@@ -770,11 +770,17 @@ def test_gitlab_delivery_branch_links_use_source_project_url(dashboard, repo):
 
 
 @pytest.mark.parametrize("header", ["Cookie", "Set-Cookie"])
-def test_cookie_headers_hide_all_credentials_across_http(dashboard, header):
+@pytest.mark.parametrize("form", ["single-line", "multiline-api-key", "folded", "empty-folded"])
+def test_cookie_headers_hide_all_credentials_across_http(dashboard, header, form):
     dash, store = dashboard
     seed(store)
     secrets = ("fixture-session-credential", "fixture-opaque-credential")
-    text = f"{header}: session={secrets[0]}; opaque={secrets[1]}\npublic activity"
+    text = {
+        "single-line": f"{header}: session={secrets[0]}; opaque={secrets[1]}\npublic activity",
+        "multiline-api-key": f'{header}: api_key="{secrets[0]}\n{secrets[1]}"\npublic activity',
+        "folded": f"{header}: session={secrets[0]};\n opaque={secrets[1]}\npublic activity",
+        "empty-folded": f"{header}:\n session={secrets[0]}; opaque={secrets[1]}\npublic activity",
+    }[form]
     event_log(dash, store, text)
     store.complete("fixture", "implement", text, {"message": text})
     with http(dash) as base:

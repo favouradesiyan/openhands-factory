@@ -96,13 +96,15 @@ class Redactor:
         value = ''.join(fragments) + value[end:]
         value = self._mask_fingerprints(value)
         value = redact_url_credentials_in_text(value)
+        # Preserve the SDK's multiline assignment masking before consuming headers.
+        value = redact_text_secrets(value)
         # Mask the whole header before assignment redaction can remove its scheme.
         value = re.sub(
             r'(?i)(\b(?:authorization|(?:set-)?cookie)["\x27]?[^\S\r\n]*[:=][^\S\r\n]*)'
-            r'("[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\r\n]+)',
+            r'("[^"\r\n]*"|\x27[^\x27\r\n]*\x27|[^\r\n]*)'
+            r'(?:\r?\n[ \t]+[^\r\n]*)*',
             r'\1[REDACTED]', value,
         )
-        value = redact_text_secrets(value)
         value = re.sub(
             r'(?i)(\b(?:[\w-]*(?:secret|password|api[_-]?key)[\w-]*|'
             r'[\w-]*token|authorization)["\x27]?\s*[:=]\s*)'
