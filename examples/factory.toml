@@ -32,7 +32,7 @@ diff_reviewer = "claude-opus"
 [[projects.self.stages]]
 name = "plan"
 role = "planner"
-prompt = """You are the planner. Read the repository (README, docs/, src/, tests/) and write an implementation plan for this task. Do not change code. List files to change, acceptance checks, and risks.
+prompt = """You are the planner. Read the repository (README, docs/, src/, tests/) and write an implementation plan for this task. Do not change code. First read AGENTS.md and survey the OpenHands extensions skills (https://github.com/OpenHands/extensions/tree/main/skills) and the SDK for existing behavior; list what you will reuse and justify every piece of new custom code. Then list files to change, acceptance checks, and risks.
 
 Task:
 {task}"""
@@ -40,7 +40,7 @@ Task:
 [[projects.self.stages]]
 name = "plan_review"
 role = "plan_reviewer"
-prompt = """You are an independent plan reviewer. Check the plan below against the task and the repository. Reply APPROVE or REQUEST_CHANGES with concrete, verified reasons. Do not change code.
+prompt = """You are an independent plan reviewer. Check the plan below against the task and the repository. Reply APPROVE or REQUEST_CHANGES with concrete, verified reasons. REQUEST_CHANGES if the plan builds custom code that duplicates an existing OpenHands skill or SDK feature (see AGENTS.md). Do not change code.
 
 Task:
 {task}
