@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from threading import local
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +37,29 @@ CREATE TABLE IF NOT EXISTS features (
 CREATE TABLE IF NOT EXISTS feature_members (
     identity TEXT PRIMARY KEY, feature_id TEXT NOT NULL, task_key TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jira_sources (
+    site TEXT NOT NULL, source_id TEXT NOT NULL, feature_id TEXT NOT NULL, task_key TEXT,
+    is_root INTEGER NOT NULL, block_code TEXT, block_reason TEXT,
+    block_seq INTEGER NOT NULL DEFAULT 0, recovered_at REAL, PRIMARY KEY(site, source_id)
+);
+CREATE INDEX IF NOT EXISTS jira_source_feature ON jira_sources(feature_id, is_root);
+CREATE TABLE IF NOT EXISTS jira_keys (
+    site TEXT NOT NULL, issue_key TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY(site, issue_key)
+);
+CREATE TABLE IF NOT EXISTS jira_poll_baselines (
+    site TEXT PRIMARY KEY, first_run REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS jira_receipts (
+    site TEXT NOT NULL, root_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'intake',
+    token TEXT NOT NULL, status TEXT NOT NULL, outcome TEXT, updated_at REAL NOT NULL,
+    PRIMARY KEY(site, root_id, kind)
+);
+CREATE TABLE IF NOT EXISTS mirror_attempts (
+    token TEXT PRIMARY KEY, feature_id TEXT NOT NULL, slot TEXT NOT NULL,
+    target TEXT NOT NULL, status TEXT NOT NULL, evidence TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS pending_mirror ON mirror_attempts(feature_id, slot)
+    WHERE status='pending';
 CREATE TABLE IF NOT EXISTS capacity (
     job_id TEXT PRIMARY KEY, project TEXT NOT NULL, feature_id TEXT
 );
@@ -99,6 +125,7 @@ class StageRow:
 class StateStore:
     def __init__(self, path: str | Path):
         self.path = str(path)
+        self._guards = local()
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._uri = str(path) == ":memory:"
@@ -393,36 +420,172 @@ class StateStore:
                            (job_id, project, feature_id))
             return result.rowcount == 1
 
+    @contextmanager
+    def _write_guard(self, kind, key):
+        held = self._guards.__dict__.setdefault("held", set())
+        guard = (kind, key)
+        if guard in held or self._uri:
+            yield
+            return
+        path = Path(self.path).resolve()
+        directory = path.parent / "locks"
+        directory.mkdir(exist_ok=True)
+        digest = hashlib.sha256(json.dumps([path.name, kind, key]).encode()).hexdigest()
+        with (directory / f"{digest}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            held.add(guard)
+            try:
+                yield
+            finally:
+                held.remove(guard)
+
+    def feature_guard(self, feature_id):
+        return self._write_guard("feature", feature_id)
+
+    def jira_receipt_guard(self, feature_id):
+        return self._write_guard("jira-receipt", feature_id)
+
+    def identity_guard(self, identity):
+        return self._write_guard("identity", identity)
+
+    @contextmanager
+    def write_guards(self, features=(), identities=()):
+        with ExitStack() as stack:
+            for feature_id in sorted(set(features)):
+                stack.enter_context(self.feature_guard(feature_id))
+            for identity in sorted(set(identities)):
+                stack.enter_context(self.identity_guard(identity))
+            yield
+
+    def _project_feature(self, row):
+        data = json.loads(row[0])
+        if row[1]:
+            data.update(status="blocked", error_code=row[1], error=row[2])
+            return data
+        attempt = self.db.execute(
+            "SELECT token, slot, target FROM mirror_attempts WHERE feature_id=? AND status='pending'"
+            " ORDER BY slot LIMIT 1", (data["feature_id"],),
+        ).fetchone()
+        if attempt:
+            data["mirror_attempt"] = dict(attempt)
+        return data
+
+    _FEATURE_QUERY = (
+        "SELECT f.data, s.block_code, s.block_reason FROM features f"
+        " LEFT JOIN jira_sources s ON f.feature_id=s.feature_id AND s.is_root=1"
+    )
+
     def feature(self, feature_id):
-        row = self.db.execute("SELECT data FROM features WHERE feature_id=?", (feature_id,)).fetchone()
-        return json.loads(row[0]) if row else None
+        row = self.db.execute(self._FEATURE_QUERY + " WHERE f.feature_id=?", (feature_id,)).fetchone()
+        return self._project_feature(row) if row else None
 
     def features(self):
-        return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM features")]
+        return [self._project_feature(row) for row in self.db.execute(self._FEATURE_QUERY)]
 
-    def save_feature(self, feature_id, data):
-        from .errors import StageBlocked
-        with self.db:
+    def save_feature(self, feature_id, data, *, lease=None, mirror=None):
+        identities = [t["identity"] for t in data.get("tasks", {}).values() if t.get("identity")]
+        with self.write_guards([feature_id], identities), self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            saved = self.feature(feature_id)
-            if saved and saved["spec"] != data["spec"]:
-                raise StageBlocked("feature id already has a different immutable spec", "FeatureConflict")
-            for key, task in data.get("tasks", {}).items():
-                identity = task.get("identity")
-                if not identity:
-                    continue
-                member = self.db.execute(
-                    "SELECT feature_id, task_key FROM feature_members WHERE identity=?", (identity,),
-                ).fetchone()
-                if member and tuple(member) != (feature_id, key):
-                    if not (member[0] == feature_id and data["status"] == "blocked"):
-                        raise StageBlocked(f"{identity} already belongs to another feature task", "FeatureConflict")
-                self.db.execute("INSERT OR IGNORE INTO feature_members VALUES (?,?,?)",
-                                (identity, feature_id, key))
-            self.db.execute(
-                "INSERT INTO features VALUES (?,?) ON CONFLICT(feature_id) DO UPDATE SET data=excluded.data",
-                (feature_id, json.dumps(data)),
+            if lease and not self.db.execute(
+                "SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
+                (lease.job_id, lease.owner, time.time()),
+            ).fetchone():
+                from .errors import StageBlocked
+                raise StageBlocked("task lease ownership lost", "LeaseLost")
+            self._save_feature(feature_id, data)
+            if mirror:
+                self.finish_mirror(*mirror)
+
+    def _save_feature(self, feature_id, data):
+        from .errors import StageBlocked
+        from .feature import FeatureSpec
+        row = self.db.execute("SELECT data FROM features WHERE feature_id=?", (feature_id,)).fetchone()
+        if row and FeatureSpec.model_validate(json.loads(row[0])["spec"]) != FeatureSpec.model_validate(data["spec"]):
+            raise StageBlocked("feature id already has a different immutable spec", "FeatureConflict")
+        for key, task in data.get("tasks", {}).items():
+            identity = task.get("identity")
+            if not identity:
+                continue
+            member = self.feature_member(identity)
+            if member and member != (feature_id, key):
+                if not (member[0] == feature_id and data["status"] == "blocked"):
+                    raise StageBlocked(f"{identity} already belongs to another feature task", "FeatureConflict")
+            self.db.execute("INSERT OR IGNORE INTO feature_members VALUES (?,?,?)",
+                            (identity, feature_id, key))
+        payload = {k: v for k, v in data.items() if k != "mirror_attempt"}
+        if row:
+            block = self.db.execute("SELECT block_code, block_reason FROM jira_sources"
+                                    " WHERE feature_id=? AND is_root=1", (feature_id,)).fetchone()
+            if block and block[0] and (payload.get("error_code"), payload.get("error")) == tuple(block):
+                # A projected source block belongs only on its source row.
+                original = json.loads(row[0])
+                for key in ("status", "error_code", "error"):
+                    if key in original:
+                        payload[key] = original[key]
+                    else:
+                        payload.pop(key, None)
+        self.db.execute(
+            "INSERT INTO features VALUES (?,?) ON CONFLICT(feature_id) DO UPDATE SET data=excluded.data",
+            (feature_id, json.dumps(payload)),
+        )
+
+    def jira_source(self, site, source_id):
+        return self.db.execute(
+            "SELECT * FROM jira_sources WHERE site=? AND source_id=?", (site, source_id),
+        ).fetchone()
+
+    def block_jira(self, feature_ids, code, reason):
+        with self.write_guards(feature_ids), self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.executemany(
+                "UPDATE jira_sources SET block_code=?, block_reason=?, block_seq=block_seq+1"
+                " WHERE feature_id=? AND is_root=1"
+                " AND (block_code IS NULL OR block_code='HierarchyIncomplete')",
+                [(code, reason, fid) for fid in feature_ids],
             )
+
+    def jira_receipt(self, site, root_id):
+        return self.db.execute(
+            "SELECT * FROM jira_receipts WHERE site=? AND root_id=? AND kind='intake'",
+            (site, root_id),
+        ).fetchone()
+
+    def claim_jira_receipt(self, site, root_id):
+        token = uuid.uuid4().hex
+        with self.db:
+            result = self.db.execute(
+                "INSERT OR IGNORE INTO jira_receipts(site,root_id,token,status,updated_at)"
+                " VALUES (?,?,?,'sending',?)", (site, root_id, token, time.time()),
+            )
+        return token if result.rowcount else None
+
+    def finish_jira_receipt(self, site, root_id, token, status, outcome=None):
+        with self.db:
+            self.db.execute(
+                "UPDATE jira_receipts SET status=?, outcome=?, updated_at=?"
+                " WHERE site=? AND root_id=? AND kind='intake' AND token=?"
+                " AND status IN ('sending','uncertain')",
+                (status, outcome, time.time(), site, root_id, token),
+            )
+
+    def pending_mirror(self, feature_id, slot):
+        return self.db.execute(
+            "SELECT * FROM mirror_attempts WHERE feature_id=? AND slot=? AND status='pending'",
+            (feature_id, slot),
+        ).fetchone()
+
+    def start_mirror(self, feature_id, slot, target):
+        token = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("INSERT INTO mirror_attempts VALUES (?,?,?,?,'pending',NULL)",
+                            (token, feature_id, slot, target))
+        return token
+
+    def finish_mirror(self, token, status, evidence=None):
+        self.db.execute(
+            "UPDATE mirror_attempts SET status=?, evidence=? WHERE token=? AND status='pending'",
+            (status, evidence, token),
+        )
 
     def feature_member(self, identity):
         row = self.db.execute("SELECT feature_id, task_key FROM feature_members WHERE identity=?",

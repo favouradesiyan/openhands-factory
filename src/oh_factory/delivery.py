@@ -12,6 +12,7 @@ import os
 import signal
 import subprocess
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -63,7 +64,7 @@ class Delivery:
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
             if data and ((data.get("status") == "blocked"
-                          and data.get("error_code") != "MRNotReady") or (
+                          and data.get("error_code") not in {"MRNotReady", "HierarchyIncomplete"}) or (
                 data.get("status") == "dry-run" and self.project.publication == "dry-run"
             )):
                 continue
@@ -97,6 +98,43 @@ class Delivery:
             if not factory._merged(self.c.issue_identity(self.name, number)):
                 raise StageBlocked("prerequisite has not merged into configured base", "DependencyPending")
         return None
+
+    def _publication_members(self, issue):
+        from .dependencies import dependency_numbers
+        from .feature import FeatureFactory
+
+        factory = FeatureFactory(self.c)
+        identity = self.c.issue_identity(self.name, issue.number)
+        identities = {identity}
+        member = self.store.feature_member(identity)
+        if member:
+            feature = self.store.feature(member[0])
+            identities.update(factory._canonical_reference(ref)
+                              for _, ref in factory.prerequisite_refs(feature, member[1]) if ref)
+        else:
+            identities.update(self.c.issue_identity(self.name, number)
+                              for number in dependency_numbers(issue.body))
+        return {ref: self.store.feature_member(ref) for ref in identities}
+
+    @contextmanager
+    def _publication_guard(self, issue, data, workspace, sha, review, checks, lease):
+        while True:
+            members = self._publication_members(issue)
+            features = {member[0] for member in members.values() if member}
+            with self.store.write_guards(features, members):
+                fresh = self.scm.get_issue(issue.number)
+                self._check_requirements(fresh, data)
+                if self._publication_members(fresh) != members:
+                    lease.check()
+                    continue
+                self._admit(fresh)
+                if self._publication_members(fresh) != members:
+                    lease.check()
+                    continue
+                self._gate(workspace, sha, review, checks, lease)
+                lease.check()
+                yield fresh
+                return
 
     def _check_requirements(self, issue, data):
         if data.get("issue_snapshot") != issue_snapshot(issue):
@@ -149,11 +187,16 @@ class Delivery:
             lock_root.mkdir(parents=True, exist_ok=True)
             with (lock_root / f"{key}.lock").open("w") as lock:
                 try:
-                    self._admit(issue)
                     # A stalled turn must finish before a new owner touches its checkout.
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return None
+                issue, current_feature = self._intake(number)
+                expected_feature = current_feature["feature_id"] if current_feature else None
+                capacity = self.store.db.execute("SELECT feature_id FROM capacity WHERE job_id=?",
+                                                 (job_id,)).fetchone()
+                if capacity is None or capacity[0] != expected_feature:
+                    raise StageBlocked("delivery membership changed; reserve capacity again", "SourceMismatch")
                 lease.check()
                 self.store.begin_run(job_id, self.name, "issue", issue.url)
                 data = self.store.delivery(job_id)
@@ -174,7 +217,7 @@ class Delivery:
                     # A former owner must not overwrite a new owner's state or evidence.
                     lease.check()
                     code = getattr(exc, "code", type(exc).__name__)
-                    data.update(status="waiting" if code == "MRNotReady" else "blocked",
+                    data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
                                 error=str(exc), error_code=code)
                     if data.get("repair"):
                         data["repairs"][-1].update(status=data["status"], error_code=code,
@@ -226,6 +269,13 @@ class Delivery:
             self._owned_remote(issue, data, allowed)
 
         def run(stage, prompt, peer=None):
+            member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
+            if member:
+                from .feature import FeatureFactory
+                factory = FeatureFactory(self.c)
+                feature = factory.require_unblocked(member[0])
+                if feature["spec"].get("jira"):
+                    self._admit(self.scm.get_issue(issue.number))
             return self.c.execute_stage(
                 self.name, job_id, stage, prompt, workspace,
                 independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
@@ -362,10 +412,10 @@ class Delivery:
         data["publication_intent"] = {"expected": expected, "sha": sha}
         self.store.save_delivery(job_id, data)
         if remote != sha:
-            self.scm.push(workspace, data["branch"], sha, remote)
-        self._gate(workspace, sha, review, checks, lease)
-        self._admit(self.scm.get_issue(issue.number))
-        draft = self.scm.publish(issue, p.base_branch, data["branch"], sha, body)
+            with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+                self.scm.push(workspace, data["branch"], sha, remote)
+        with self._publication_guard(issue, data, workspace, sha, review, checks, lease) as fresh:
+            draft = self.scm.publish(fresh, p.base_branch, data["branch"], sha, body)
         lease.check()
         validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)
         if draft.sha != sha:

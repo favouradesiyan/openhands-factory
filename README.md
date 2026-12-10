@@ -197,6 +197,10 @@ including across restarts. Ordinary delivery shares approval and capacity gates.
 See [feature configuration, manifest format and recovery](docs/features.md) and
 [the upstream reuse survey](docs/feature-plan.md).
 
+Jira Cloud intake supports GitHub-mapped Stories and Epic children through the
+same scheduler. Use `jira-import` for one key or `jira-poll` for ready work.
+See [Jira configuration and live acceptance](docs/features.md#jira-cloud-intake).
+
 ## PR-Agent and CI feedback
 
 `tick`, `submit` and `feature-tick` poll feedback on owned published drafts.
