@@ -1,0 +1,71 @@
+# Model matrix for building openhands-factory with itself. See docs/model-matrix.md.
+# Codex ids come from the host's Codex model list; Claude ids are Anthropic model ids.
+state_db = ".oh-factory/state.db"
+
+[profiles.claude-opus]
+kind = "acp"
+provider = "claude-code"
+auth = "native"
+model = "claude-opus-5-5"
+
+[profiles.codex-sol]
+kind = "acp"
+provider = "codex"
+auth = "native"
+model = "gpt-6.2-sol"
+
+[profiles.codex-astra]
+kind = "acp"
+provider = "codex"
+auth = "native"
+model = "gpt-6.2-astra"
+
+[projects.self]
+workspace = "."
+
+[projects.self.roles]
+planner = "claude-opus"
+plan_reviewer = "codex-astra"
+implementer = "codex-sol"
+diff_reviewer = "claude-opus"
+
+[[projects.self.stages]]
+name = "plan"
+role = "planner"
+prompt = """You are the planner. Read the repository (README, docs/, src/, tests/) and write an implementation plan for this task. Do not change code. List files to change, acceptance checks, and risks.
+
+Task:
+{task}"""
+
+[[projects.self.stages]]
+name = "plan_review"
+role = "plan_reviewer"
+prompt = """You are an independent plan reviewer. Check the plan below against the task and the repository. Reply APPROVE or REQUEST_CHANGES with concrete, verified reasons. Do not change code.
+
+Task:
+{task}
+
+Plan:
+{previous_output}"""
+
+[[projects.self.stages]]
+name = "implement"
+role = "implementer"
+prompt = """You are the implementer. Implement the task in this workspace following the reviewed plan (apply any REQUEST_CHANGES points). Add tests, run `python -m pytest`, and leave the work uncommitted. Finish by summarizing changes and test results.
+
+Task:
+{task}
+
+Plan review:
+{previous_output}"""
+
+[[projects.self.stages]]
+name = "diff_review"
+role = "diff_reviewer"
+prompt = """You are the diff reviewer, a different model than the implementer. Run `git status` and `git diff`, and run `python -m pytest`. Check the changes against the task's acceptance criteria. Report real defects with file:line and a failing scenario, or APPROVE. Do not change code.
+
+Task:
+{task}
+
+Implementer summary:
+{previous_output}"""
