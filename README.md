@@ -66,7 +66,7 @@ exactly `VERDICT: APPROVE` or `VERDICT: REJECT` on the final nonblank line. Miss
 malformed, or multiple verdicts reject. Rejections block this slice for operator
 review; it does not automatically repair rejected implementations.
 
-The implementer commits its changes. Required checks run with a timeout, and both
+The coordinator commits the implementer’s working-tree changes. Required checks run with a timeout, and both
 check evidence and diff approval bind to immutable input SHAs persisted before
 execution. A clean tree and an unchanged reviewed HEAD are required at publication
 and on resume. Changing the checked commit or check commands blocks reuse of
@@ -100,3 +100,51 @@ suite: tests use fake SCM, local Git repositories and the fixture ACP subprocess
 
 See the pull request description for which acceptance criteria are verified by automated
 tests and which depend on the live smoke procedure.
+
+## GitLab issue to draft MR
+
+Use [examples/gitlab.toml](examples/gitlab.toml) with approved internal API model
+roles. The existing delivery stages, admission label, checks, independent review,
+leases and restart gate apply to GitLab as well:
+
+```bash
+oh-factory validate -c examples/gitlab.toml
+oh-factory tick -c examples/gitlab.toml --project sandbox
+oh-factory submit -c examples/gitlab.toml --project sandbox --issue 3
+oh-factory status -c examples/gitlab.toml --job-id sandbox:issue-3
+```
+
+Set `scm = "gitlab"`, `repo` to a `group/subgroup/project` path or a quoted numeric
+project ID, and `token_env` to the publisher variable's name. `gitlab_api_url`
+defaults to `https://gitlab.com/api/v4`; configure the full HTTPS API root for a
+self-managed instance, including any path prefix. URLs must contain no credentials,
+query or fragment. Install `git`; `gh` is unnecessary for GitLab. The publisher
+requires `api` scope and Developer access, with permission to push the bot branch.
+All configured publisher variables, standard `GITLAB_TOKEN`/`GL_TOKEN` variables,
+and aliases of publisher values are stripped from agents and checks.
+
+The project API's HTTPS clone URL must use the configured instance origin
+(scheme, host and port). Other clone hosts and credential-bearing URLs block
+before Git runs. API redirects cannot change origin or downgrade HTTPS; Git
+redirects are disabled. Publisher credentials remain transient and origin-scoped.
+
+Publication defaults to `dry-run`. Enabled publication creates a `Draft: ` MR
+linking the source and reviewed commit, then reconciles retries to that same MR.
+An existing ready, closed, merged, foreign-source or mismatched MR blocks publication.
+Maintainers control readiness and merging.
+
+The adapter also exposes `get_work_item(namespace, iid)` and `children(namespace,
+iid)` using GitLab's Work Item GraphQL hierarchy, including group Epics. Children
+retain their namespace and project; IDs are namespace-local. Supported items with
+no children return an empty list. Missing hierarchy widgets/schema return an
+actionable `UnsupportedWorkItems` error; inaccessible items report how to check
+namespace, IID and token access. Hierarchy reads do not enqueue child delivery.
+`pipelines(mr_iid)` reads CI IDs, SHAs, statuses and URLs; `discussions(iid,
+resource="merge_requests")` reads threads and notes with their provider metadata.
+`add_discussion` posts a thread or replies using `discussion_id`; `resource="issues"`
+also supports issue discussions. These methods do not implement a feedback loop
+or automatic CI merge gate.
+
+See the [reuse survey and corrected plan](docs/gitlab-plan.md) and the
+[GitLab sandbox smoke procedure](docs/smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
+Live GitLab acceptance is separate from credential-free automated verification.

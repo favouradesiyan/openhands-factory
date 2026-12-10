@@ -1,0 +1,48 @@
+# GitLab adapter plan and upstream reuse survey
+
+Implementation follows the reviewed transport/adapter plan, with all three
+REQUEST_CHANGES corrections applied. Survey source: a local checkout of
+[OpenHands extensions](https://github.com/OpenHands/extensions/tree/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills)
+at `c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8`, installed SDK 1.67,
+and the locally saved issue #1 specification. Implementation never queries live
+provider or repository APIs.
+
+| Existing behavior surveyed | Reused behavior / reason for adapter glue |
+| --- | --- |
+| `gitlab-issue-to-mr` | Already provides label intake, scheduled/signed event discovery, GitLab project encoding, REST pagination, draft titles, MR creation, credential handling and one-conversation delivery. Keep its API conventions and `Draft: ` creation convention. Do not install another poller, webhook handler or station state machine. |
+| `gitlab-mr-reviewer/scripts/common.py` (also shared by `gitlab-prd-refiner`) | Vendor only `_request` and the client's request, pages and path methods, with MIT license and pinned provenance. These are independently reusable without importing automation settings or making credential-discovery requests. Local changes isolate the publisher token and secure redirects. |
+| `gitlab-mr-reviewer` | Exact-head review and SHA-deduplicated notes already exist upstream. Use it as an optional subsequent station; retain this repository's cross-model review gate. No automatic feedback/repair loop here. |
+| `gitlab-prd-refiner` | Already reads issue descriptions/discussions and publishes refinement notes. Use upstream for requirements refinement. It does not enumerate Epic hierarchy or supply the durable cross-model role pipeline. |
+| `gitlab` | Existing direct API/MCP instructions cover interactive GitLab access. Do not forward its publisher credentials or credential-bearing remote instructions to implementation roles; this task explicitly requires publisher isolation and credential-free remotes. |
+| SDK `Agent`, `ACPAgent`, `Conversation`, ACP presets and workspace support | Continue using the existing executors unchanged for internal API roles and ACP roles. No new model client, agent runtime, Agent Server, Canvas or automation layer. |
+| Existing SCM/delivery/state/lease/environment code | Reuse intake admission, role assignment, exact-SHA checks/review, immutable issue snapshot, SQLite leases, restart reconciliation and publication gate. Extract the existing checkout/trusted bundle push into one base shared by both providers. |
+
+The new code is the boundary between the pinned upstream API helpers and this
+repository's coordination contracts: project/issue/MR mapping, capability-aware
+Work Item hierarchy reads, CI/discussion access, configured provider selection,
+and extending existing publisher environment scrubbing. Upstream stations cannot
+be invoked as whole workflows without bypassing the durable independent role
+reviews and trusted publisher boundary. Work Item children carry their own
+namespace and project because IIDs collide across projects; graph scheduling and
+tracker writes remain outside this issue.
+
+Corrections required by review:
+
+1. Use a per-request urllib opener that rejects a redirect to a different origin,
+   including HTTPS-to-HTTP, before forwarding `PRIVATE-TOKEN`. Do not change
+   global urllib state. Test the real redirect handler with in-memory responses.
+2. Require the API's clone URL to be credential-free HTTPS on the configured API
+   instance origin. Reject it before any Git invocation for checkout or push.
+   Scope transient Git auth to that origin and disable Git redirects. Different
+   clone hosts are unsupported, including private hosts requiring another token.
+3. Read capabilities from GraphQL schema/widget responses rather than inferring
+   them from Work Item type. A supported Task or Epic with no children returns
+   `[]`. Missing widget and missing schema are explicit offline fixtures, never
+   assumptions about a live Task.
+
+Verification: credential-free tests cover configured roots/subgroups/numeric IDs,
+transport pagination, redirect/clone boundaries, publication mismatches,
+post-creation crash reconciliation through the real adapter, internal role
+selection, hierarchy pagination/empty results/capability errors, pipeline and
+discussion wire formats, and publisher isolation. Run `./.venv/bin/python -m
+pytest`; live acceptance is an operator procedure in `smoke-procedure.md`.

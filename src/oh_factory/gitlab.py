@@ -1,0 +1,224 @@
+"""GitLab mapping for the existing delivery gate and read-only tracker hierarchy."""
+
+from __future__ import annotations
+
+import base64
+import os
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+
+from ._vendor.gitlab import GitLab as Transport, _request, origin
+from .errors import StageBlocked
+from .config import validate_gitlab_api_url
+from .scm import Draft, GitRemote, Issue, WorkItem, validate_draft
+
+
+_FIELDS = """id iid title description webUrl state workItemType { name }
+namespace { fullPath } project { fullPath }"""
+
+
+class GitLab(GitRemote):
+    def __init__(self, repo, token_env, api_url="https://gitlab.com/api/v4", env=None, agent_env=None):
+        self.repo = repo
+        try:
+            self.api_url = validate_gitlab_api_url(api_url)
+        except ValueError as exc:
+            raise StageBlocked(str(exc), "SCMConfigInvalid") from None
+        self.env = dict(os.environ if env is None else env)
+        self.token = self.env.get(token_env)
+        if not self.token:
+            raise StageBlocked(f"set {token_env} to a GitLab token with api scope and Developer access",
+                               "SCMAuthRequired")
+        self.agent_env = dict(agent_env) if agent_env is not None else {
+            k: v for k, v in self.env.items()
+            if k not in (token_env, "GITLAB_TOKEN", "GL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
+            and v != self.token and not k.startswith("GIT_CONFIG_")
+        }
+        self.transport = Transport(self.api_url, self.token)
+        self._project_data = None
+
+    def _call(self, fn, *args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status in (401, 403):
+                raise StageBlocked("GitLab access denied; check token expiry, api scope and project role",
+                                   "SCMAuthRequired") from None
+            raise StageBlocked(f"GitLab HTTP {status}; check instance URL, resource ID and permissions",
+                               "SCMFailed") from None
+        except (URLError, OSError, ValueError, TimeoutError):
+            # Never persist server bodies, URLs, or transport exceptions containing credentials.
+            raise StageBlocked("GitLab request failed; check connectivity, response and same-origin redirects",
+                               "SCMFailed") from None
+
+    def _api(self, path, method="GET", data=None, params=None, pages=False):
+        if pages:
+            return self._call(lambda: list(self.transport.pages(path, params)))
+        return self._call(self.transport.request, method, path, params=params, body=data)
+
+    def _path(self, suffix=""):
+        return self.transport.path(self.repo, suffix).rstrip("/")
+
+    def _project(self):
+        if self._project_data is None:
+            self._project_data = self._api(self._path())
+        return self._project_data
+
+    @property
+    def remote(self):
+        url = self._project()["http_url_to_repo"]
+        try:
+            parts = urlsplit(url)
+            safe = (parts.scheme == "https" and origin(url) == origin(self.api_url)
+                    and parts.username is None and parts.password is None
+                    and not parts.query and not parts.fragment and parts.path.endswith(".git")
+                    and not any(c.isspace() or ord(c) < 32 for c in url))
+        except (TypeError, ValueError):
+            safe = False
+        if not safe:
+            raise StageBlocked("GitLab clone URL must be credential-free HTTPS on the configured instance origin",
+                               "UnsafeCloneURL")
+        return url
+
+    def _git_env(self):
+        env = dict(self.agent_env)
+        auth = base64.b64encode(f"oauth2:{self.token}".encode()).decode()
+        instance = urlsplit(self.api_url)
+        scope = f"https://{instance.netloc}/"
+        env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0=f"http.{scope}.extraheader",
+                   GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}",
+                   GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
+                   GIT_TERMINAL_PROMPT="0")
+        return env
+
+    @staticmethod
+    def _issue(data):
+        return Issue(data["iid"], data["title"], data.get("description") or "", data["web_url"],
+                     tuple(data.get("labels", [])), data["state"] == "opened")
+
+    def eligible_issues(self, label):
+        data = self._api(self._path("issues"), params={"state": "opened", "labels": label,
+                         "scope": "all", "issue_type": "issue"}, pages=True)
+        return [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"]
+
+    def get_issue(self, number):
+        data = self._api(self._path(f"issues/{number}"))
+        if data.get("issue_type", "issue") != "issue":
+            raise StageBlocked("single-issue delivery requires an issue; inspect other types through the tracker",
+                               "IneligibleIssue")
+        return self._issue(data)
+
+    def _draft(self, data):
+        project_id = self._project()["id"]
+        return Draft(data["iid"], data["web_url"],
+                     self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
+                     self.repo if data["source_project_id"] == project_id else str(data["source_project_id"]),
+                     data["target_branch"], data["source_branch"], data["sha"], data.get("description") or "",
+                     data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened")
+
+    def find_draft(self, branch):
+        data = self._api(self._path("merge_requests"), params={"state": "all", "scope": "all",
+                         "source_branch": branch}, pages=True)
+        if len(data) > 1:
+            raise StageBlocked("multiple MRs match the delivery branch", "DraftMismatch")
+        # Fetch the full MR to obtain its authoritative current SHA/draft state.
+        return self._draft(self._api(self._path(f"merge_requests/{data[0]['iid']}"))) if data else None
+
+    def remote_head(self, branch):
+        # A filtered list distinguishes an absent branch from an inaccessible project.
+        data = self._api(self._path("repository/branches"), params={"search": branch}, pages=True)
+        return next((b["commit"]["id"] for b in data if b["name"] == branch), None)
+
+    def publish(self, issue, base, branch, sha, body):
+        existing = self.find_draft(branch)
+        if existing:
+            validate_draft(existing, self.repo, base, branch, issue)
+            if existing.sha != sha:
+                raise StageBlocked("draft head changed before update", "HeadMismatch")
+            data = self._api(self._path(f"merge_requests/{existing.number}"), "PUT", {"description": body})
+        else:
+            data = self._api(self._path("merge_requests"), "POST", {
+                "title": ("Draft: " + issue.title)[:255], "description": body,
+                "source_branch": branch, "target_branch": base,
+            })
+        draft = self._draft(data)
+        validate_draft(draft, self.repo, base, branch, issue)
+        if draft.sha != sha:
+            raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")
+        return draft
+
+    def pipelines(self, number):
+        """Read MR pipeline IDs, SHAs, statuses and URLs without interpreting merge readiness."""
+        return self._api(self._path(f"merge_requests/{number}/pipelines"), pages=True)
+
+    def discussions(self, number, resource="merge_requests"):
+        if resource not in ("issues", "merge_requests"):
+            raise ValueError("discussions resource must be issues or merge_requests")
+        return self._api(self._path(f"{resource}/{number}/discussions"), pages=True)
+
+    def add_discussion(self, number, body, resource="merge_requests", discussion_id=None):
+        if resource not in ("issues", "merge_requests"):
+            raise ValueError("discussions resource must be issues or merge_requests")
+        suffix = f"{resource}/{number}/discussions"
+        if discussion_id is not None:
+            suffix += f"/{quote(discussion_id, safe='')}/notes"
+        return self._api(self._path(suffix), "POST", {"body": body})
+
+    def _work_item(self, namespace, number, cursor=None, children=False):
+        hierarchy = ("children(first: 100, after: $after) { nodes { " + _FIELDS + " } "
+                     "pageInfo { hasNextPage endCursor } }") if children else "parent { id }"
+        query = ("query($namespace: ID!, $iid: String!, $after: String) { "
+                 "namespace(fullPath: $namespace) { workItem(iid: $iid) { " + _FIELDS +
+                 " widgets { ... on WorkItemWidgetHierarchy { " + hierarchy + " } } } } }")
+        # Unused variables are rejected by GraphQL validation.
+        if not children:
+            query = query.replace(", $after: String", "")
+        variables = {"namespace": namespace, "iid": str(number)}
+        if children:
+            variables["after"] = cursor
+        data = self._call(_request, self.api_url.removesuffix("/v4") + "/graphql", "POST",
+                          {"query": query, "variables": variables}, self.transport.headers)
+        if data.get("errors"):
+            codes = {e.get("extensions", {}).get("code") for e in data["errors"]}
+            if codes & {"undefinedField", "undefinedType", "argumentNotAccepted"}:
+                raise StageBlocked("GitLab Work Item hierarchy schema is unavailable; upgrade the instance "
+                                   "or enable Work Items for this namespace/tier", "UnsupportedWorkItems")
+            raise StageBlocked("GitLab Work Item query failed; check namespace, IID, permissions and instance "
+                               "Work Item support", "WorkItemQueryFailed")
+        ns = (data.get("data") or {}).get("namespace")
+        item = (ns or {}).get("workItem")
+        if item is None:
+            raise StageBlocked("Work Item not visible; check namespace path, namespace-local IID and token access",
+                               "WorkItemNotFound")
+        return item
+
+    @staticmethod
+    def _item(data):
+        parent = next((w.get("parent") for w in data.get("widgets", []) if "parent" in w), None)
+        return WorkItem(data["id"], int(data["iid"]), data["namespace"]["fullPath"],
+                        (data.get("project") or {}).get("fullPath"), data["workItemType"]["name"],
+                        data["title"], data.get("description") or "", data["webUrl"],
+                        data["state"].lower() in ("opened", "open"), (parent or {}).get("id"))
+
+    def get_work_item(self, namespace, number):
+        return self._item(self._work_item(namespace, number))
+
+    def children(self, namespace, number):
+        result, cursor, seen = [], None, set()
+        while True:
+            data = self._work_item(namespace, number, cursor, children=True)
+            connection = next((w["children"] for w in data["widgets"] if "children" in w), None)
+            if connection is None:
+                raise StageBlocked("Work Item has no accessible hierarchy widget; check its type, namespace "
+                                   "feature flags, GitLab tier and permissions", "UnsupportedWorkItems")
+            result.extend(self._item(i) for i in connection["nodes"])
+            page = connection["pageInfo"]
+            if not page["hasNextPage"]:
+                return result
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen:
+                raise StageBlocked("GitLab hierarchy pagination did not advance; retry after checking instance support",
+                                   "WorkItemQueryFailed")
+            seen.add(cursor)

@@ -28,3 +28,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["live: needs a real provider login on a trusted host; skipped unless OH_FACTORY_LIVE=1"]
+
+[tool.setuptools.package-data]
+"oh_factory._vendor" = ["LICENSE", "NOTICE.md"]

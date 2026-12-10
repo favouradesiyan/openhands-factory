@@ -16,6 +16,7 @@ from pathlib import Path
 from .errors import ConfigError, StageBlocked
 from .lease import Lease
 from .scm import GitHub, git, validate_draft
+from .gitlab import GitLab
 
 
 def issue_snapshot(issue):
@@ -46,7 +47,13 @@ class Delivery:
         if self.project is None or not self.project.scm:
             raise ConfigError(f"project {project_name!r} is not configured for delivery")
         p = self.project
-        self.scm = scm if scm is not None else GitHub(p.repo, p.token_env, coordinator.publisher_env, coordinator.agent_env)
+        if scm is not None:
+            self.scm = scm
+        elif p.scm == "gitlab":
+            self.scm = GitLab(p.repo, p.token_env, p.gitlab_api_url,
+                             coordinator.publisher_env, coordinator.agent_env)
+        else:
+            self.scm = GitHub(p.repo, p.token_env, coordinator.publisher_env, coordinator.agent_env)
 
     def tick(self):
         for issue in self.scm.eligible_issues(self.project.ready_label):

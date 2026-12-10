@@ -1,0 +1,32 @@
+# Replace project, endpoint, model IDs and checks with approved sandbox values.
+state_db = ".oh-factory/gitlab-state.db"
+
+[profiles.internal_author]
+kind = "api"
+model = "openai/set-your-internal-author-model"
+base_url = "https://llm.internal.example/v1"
+api_key_env = "INTERNAL_LLM_API_KEY"
+
+[profiles.internal_reviewer]
+kind = "api"
+model = "openai/set-your-independent-review-model"
+base_url = "https://llm.internal.example/v1"
+api_key_env = "INTERNAL_LLM_API_KEY"
+
+[projects.sandbox]
+scm = "gitlab"
+repo = "group/subgroup/sandbox" # or a quoted numeric project ID, e.g. "42"
+gitlab_api_url = "https://gitlab.example/api/v4"
+token_env = "FACTORY_GITLAB_TOKEN"
+base_branch = "main"
+workspace = ".oh-factory/gitlab-work"
+ready_label = "factory:ready"
+branch_prefix = "factory/"
+checks = ["python -m pytest"]
+publication = "dry-run"
+
+[projects.sandbox.roles]
+planner = "internal_author"
+plan_reviewer = "internal_reviewer"
+implementer = "internal_author"
+diff_reviewer = "internal_reviewer"

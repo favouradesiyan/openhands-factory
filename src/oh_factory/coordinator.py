@@ -45,7 +45,7 @@ class Coordinator:
         self.executor_factory = executor_factory
         self.publisher_env = dict(os.environ if env is None else env)
         publisher_vars = {p.token_env for p in config.projects.values() if p.token_env}
-        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
         secrets = {source[k] for source in (os.environ, self.publisher_env)
                    for k in publisher_vars if source.get(k)}
         self.env = {k: v for k, v in self.publisher_env.items()
