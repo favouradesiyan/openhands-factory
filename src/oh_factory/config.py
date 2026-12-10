@@ -148,6 +148,30 @@ class FeedbackPolicy(_Model):
         return self
 
 
+class AutofixPolicy(_Model):
+    enabled: bool = False
+    allowed_paths: list[str] = Field(default_factory=list)
+    max_candidates: int = Field(default=5, ge=0, le=100)
+    max_verifications: int = Field(default=3, ge=0, le=100)
+    max_outstanding: int = Field(default=10, ge=0)
+    min_interval: float = Field(default=3600, ge=0)
+    deadline_seconds: float = Field(default=600, gt=0)
+    max_iterations: int = Field(default=20, ge=1, le=100)
+    tracker_writes: bool = False
+    server_image: str = "ghcr.io/openhands/agent-server:1.67.0-python"
+
+    @model_validator(mode="after")
+    def _paths(self):
+        for value in self.allowed_paths:
+            parts = value.rstrip("/").split("/")
+            if (not value or any(p in ("", ".", "..", ".git") for p in parts)
+                    or "\\" in value or any(c in "*?[]" or ord(c) < 32 for c in value)):
+                raise ValueError("allowed_paths must be explicit relative files or directories")
+        if self.enabled and not self.allowed_paths:
+            raise ValueError("autofix requires explicit allowed_paths")
+        return self
+
+
 class Project(_Model):
     workspace: str = "."
     scm: Literal["github", "gitlab"] | None = None
@@ -164,6 +188,7 @@ class Project(_Model):
     max_active: int = Field(default=2, ge=1)
     feature: FeaturePolicy = Field(default_factory=FeaturePolicy)
     feedback: FeedbackPolicy = Field(default_factory=FeedbackPolicy)
+    autofix: AutofixPolicy = Field(default_factory=AutofixPolicy)
 
     roles: dict[str, RoleAssignment]
     stages: list[Stage] = Field(default_factory=lambda: list(DEFAULT_STAGES))
@@ -217,6 +242,21 @@ class FactoryConfig(_Model):
     @model_validator(mode="after")
     def _cross_check(self) -> FactoryConfig:
         for pname, project in self.projects.items():
+            if project.autofix.enabled:
+                if not project.scm:
+                    raise ValueError("autofix requires an SCM delivery project")
+                models = []
+                for role in ("hunter", "verifier"):
+                    a = project.roles.get(role)
+                    if a is None or a.profile not in self.profiles:
+                        raise ValueError(f"autofix requires a configured {role} role")
+                    profile = self.profiles[a.profile]
+                    if isinstance(profile, AcpProfile) and profile.auth == "native":
+                        raise ValueError(f"autofix {role} requires API-key auth for ACP")
+                    model = a.model or profile.model or ""
+                    models.append(model.strip().rsplit("/", 1)[-1].lower())
+                if not all(models) or models[0] == models[1]:
+                    raise ValueError("autofix requires different known hunter/verifier models")
             names = [s.name for s in project.stages]
             if len(set(names)) != len(names):
                 raise ValueError(f"project {pname!r}: duplicate stage names")

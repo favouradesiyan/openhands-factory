@@ -146,6 +146,29 @@ def _cmd_feature(args) -> int:
         store.close()
 
 
+def _cmd_autofix(args) -> int:
+    from .autofix import AutofixFactory
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        if args.cmd == "finding-status":
+            if args.project not in cfg.projects:
+                raise ConfigError(f"unknown project {args.project!r}")
+            if args.finding:
+                result = store.finding(args.finding)
+                if result is None or result["project"] != args.project:
+                    raise ConfigError("unknown finding for this project")
+            else:
+                result = store.findings(args.project)
+        else:
+            factory = AutofixFactory(Coordinator(cfg, store), args.project)
+            result = factory.discover() if args.cmd == "discover" else factory.promote(args.finding, args.issue)
+        print(json.dumps(result, indent=2))
+        return 2 if isinstance(result, dict) and result.get("status") == "blocked" else 0
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oh-factory")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -189,6 +212,19 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--state-db")
         if name == "feature-import":
             sp.add_argument("--spec", required=True)
+
+    for name, help_text in (
+        ("discover", "run one bounded functional defect scan"),
+        ("finding-status", "inspect findings stored for a project"),
+        ("finding-promote", "attach a verified finding to a tracker issue"),
+    ):
+        sp = add(name, _cmd_autofix, help_text)
+        sp.add_argument("--project", required=True)
+        sp.add_argument("--state-db")
+        if name != "discover":
+            sp.add_argument("--finding", required=name == "finding-promote")
+        if name == "finding-promote":
+            sp.add_argument("--issue", type=int)
 
     args = parser.parse_args(argv)
     try:

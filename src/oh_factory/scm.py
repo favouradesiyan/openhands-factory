@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -98,7 +99,7 @@ def git(workspace: Path, *args: str, env=None) -> str:
     if result.returncode:
         # Git errors can include server-provided secrets; keep them out of prompts/state.
         raise StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
-    return result.stdout.strip()
+    return result.stdout if "-z" in args else result.stdout.strip()
 
 
 class GitRemote:
@@ -127,8 +128,19 @@ class GitRemote:
             git(staging, "init", "--bare", "repo.git", env=self.agent_env)
             trusted = staging / "repo.git"
             git(trusted, "fetch", str(bundle), f"refs/heads/{branch}", env=self.agent_env)
-            git(trusted, "push", f"--force-with-lease=refs/heads/{branch}:{expected or ''}",
-                remote, f"{sha}:refs/heads/{branch}", env=self._git_env())
+            self._push(trusted, "push", f"--force-with-lease=refs/heads/{branch}:{expected or ''}",
+                       remote, f"{sha}:refs/heads/{branch}", env=self._git_env())
+
+    def _push(self, workspace, *args, env):
+        try:
+            result = subprocess.run(["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
+                                    cwd=workspace, env=env, text=True, capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            raise StageBlocked("git push could not run", "GitFailed") from None
+        if result.returncode:
+            denied = re.search(r"(?:HTTP[ /]|error:\s*)(?:401|403)\b|Authentication failed|could not read Username",
+                               result.stderr or "", re.IGNORECASE)
+            raise StageBlocked("authenticated git push failed", "SCMAuthRequired" if denied else "GitFailed")
 
 
 class GitHub(GitRemote):
@@ -166,7 +178,12 @@ class GitHub(GitRemote):
         except (OSError, subprocess.TimeoutExpired):
             raise StageBlocked("GitHub request could not run; check gh and connectivity", "SCMFailed") from None
         if result.returncode:
-            raise StageBlocked(f"GitHub {method} failed (exit {result.returncode})", "SCMFailed")
+            stderr = result.stderr or ""
+            status = re.search(r"\(HTTP (401|403)\)", stderr)
+            denied = (result.returncode == 4 or status and (status[1] == "401"
+                      or not re.search(r"rate[ -]?limit", stderr, re.IGNORECASE)))
+            raise StageBlocked(f"GitHub {method} failed (exit {result.returncode})",
+                               "SCMAuthRequired" if denied else "SCMFailed")
         return json.loads(result.stdout)
 
     def _workflow_diagnostics(self, run, draft):

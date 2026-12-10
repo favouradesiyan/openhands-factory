@@ -167,7 +167,9 @@ class Coordinator:
         return rows
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
-                      independent_from=None, require_independent=False, lease=None):
+                      independent_from=None, require_independent=False, lease=None,
+                      executor_factory=None, require_effective_model=False, discovery_retry=False,
+                      independent_conversation=None, discovery_metadata=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         if row.status != "completed":
             if row.status == "running":
@@ -178,14 +180,25 @@ class Coordinator:
                 assignment.model or self.config.profiles[assignment.profile].model,
             )
             row = next(r for r in self.store.stages(job_id) if r.stage == stage)
+        defer_assignment = (discovery_retry and stage == "verifier" and row.status != "completed"
+                            and executor_factory and require_effective_model and independent_conversation)
         if require_independent and (
-            not independent_from or not row.model or independent_from == row.model
+            not independent_from or not row.model or (independent_from == row.model and not defer_assignment)
         ):
             raise StageBlocked("independent review requires different known model IDs", "ModelConflict")
         if row.status == "completed":
+            if require_effective_model:
+                from .discovery import model_proof
+                attempts = [a for a in self.store.attempt_log(job_id, stage) if a["outcome"] == "completed"
+                            and f"{job_id}:{stage}:{a['attempt']}" == row.evidence_id]
+                proof = model_proof(json.loads(attempts[-1]["detail"]).get("usage", {}), row.conversation_id) if attempts else None
+                if (not proof or proof["model"] != row.model or require_independent and (
+                        proof["model"].rsplit("/", 1)[-1].lower() == independent_from.rsplit("/", 1)[-1].lower()
+                        or row.conversation_id == independent_conversation)):
+                    raise StageBlocked("cached discovery lacks independent runtime provenance", "ModelConflict")
             return row
         profile = self.config.profiles[row.profile]
-        if not self.skip_preflight:
+        if not self.skip_preflight and executor_factory is None:
             check_profile(row.profile, profile, self.env)
         if lease:
             lease.check()
@@ -194,7 +207,7 @@ class Coordinator:
             if self.store.path != ":memory:" else None
         try:
             with agent_environment(self.agent_env):
-                result = self.executor_factory(row.profile, profile, self.agent_env).run_stage(
+                result = (executor_factory or self.executor_factory)(row.profile, profile, self.agent_env).run_stage(
                     prompt, workspace, assignment.model or profile.model,
                     lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
                 )
@@ -206,8 +219,25 @@ class Coordinator:
             raise
         if lease:
             lease.check()
+        if require_effective_model:
+            from .discovery import model_proof
+
+            proof = model_proof(result.metadata, result.conversation_id)
+            if discovery_metadata is not None:
+                discovery_metadata.update(model_proof=proof, conversation_id=result.conversation_id)
+            if not proof:
+                raise StageBlocked("discovery requires a reported effective model", "ModelConflict")
+            result.metadata["configured_model"] = result.metadata.get("model")
+            result.metadata["model"] = proof["model"]
+            if require_independent and (
+                proof["model"].rsplit("/", 1)[-1].lower() == independent_from.rsplit("/", 1)[-1].lower()
+                or result.conversation_id == independent_conversation
+            ):
+                raise StageBlocked("effective verifier model and conversation must be independent", "ModelConflict")
         self.store.stage_metadata(job_id, stage, result.metadata)
         effective = next(r for r in self.store.stages(job_id) if r.stage == stage).model
+        if require_independent and (not effective or effective == independent_from):
+            raise StageBlocked("effective reviewer model is not independent", "ModelConflict")
         evidence = {**result.evidence, "input_sha": row.input_sha, "model": effective,
                     "usage": result.metadata}
         self.store.complete(job_id, stage, result.output, evidence)

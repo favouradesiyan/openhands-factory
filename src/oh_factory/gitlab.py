@@ -137,6 +137,17 @@ class GitLab(GitRemote):
                      data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened",
                      data["state"] == "merged")
 
+    def find_issue(self, marker):
+        data = self._api(self._path("issues"), params={"scope": "all", "issue_type": "issue"}, pages=True)
+        matches = [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"
+                   and marker in (i.get("description") or "")]
+        if len(matches) > 1:
+            raise StageBlocked("multiple issues match the factory marker", "FindingConflict")
+        return matches[0] if matches else None
+
+    def create_issue(self, title, body):
+        return self._issue(self._api(self._path("issues"), "POST", {"title": title, "description": body}))
+
     def _prepared_draft(self, data):
         # GitLab can return a newly created MR before its head SHA is populated.
         for _ in range(3):

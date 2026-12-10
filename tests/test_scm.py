@@ -107,6 +107,7 @@ def test_push_uses_trusted_repo_and_exact_remote_lease(github, monkeypatch, tmp_
             assert "sentinel" not in env.values()
         return ""
     monkeypatch.setattr("oh_factory.scm.git", fake_git)
+    monkeypatch.setattr(github, "_push", fake_git)
     github.push(tmp_path, "factory/issue-3", "reviewed", expected)
     workspace, args, env = calls[-1]
     assert workspace != tmp_path
@@ -162,6 +163,7 @@ def test_bundle_staging_contains_reviewed_commit_without_pushing(github, monkeyp
             return ""
         return git(path, *args, env=env)
     monkeypatch.setattr("oh_factory.scm.git", local_git)
+    monkeypatch.setattr(github, "_push", local_git)
     github.push(workspace, "factory/issue-3", sha, None)
     assert len(called) == 1
 
@@ -199,3 +201,31 @@ def test_child_issue_creation_and_marker_reconciliation(github, monkeypatch):
     monkeypatch.setattr(github, "_api", lambda *a, **kw: [[issue_json(body="marker"), issue_json(4, body="marker")]])
     with pytest.raises(StageBlocked, match="multiple issues"):
         github.find_issue("marker")
+
+
+@pytest.mark.parametrize("exit_code,stderr,code", [
+    (4, "sentinel", "SCMAuthRequired"),
+    (1, "Bad credentials (HTTP 401) sentinel", "SCMAuthRequired"),
+    (1, "Forbidden (HTTP 403) sentinel", "SCMAuthRequired"),
+    (1, "API rate limit exceeded (HTTP 403) sentinel", "SCMFailed"),
+    (1, "secondary rate-limit (HTTP 403)", "SCMFailed"),
+    (1, "Not found (HTTP 404)", "SCMFailed"),
+    (1, "Server error (HTTP 503)", "SCMFailed"),
+    (1, "connectivity sentinel", "SCMFailed"),
+])
+def test_access_classification_never_persists_provider_output(github, monkeypatch, exit_code, stderr, code):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, exit_code, "sentinel", stderr))
+    with pytest.raises(StageBlocked) as error:
+        github.get_issue(3)
+    assert error.value.code == code
+    assert "sentinel" not in str(error.value) and stderr not in str(error.value)
+
+
+@pytest.mark.parametrize("stderr,code", [("remote: HTTP 403 sentinel", "SCMAuthRequired"),
+                                         ("fatal: Authentication failed sentinel", "SCMAuthRequired"),
+                                         ("non-fast-forward sentinel", "GitFailed")])
+def test_authenticated_push_classifies_access_only(github, monkeypatch, tmp_path, stderr, code):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", stderr))
+    with pytest.raises(StageBlocked) as error:
+        github._push(tmp_path, "push", "never-contact-a-provider", env=github._git_env())
+    assert error.value.code == code and "sentinel" not in str(error.value)
