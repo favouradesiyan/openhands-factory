@@ -1,0 +1,82 @@
+"""Minimal ACP agent over stdio (newline-delimited JSON-RPC 2.0) for tests.
+
+Implements initialize, session/new, session/prompt (streams one
+agent_message_chunk, then replies end_turn), session/set_model and
+session/cancel. ``--auth-required`` makes session/new fail with the ACP
+auth-required error (-32000); ``--prompt-auth-error`` does so on session/prompt;
+``--hang`` never answers a prompt. Each request method is appended to the file named
+by FAKE_ACP_LOG so tests can assert the handshake really happened.
+"""
+
+import json
+import os
+import sys
+
+AUTH_REQUIRED = "--auth-required" in sys.argv
+PROMPT_AUTH_ERROR = "--prompt-auth-error" in sys.argv  # expired login mid-turn
+HANG = "--hang" in sys.argv  # never answer a prompt
+LOG = os.environ.get("FAKE_ACP_LOG")
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def log(entry):
+    if LOG:
+        with open(LOG, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def main():
+    model = "fake-default"
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method, mid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+        if method is None:
+            continue  # a response to something we never sent
+        log({"method": method})
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fake-acp", "version": "0.0.1"},
+                "agentCapabilities": {},
+                "authMethods": [],
+            }})
+        elif method == "session/new":
+            if AUTH_REQUIRED:
+                send({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32000, "message": "Authentication required"}})
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1"}})
+        elif method in ("session/set_model", "session/set_config_option"):
+            model = params.get("modelId") or params.get("value") or model
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "session/prompt":
+            text = " ".join(
+                b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text"
+            )
+            log({"prompt": text, "model": model})
+            if HANG:
+                continue
+            if PROMPT_AUTH_ERROR:
+                send({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32000, "message": "Authentication required"}})
+                continue
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": params["sessionId"],
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text",
+                                       "text": f"fake-acp[{model}] saw: {text}"}},
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+
+
+if __name__ == "__main__":
+    main()

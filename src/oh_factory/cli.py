@@ -1,0 +1,110 @@
+"""``oh-factory`` command line: validate, doctor, smoke, status."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from .auth import check_profile
+from .config import AcpProfile, load_config
+from .coordinator import Coordinator
+from .errors import ConfigError, FactoryError, StageBlocked
+from .state import StateStore
+
+
+def _cmd_validate(args) -> int:
+    cfg = load_config(args.config)
+    print(f"OK: {len(cfg.profiles)} profiles, {len(cfg.projects)} projects")
+    for name, p in cfg.profiles.items():
+        detail = p.provider if isinstance(p, AcpProfile) else p.model
+        print(f"  profile {name}: {p.kind} ({detail})")
+    for pname, project in cfg.projects.items():
+        for role, a in project.roles.items():
+            model = f" model={a.model}" if a.model else ""
+            print(f"  {pname}.{role} -> {a.profile}{model}")
+    return 0
+
+
+def _cmd_doctor(args) -> int:
+    cfg = load_config(args.config)
+    if args.project is not None and args.project not in cfg.projects:
+        raise ConfigError(
+            f"unknown project {args.project!r}; configured: {', '.join(cfg.projects)}"
+        )
+    used = {
+        a.profile
+        for pname, proj in cfg.projects.items()
+        if args.project in (None, pname)
+        for a in proj.roles.values()
+    }
+    bad = 0
+    for name in sorted(used):
+        try:
+            check_profile(name, cfg.profiles[name])
+            print(f"ready    {name}")
+        except StageBlocked as exc:
+            bad += 1
+            print(f"BLOCKED  {name}: {exc}")
+    return 1 if bad else 0
+
+
+def _cmd_smoke(args) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        rows = Coordinator(cfg, store).run_job(args.project, args.job_id, args.task)
+    finally:
+        pass
+    code = 0
+    for r in rows:
+        print(f"{r.stage:<12} {r.status:<10} profile={r.profile} conversation={r.conversation_id}")
+        if r.status == "blocked":
+            code = 2
+            print(f"  [{r.error_code}] {r.error}")
+    store.close()
+    return code
+
+
+def _cmd_status(args) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    rows = store.stages(args.job_id)
+    for r in rows:
+        print(f"{r.stage:<12} {r.status:<10} attempts={r.attempts} profile={r.profile}"
+              f" conversation={r.conversation_id} evidence={r.evidence_id}")
+    store.close()
+    return 0 if rows else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="oh-factory")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_):
+        sp = sub.add_parser(name, help=help_)
+        sp.add_argument("-c", "--config", required=True)
+        sp.set_defaults(fn=fn)
+        return sp
+
+    add("validate", _cmd_validate, "validate the configuration (no credentials needed)")
+    sp = add("doctor", _cmd_doctor, "check sign-ins/keys for the profiles in use")
+    sp.add_argument("--project")
+    sp = add("smoke", _cmd_smoke, "run one manual job through the configured roles")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--job-id", required=True)
+    sp.add_argument("--task", required=True)
+    sp.add_argument("--state-db")
+    sp = add("status", _cmd_status, "show persisted stage state for a job")
+    sp.add_argument("--job-id", required=True)
+    sp.add_argument("--state-db")
+
+    args = parser.parse_args(argv)
+    try:
+        return args.fn(args)
+    except FactoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

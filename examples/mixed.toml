@@ -1,0 +1,39 @@
+# Mixed executor smoke configuration: Codex ACP (native login) implements,
+# Claude Code ACP (API key) reviews, and an OpenAI-compatible endpoint verifies.
+# Launch commands default to the pinned presets in the OpenHands SDK. Credentials
+# are never stored here, only the names of environment variables.
+state_db = ".oh-factory/state.db"
+
+[profiles.codex]
+kind = "acp"
+provider = "codex"
+auth = "native"            # uses `codex login` on this host
+
+[profiles.claude]
+kind = "acp"
+provider = "claude-code"
+auth = "api_key"           # reads ANTHROPIC_API_KEY; approved for unattended use
+
+[profiles.internal]
+kind = "api"
+model = "openai/your-model"
+base_url = "https://llm.internal.example/v1"
+api_key_env = "INTERNAL_LLM_API_KEY"
+
+[projects.demo]
+workspace = "."
+
+[projects.demo.roles]
+implement = "codex"
+review = { profile = "claude" }          # add model = "..." to override per role
+verify = "internal"
+
+[[projects.demo.stages]]
+name = "implement"
+role = "implement"
+prompt = "Implement this task in the workspace.\n\nTask: {task}"
+
+[[projects.demo.stages]]
+name = "verify"
+role = "verify"
+prompt = "Verify this work.\n\nTask: {task}\n\n{previous_stage} output:\n{previous_output}"
