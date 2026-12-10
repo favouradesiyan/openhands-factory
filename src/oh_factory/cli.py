@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
 
 from .auth import check_profile
 from .config import AcpProfile, load_config
@@ -102,6 +104,30 @@ def _cmd_delivery(args) -> int:
         store.close()
 
 
+def _cmd_feature(args) -> int:
+    from .feature import FeatureFactory
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        factory = FeatureFactory(Coordinator(cfg, store))
+        if args.cmd == "feature-import":
+            try:
+                raw = json.loads(Path(args.spec).read_text())
+            except (OSError, ValueError) as exc:
+                raise ConfigError(f"cannot read feature spec: {exc}") from exc
+            result = factory.import_spec(args.feature_id, raw)
+        elif args.cmd == "feature-tick":
+            result = factory.tick(args.feature_id)
+        else:
+            result = store.feature(args.feature_id)
+            if result is None:
+                raise ConfigError(f"unknown feature {args.feature_id!r}")
+        print(json.dumps(result, indent=2))
+        return 2 if result["status"] == "blocked" else 0
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oh-factory")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -130,6 +156,13 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--state-db")
         if name == "submit":
             sp.add_argument("--issue", required=True, type=int)
+
+    for name in ("feature-import", "feature-tick", "feature-status"):
+        sp = add(name, _cmd_feature, "import, advance or inspect a persistent feature graph")
+        sp.add_argument("--feature-id", required=True)
+        sp.add_argument("--state-db")
+        if name == "feature-import":
+            sp.add_argument("--spec", required=True)
 
     args = parser.parse_args(argv)
     try:

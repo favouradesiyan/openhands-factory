@@ -125,6 +125,12 @@ def validate_gitlab_api_url(value: str) -> str:
         raise ValueError(message)
     return value.rstrip("/")
 
+class FeaturePolicy(_Model):
+    tracker_writes: bool = False
+    approval: Literal["parent-label", "approved-spec"] = "parent-label"
+    approval_label: str = Field(default="factory:approved", min_length=1)
+    max_active: int = Field(default=2, ge=1)
+
 
 class Project(_Model):
     workspace: str = "."
@@ -139,6 +145,8 @@ class Project(_Model):
     checks: list[str] = Field(default_factory=list)
     check_timeout: float = Field(default=600, gt=0)
     lease_seconds: float = Field(default=120, ge=1)
+    max_active: int = Field(default=2, ge=1)
+    feature: FeaturePolicy = Field(default_factory=FeaturePolicy)
 
     roles: dict[str, RoleAssignment]
     stages: list[Stage] = Field(default_factory=lambda: list(DEFAULT_STAGES))
@@ -185,6 +193,7 @@ class Project(_Model):
 
 class FactoryConfig(_Model):
     state_db: str = ".oh-factory/state.db"
+    max_active: int = Field(default=4, ge=1)
     profiles: dict[str, Profile]
     projects: dict[str, Project]
 

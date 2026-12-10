@@ -130,6 +130,9 @@ redirects are disabled. Publisher credentials remain transient and origin-scoped
 
 Publication defaults to `dry-run`. Enabled publication creates a `Draft: ` MR
 linking the source and reviewed commit, then reconciles retries to that same MR.
+A response without an MR head SHA is re-read up to three times before blocking
+with `MRNotReady`; retry publication once GitLab has prepared the MR. Exact-SHA
+and ownership checks still apply.
 An existing ready, closed, merged, foreign-source or mismatched MR blocks publication.
 Maintainers control readiness and merging.
 
@@ -148,3 +151,21 @@ or automatic CI merge gate.
 See the [reuse survey and corrected plan](docs/gitlab-plan.md) and the
 [GitLab sandbox smoke procedure](docs/smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
 Live GitLab acceptance is separate from credential-free automated verification.
+
+## Feature factory
+
+Import an approved upstream spec or an existing parent's normalized children, then
+advance its persistent dependency graph with bounded parallel delivery workers:
+
+```bash
+oh-factory feature-import -c examples/github.toml --feature-id launch --spec examples/feature.json
+oh-factory feature-tick -c examples/github.toml --feature-id launch
+oh-factory feature-status -c examples/github.toml --feature-id launch
+```
+
+Edit the example references for your sandbox. Parent approval defaults to
+`factory:approved`; children still require their configured ready label. Tracker
+writes are opt-in. Dependencies wait for owned PRs merged into the configured base,
+including across restarts. Ordinary delivery shares approval and capacity gates.
+See [feature configuration, manifest format and recovery](docs/features.md) and
+[the upstream reuse survey](docs/feature-plan.md).

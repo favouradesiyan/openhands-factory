@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 
@@ -116,7 +117,20 @@ class GitLab(GitRemote):
                      self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
                      self.repo if data["source_project_id"] == project_id else str(data["source_project_id"]),
                      data["target_branch"], data["source_branch"], data["sha"], data.get("description") or "",
-                     data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened")
+                     data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened",
+                     data["state"] == "merged")
+
+    def _prepared_draft(self, data):
+        # GitLab can return a newly created MR before its head SHA is populated.
+        for _ in range(3):
+            if data.get("sha"):
+                break
+            time.sleep(0.5)
+            data = self._api(self._path(f"merge_requests/{data['iid']}"))
+        if not data.get("sha"):
+            raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
+                               "MRNotReady")
+        return self._draft(data)
 
     def find_draft(self, branch):
         data = self._api(self._path("merge_requests"), params={"state": "all", "scope": "all",
@@ -124,7 +138,7 @@ class GitLab(GitRemote):
         if len(data) > 1:
             raise StageBlocked("multiple MRs match the delivery branch", "DraftMismatch")
         # Fetch the full MR to obtain its authoritative current SHA/draft state.
-        return self._draft(self._api(self._path(f"merge_requests/{data[0]['iid']}"))) if data else None
+        return self._prepared_draft(self._api(self._path(f"merge_requests/{data[0]['iid']}"))) if data else None
 
     def remote_head(self, branch):
         # A filtered list distinguishes an absent branch from an inaccessible project.
@@ -143,7 +157,7 @@ class GitLab(GitRemote):
                 "title": ("Draft: " + issue.title)[:255], "description": body,
                 "source_branch": branch, "target_branch": base,
             })
-        draft = self._draft(data)
+        draft = self._prepared_draft(data)
         validate_draft(draft, self.repo, base, branch, issue)
         if draft.sha != sha:
             raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")

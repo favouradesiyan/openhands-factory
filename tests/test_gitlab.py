@@ -186,6 +186,60 @@ def test_publish_creates_or_updates_one_linked_draft(gitlab, monkeypatch, existi
     assert gitlab.publish(gitlab._issue(issue_json()), "main", BRANCH, "reviewed", BODY).number == 7
 
 
+@pytest.mark.parametrize("ready_sha,error", [("reviewed", None), ("other", "HeadMismatch"),
+                                           (None, "MRNotReady")])
+def test_publish_rereads_null_creation_sha_with_bounded_retries(gitlab, monkeypatch, ready_sha, error):
+    gitlab._project_data = PROJECT
+    monkeypatch.setattr(gitlab, "find_draft", lambda branch: None)
+    waits, calls = [], []
+    monkeypatch.setattr("oh_factory.gitlab.time.sleep", waits.append)
+    def api(path, method="GET", data=None, **kw):
+        calls.append((method, path))
+        return draft_json(sha=None if method == "POST" else ready_sha)
+    monkeypatch.setattr(gitlab, "_api", api)
+    if error:
+        with pytest.raises(StageBlocked) as exc:
+            gitlab.publish(gitlab._issue(issue_json()), "main", BRANCH, "reviewed", BODY)
+        assert exc.value.code == error
+    else:
+        assert gitlab.publish(gitlab._issue(issue_json()), "main", BRANCH, "reviewed", BODY).sha == "reviewed"
+    assert calls[0] == ("POST", gitlab._path("merge_requests"))
+    assert calls[1:] == [("GET", gitlab._path("merge_requests/7"))] * (3 if ready_sha is None else 1)
+    assert len(waits) == len(calls) - 1
+
+
+def test_find_draft_rereads_unprepared_mr_for_restart_reconciliation(gitlab, monkeypatch):
+    gitlab._project_data = PROJECT
+    reads = []
+    monkeypatch.setattr("oh_factory.gitlab.time.sleep", lambda seconds: None)
+    def api(path, **kw):
+        if kw.get("pages"):
+            return [{"iid": 7}]
+        reads.append(path)
+        return draft_json(sha=None if len(reads) == 1 else "reviewed")
+    monkeypatch.setattr(gitlab, "_api", api)
+    assert gitlab.find_draft(BRANCH).sha == "reviewed"
+    assert reads == [gitlab._path("merge_requests/7")] * 2
+
+
+def test_prepared_mr_still_requires_draft_ownership(gitlab, monkeypatch):
+    gitlab._project_data = PROJECT
+    monkeypatch.setattr(gitlab, "find_draft", lambda branch: None)
+    monkeypatch.setattr("oh_factory.gitlab.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(gitlab, "_api", lambda path, method="GET", data=None:
+                        draft_json(sha=None) if method == "POST" else draft_json(draft=False))
+    with pytest.raises(StageBlocked) as exc:
+        gitlab.publish(gitlab._issue(issue_json()), "main", BRANCH, "reviewed", BODY)
+    assert exc.value.code == "DraftMismatch"
+
+
+def test_gitlab_merged_state_satisfies_shared_dependency_gate(gitlab):
+    from oh_factory.scm import merged_delivery
+    gitlab._project_data = PROJECT
+    draft = gitlab._draft(draft_json(state="merged", draft=False))
+    assert merged_delivery(draft, REPO, "main", BRANCH, gitlab._issue(issue_json()), "reviewed")
+
+
 @pytest.mark.parametrize("length", [247, 248, 249, 255])
 def test_publish_reserves_draft_prefix_within_title_limit(gitlab, monkeypatch, length):
     gitlab._project_data = PROJECT
@@ -343,6 +397,7 @@ def test_delivery_constructs_gitlab_adapter(delivery, monkeypatch):
     monkeypatch.setenv("PUBLISHER_SECRET", "sentinel")
     c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
     assert isinstance(Delivery(c, "demo").scm, GitLab)
+    assert c.scm("demo") is Delivery(c, "demo").scm
     assert "sentinel" not in c.agent_env.values()
 
 

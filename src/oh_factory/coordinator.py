@@ -40,6 +40,7 @@ class Coordinator:
         executor_factory: ExecutorFactory = default_executor_factory,
         env: Mapping[str, str] | None = None,
         skip_preflight: bool = False,
+        scms: dict | None = None,
     ):
         self.config, self.store = config, store
         self.executor_factory = executor_factory
@@ -54,6 +55,20 @@ class Coordinator:
                           if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
         self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
+        self.scms = {} if scms is None else dict(scms)
+
+    def scm(self, project_name):
+        from .scm import GitHub
+        if project_name not in self.scms:
+            p = self.config.projects[project_name]
+            if p.scm == "gitlab":
+                from .gitlab import GitLab
+                self.scms[project_name] = GitLab(
+                    p.repo, p.token_env, p.gitlab_api_url, self.publisher_env, self.agent_env,
+                )
+            else:
+                self.scms[project_name] = GitHub(p.repo, p.token_env, self.publisher_env, self.agent_env)
+        return self.scms[project_name]
 
     def run_job(self, project_name: str, job_id: str, task: str) -> list[StageRow]:
         """Seed (idempotently) and run the job; completed stages are skipped."""

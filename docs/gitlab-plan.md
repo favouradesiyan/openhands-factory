@@ -46,3 +46,16 @@ post-creation crash reconciliation through the real adapter, internal role
 selection, hierarchy pagination/empty results/capability errors, pipeline and
 discussion wire formats, and publisher isolation. Run `./.venv/bin/python -m
 pytest`; live acceptance is an operator procedure in `smoke-procedure.md`.
+
+## Follow-up after the scheduler merge and Codex review
+
+Reuse the shared coordinator SCM cache introduced by #5, selecting the GitLab
+adapter there so ordinary delivery and dependency checks use the same instance.
+Keep both providers’ packaged upstream provenance files. Map GitLab’s merged
+state into the shared Draft contract for existing dependency gates.
+
+The pinned transport exposes HTTP requests, not MR preparation. Add only a
+bounded adapter read (three retries, 0.5 seconds apart) when GitLab has not
+populated a returned MR SHA. Use it for publication and restart reconciliation;
+keep exact-SHA and draft ownership validation after the read. Cover eventual
+readiness, exhaustion, an actual changed SHA, and ownership changes with fixtures.
