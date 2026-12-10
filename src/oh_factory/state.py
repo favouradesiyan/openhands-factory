@@ -128,6 +128,25 @@ class StateStore:
                     self.db.execute(f"UPDATE stages SET {name}={name.removeprefix('configured_')}")
         if "models" not in columns:
             self.db.execute("UPDATE stages SET model=NULL")
+        # The previous runner used NULL for reviews discarded by an admitted repair.
+        for row in self.db.execute(
+            "SELECT s.job_id,d.data FROM stages s JOIN deliveries d USING(job_id)"
+            " WHERE s.stage='diff_reviewer' AND s.role='diff_reviewer' AND s.status='pending'"
+            " AND s.models IS NULL AND s.model IS NULL AND s.attempts>0"
+            " AND s.input_sha IS NULL AND s.conversation_id IS NULL"
+            " AND s.evidence_id IS NULL AND s.output IS NULL",
+        ).fetchall():
+            try:
+                data = json.loads(row["data"])
+                receipt = data["repair"]["receipt"]
+                if (not isinstance(receipt, str) or not receipt
+                        or data["feedback_receipts"][receipt]["status"] != "confirmed"
+                        or data["repairs"][-1]["receipt"] != receipt):
+                    continue
+            except (ValueError, TypeError, KeyError, IndexError):
+                continue
+            self.db.execute("UPDATE stages SET models='[]' WHERE job_id=? AND stage='diff_reviewer'"
+                            " AND status='pending' AND models IS NULL", (row["job_id"],))
         # Retained legacy work has unknown authorship, even after a prior schema upgrade.
         self.db.execute("UPDATE stages SET models='[null]' WHERE models IS NULL"
                         " AND (attempts>0 OR status IN ('running','completed'))")

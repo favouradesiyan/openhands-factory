@@ -482,6 +482,44 @@ def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch,
     assert scm.pushes == 2
 
 
+@pytest.mark.parametrize("old_status,receipt_matches", [
+    ("pending", True), ("pending", False), ("running", True),
+])
+def test_parent_admitted_repair_restarts_with_discarded_review_only(
+    delivery, monkeypatch, old_status, receipt_matches,
+):
+    publish(delivery)
+    cfg, store, scm, agents, _ = delivery
+    job = "demo:issue-3"
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    admit = store.start_repair
+    def parent_admission(*args):
+        admit(*args)
+        # Exact persisted difference in 56dfeb5: discarded review ledger was SQL NULL.
+        with store.db:
+            store.db.execute("UPDATE stages SET models=NULL,status=? WHERE job_id=?"
+                             " AND stage='diff_reviewer'", (old_status, job))
+        raise RuntimeError("parent runner stopped after admission")
+    with monkeypatch.context() as m:
+        m.setattr(store, "start_repair", parent_admission)
+        result = submit(delivery)
+    assert result["status"] == "blocked" and len(result["repairs"]) == 1
+    if not receipt_matches:
+        result["repair"]["receipt"] = "not-the-admitted-receipt"
+        store.save_delivery(job, result)
+    resumed = restart(delivery)
+    contributors = resumed[1].contributing_models(job, "diff_reviewer")
+    assert resumed[1].contributing_models(job, "implementer") == ["implementation-model"]
+    if old_status != "pending" or not receipt_matches:
+        assert contributors == [None]
+    else:
+        assert contributors == []
+        result = submit(resumed)
+        assert result["status"] == "published" and len(result["repairs"]) == 1
+        assert scm.pushes == 2 and scm.creates == 1
+
+
 def test_zero_budget_records_the_confirmed_blocker_without_editing(delivery):
     delivery[0].projects["demo"].feedback.max_repairs = 0
     old = publish(delivery)
