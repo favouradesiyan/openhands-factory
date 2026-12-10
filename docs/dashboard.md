@@ -104,7 +104,8 @@ with a 262,144-character response budget and a 262,144-window fingerprint-scan
 budget. Values that exceed a budget show a redaction-limit notice; raw text is
 never cut where it could expose part of a credential. Log files are read at most
 32 KiB per event, with the SDK unreadable-event placeholder for larger events;
-`/api/log` reports `truncated: true` when content is omitted. Persisted artifacts
+`/api/log` reports `truncated: true` when content is omitted, prioritizing the
+newest events when a cold cache exceeds the budget. Persisted artifacts
 remain intact. Unchanged sanitized strings are cached across refreshes with
 hashed content/policy keys, at most 512 entries and four million characters.
 Capturing new fingerprints invalidates earlier cache entries.

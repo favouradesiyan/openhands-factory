@@ -862,3 +862,29 @@ def test_oversized_sdk_files_are_bounded_before_decoding(dashboard):
     assert tail['available'] and tail['truncated']
     assert 'private-oversized-value' not in json.dumps(tail)
     assert 'UnreadableEventFile' in tail['events'][0]['text']
+
+
+def test_exhausted_fingerprint_budget_is_terminal_for_json():
+    from oh_factory.redaction import OMITTED
+    redactor = Redactor(environments=[{'OPAQUE': 'fixture-value'}])
+    redactor.remaining_windows = 0
+    assert redactor.clean('{"public":"activity"}') == OMITTED
+
+
+def test_large_fingerprint_registry_returns_bounded_fresh_http_log_tails(dashboard):
+    dash, store = dashboard
+    seed(store)
+    store.capture_environment({f'VAR_{n}': 'Q' * (n - 5) + f'{n:05}' for n in range(10, 45)})
+    root, log = event_log(dash, store)
+    for n in range(200):
+        log.append(MessageEvent(source='agent', llm_message=Message(
+            role='assistant', content=[TextContent(text=f'public event {n:03}: activity')])))
+    with http(dash) as base:
+        for _ in range(3):
+            tail = get(base + '/api/log?id=fixture&stage=implement')
+            assert tail['available'] and len(tail['events']) == 200
+            assert 'public event 199' in tail['events'][-1]['text']
+        log.append(MessageEvent(source='agent', llm_message=Message(
+            role='assistant', content=[TextContent(text='fresh after cache refresh')])))
+        assert 'fresh after cache refresh' in get(
+            base + '/api/log?id=fixture&stage=implement')['events'][-1]['text']

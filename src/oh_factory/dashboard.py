@@ -195,10 +195,11 @@ class Dashboard:
         events = EventLog(source)[-200:]
         # Expose event content, never serialized agent settings, secrets or environment maps.
         redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
+        # Spend a cold-cache response budget on the newest activity first.
         data = redactor.clean([{'kind': e.kind, 'timestamp': e.timestamp,
                                'text': json.dumps(e.model_dump(mode='json', exclude={'llm_usage'}))}
-                              for e in events], redact_keys=False)
-        return {'events': data, 'available': True,
+                              for e in reversed(events)], redact_keys=False)
+        return {'events': data[::-1], 'available': True,
                 'truncated': source.omitted or redactor.omissions > 0}
 
     def agents(self):

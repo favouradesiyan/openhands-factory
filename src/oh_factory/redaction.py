@@ -219,7 +219,11 @@ class Redactor:
         if value.lstrip().startswith(('{', '[')):
             try:
                 # Mask embedded credentials while their original spans still exist.
-                parsed = json.loads(self._mask_fingerprints(value, json_values=True))
+                omissions = self.omissions
+                masked = self._mask_fingerprints(value, json_values=True)
+                if self.omissions != omissions:
+                    return OMITTED
+                parsed = json.loads(masked)
             except ValueError:
                 pass
             else:
