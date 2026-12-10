@@ -76,3 +76,37 @@ def test_projects_assign_roles_independently(tmp_path):
 def test_missing_file():
     with pytest.raises(ConfigError, match="not found"):
         load_config("/nonexistent/factory.toml")
+
+
+def test_github_example_has_delivery_defaults():
+    from pathlib import Path
+    cfg = load_config(Path(__file__).parents[1] / "examples" / "github.toml")
+    assert [s.role for s in cfg.projects["sandbox"].stages] == [
+        "planner", "plan_reviewer", "implementer", "diff_reviewer"]
+    assert cfg.projects["sandbox"].publication == "dry-run"
+
+
+@pytest.mark.parametrize("variable", ["GH_TOKEN", "FACTORY_GITHUB_TOKEN"])
+def test_publisher_variables_cannot_be_agent_keys(tmp_path, variable):
+    from pathlib import Path
+    text = (Path(__file__).parents[1] / "examples" / "github.toml").read_text()
+    text = text.replace('api_key_env = "REVIEWER_API_KEY"', f'api_key_env = "{variable}"')
+    p = tmp_path / "factory.toml"
+    p.write_text(text)
+    with pytest.raises(ConfigError, match="publisher token variables"):
+        load_config(p)
+
+
+@pytest.mark.parametrize("line,replacement", [
+    ('checks = ["python -m pytest"]', 'checks = []'),
+    ('checks = ["python -m pytest"]', 'checks = [" "]'),
+    ('branch_prefix = "factory/"', 'branch_prefix = "codex/"'),
+    ('repo = "owner/sandbox"', 'repo = "https://github.com/owner/sandbox"'),
+])
+def test_invalid_delivery_config(tmp_path, line, replacement):
+    from pathlib import Path
+    text = (Path(__file__).parents[1] / "examples" / "github.toml").read_text()
+    p = tmp_path / "factory.toml"
+    p.write_text(text.replace(line, replacement))
+    with pytest.raises(ConfigError):
+        load_config(p)

@@ -69,11 +69,37 @@ def _cmd_status(args) -> int:
     cfg = load_config(args.config)
     store = StateStore(args.state_db or cfg.state_db)
     rows = store.stages(args.job_id)
+    delivery = store.delivery(args.job_id)
+    if delivery:
+        print(f"delivery {delivery['status']} branch={delivery['branch']}"
+              f" reviewed_sha={delivery.get('reviewed_sha')} draft={delivery.get('draft_url')}")
+        if delivery.get("error"):
+            print(f"[{delivery['error_code']}] {delivery['error']}")
     for r in rows:
         print(f"{r.stage:<12} {r.status:<10} attempts={r.attempts} profile={r.profile}"
               f" conversation={r.conversation_id} evidence={r.evidence_id}")
     store.close()
-    return 0 if rows else 1
+    return 0 if rows or delivery else 1
+
+
+def _cmd_delivery(args) -> int:
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        coordinator = Coordinator(cfg, store)
+        result = (coordinator.submit(args.project, args.issue) if args.cmd == "submit"
+                  else coordinator.tick(args.project))
+        if result is None:
+            print("No eligible unclaimed issue")
+            return 0
+        print(f"{result['job_id']} {result['status']}")
+        if result.get("draft_url"):
+            print(result["draft_url"])
+        if result.get("error"):
+            print(f"[{result['error_code']}] {result['error']}")
+        return 2 if result["status"] == "blocked" else 0
+    finally:
+        store.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,6 +123,13 @@ def main(argv: list[str] | None = None) -> int:
     sp = add("status", _cmd_status, "show persisted stage state for a job")
     sp.add_argument("--job-id", required=True)
     sp.add_argument("--state-db")
+
+    for name in ("tick", "submit"):
+        sp = add(name, _cmd_delivery, "deliver one admitted GitHub issue")
+        sp.add_argument("--project", required=True)
+        sp.add_argument("--state-db")
+        if name == "submit":
+            sp.add_argument("--issue", required=True, type=int)
 
     args = parser.parse_args(argv)
     try:

@@ -5,10 +5,18 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS leases (
+    job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    job_id TEXT PRIMARY KEY, data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     project TEXT NOT NULL,
@@ -59,6 +67,7 @@ class StageRow:
     output: str | None
     error_code: str | None
     error: str | None
+    input_sha: str | None
 
 
 class StateStore:
@@ -66,9 +75,14 @@ class StateStore:
         self.path = str(path)
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path))
+        self._uri = str(path) == ":memory:"
+        self._dsn = f"file:{uuid.uuid4().hex}?mode=memory&cache=shared" if self._uri else str(path)
+        self.db = sqlite3.connect(self._dsn, uri=self._uri)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        if "input_sha" not in {r[1] for r in self.db.execute("PRAGMA table_info(stages)")}:
+            self.db.execute("ALTER TABLE stages ADD COLUMN input_sha TEXT")
+            self.db.commit()
 
     def close(self) -> None:
         self.db.close()
@@ -182,3 +196,63 @@ class StateStore:
             "SELECT * FROM attempts WHERE job_id=? AND stage=? ORDER BY attempt",
             (job_id, stage),
         ).fetchall()
+
+    def delivery(self, job_id: str) -> dict | None:
+        row = self.db.execute("SELECT data FROM deliveries WHERE job_id=?", (job_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def save_delivery(self, job_id: str, data: dict) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO deliveries VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",
+                (job_id, json.dumps(data)),
+            )
+
+    def bind_input(self, job_id: str, stage: str, sha: str) -> None:
+        """Write the immutable review input before invoking the reviewer."""
+        with self.db:
+            self.db.execute(
+                "UPDATE stages SET input_sha=? WHERE job_id=? AND stage=? AND input_sha IS NULL"
+                " AND status!='completed'",
+                (sha, job_id, stage),
+            )
+        row = next(r for r in self.stages(job_id) if r.stage == stage)
+        if row.input_sha != sha:
+            from .errors import StageBlocked
+            raise StageBlocked(f"{stage}: HEAD differs from saved input SHA", "HeadMismatch")
+
+    @contextmanager
+    def _lease_connection(self):
+        db = sqlite3.connect(self._dsn, uri=self._uri, timeout=10)
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def claim(self, job_id: str, owner: str, seconds: float) -> bool:
+        with self._lease_connection() as db:
+            result = db.execute(
+                "INSERT INTO leases VALUES (?,?,?) ON CONFLICT(job_id) DO UPDATE"
+                " SET owner=excluded.owner, expires=excluded.expires WHERE leases.expires<=?",
+                (job_id, owner, time.time() + seconds, time.time()),
+            )
+            return result.rowcount == 1
+
+    def renew(self, job_id: str, owner: str, seconds: float) -> bool:
+        with self._lease_connection() as db:
+            return db.execute(
+                "UPDATE leases SET expires=? WHERE job_id=? AND owner=? AND expires>?",
+                (time.time() + seconds, job_id, owner, time.time()),
+            ).rowcount == 1
+
+    def owns(self, job_id: str, owner: str) -> bool:
+        with self._lease_connection() as db:
+            return db.execute(
+                "SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
+                (job_id, owner, time.time()),
+            ).fetchone() is not None
+
+    def release(self, job_id: str, owner: str) -> None:
+        with self._lease_connection() as db:
+            db.execute("DELETE FROM leases WHERE job_id=? AND owner=?", (job_id, owner))

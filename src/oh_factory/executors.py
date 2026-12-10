@@ -25,6 +25,7 @@ from pydantic import SecretStr
 
 from .config import AcpProfile, ApiProfile
 from .errors import StageBlocked
+from .environment import agent_environment
 
 
 @dataclass
@@ -136,10 +137,21 @@ class ApiExecutor:
             api_key=SecretStr(key) if key else None,
             usage_id=f"oh-factory-{self.name}",
         )
-        return get_default_agent(llm=llm, cli_mode=True)
+        agent = get_default_agent(llm=llm, cli_mode=True)
+        from openhands.tools.terminal import TerminalTool
+        for tool in agent.tools:
+            if tool.name == TerminalTool.name:
+                # A shared tmux server can retain an older, credential-bearing environment.
+                tool.params = {**tool.params, "terminal_type": "subprocess"}
+        return agent
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
+        with agent_environment(self.env):
+            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+
+    def _run_stage(self, prompt, workspace, model, on_conversation,
+                   persistence_dir=None) -> StageResult:
         agent = self.build_agent(model)
         factory = self._factory or Conversation
         conversation = factory(agent=agent, workspace=str(workspace),
@@ -186,6 +198,11 @@ class AcpExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
+        with agent_environment(self.env):
+            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+
+    def _run_stage(self, prompt, workspace, model, on_conversation,
+                   persistence_dir=None) -> StageResult:
         agent = self.build_agent(model)
         conversation = None
         try:
