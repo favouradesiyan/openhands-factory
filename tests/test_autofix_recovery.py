@@ -416,3 +416,230 @@ def test_transport_failure_does_not_grant_auth_checkpoint_refresh(autofix, monke
     assert blocked["error_code"] == "SCMFailed" and blocked["reviewed_sha"]
     assert not f.delivery.can_refresh_finding(data, blocked["job_id"])
     assert scm.pushes == scm.creates == 0
+
+
+@pytest.mark.parametrize("linked,retained", [(False, False), (False, True), (True, False)])
+@pytest.mark.parametrize("recover", [False, True])
+def test_abandoned_verifier_charges_only_its_reservation_after_reopen(autofix, linked, retained, recover):
+    f, sandbox, scm, _, base = autofix
+    f.policy.max_verifications = f.policy.max_outstanding = 1
+    if linked:
+        original, number = ready(autofix, discover_one(autofix))
+        (base / "README").write_text("base advanced without changing the defect\n")
+        git(base, "commit", "-am", "docs: advance fixture base")
+    def crash(name):
+        if name == "verifier":
+            raise RuntimeError("worker stopped after durable reservation")
+    sandbox.hook = staticmethod(crash)
+    with pytest.raises(RuntimeError):
+        f.discover()
+    finding, = f.store.findings("demo")
+    fingerprint, sha = finding["fingerprint"], git(base, "rev-parse", "HEAD")
+    reserved = finding["verification_budgets"][sha]["attempts"][0]
+    assert reserved["status"] == "reserved"
+    hunter = finding["hunter_proof"]
+    if retained:
+        # Before this fix only the scan persisted the proven initial hunter identity.
+        finding.pop("hunter_proof")
+        with f.store.db:
+            f.store.db.execute("UPDATE autofix_findings SET data=? WHERE fingerprint=?", (json.dumps(finding), fingerprint))
+    calls = sandbox.calls.count("verifier")
+    sandbox.candidates = []  # Recovery cannot depend on the hunter repeating the signal.
+    if recover:
+        sandbox.hook = None
+    for _ in range(4):
+        autofix = reopen(autofix)
+        f = autofix[0]
+        try:
+            f.discover()
+        except RuntimeError:
+            assert not recover
+    result = f.store.finding(fingerprint)
+    attempts = result["verification_budgets"][sha]["attempts"]
+    assert len(attempts) == 2 and attempts[0]["job"] == reserved["job"]
+    assert result["hunter_proof"] == hunter
+    assert attempts[0]["status"] == "failed" and attempts[0]["error_code"] == "VerificationInterrupted"
+    assert attempts[0]["configured_model"] == reserved["configured_model"]
+    assert attempts[1]["job"] != attempts[0]["job"] and sandbox.calls.count("verifier") == calls + 1
+    if recover:
+        assert result["status"] == "verified" and result["source_sha"] == sha
+        if linked:
+            assert result["issue_number"] == number and scm.writes == 1
+            assert f.c.tick("demo")["status"] == "published"
+        else:
+            assert f.promote(fingerprint)["issue_number"] and scm.writes == 1
+    else:
+        assert attempts[1]["status"] == "failed" and attempts[1]["error_code"] == "VerificationInterrupted"
+        assert not f._can_attempt(result, sha) and scm.pushes == scm.creates == 0
+
+
+def test_live_scan_owner_prevents_interrupted_reservation_recovery(autofix):
+    f, sandbox, _, _, _ = autofix
+    def crash(name):
+        if name == "verifier":
+            raise RuntimeError("worker stopped")
+    sandbox.hook = staticmethod(crash)
+    with pytest.raises(RuntimeError):
+        f.discover()
+    finding, = f.store.findings("demo")
+    assert f.store.claim("autofix:demo:scan", "still-live", 60)
+    assert reopen(autofix)[0].discover() is None
+    assert f.c.store.finding(finding["fingerprint"]) == finding
+    f.c.store.release("autofix:demo:scan", "still-live")
+
+
+def test_settling_historical_reservation_preserves_newer_verified_evidence(autofix):
+    f, sandbox, _, _, base = autofix
+    old = discover_one(autofix)
+    old_sha = old["source_sha"]
+    (base / "README").write_text("newer verified snapshot\n")
+    git(base, "commit", "-am", "docs: advance fixture base")
+    assert f.discover()["attempts"] == 1
+    current = f.store.finding(old["fingerprint"])
+    assert current["status"] == "verified" and current["source_sha"] != old_sha
+    # Retained legacy records can contain an unsettled older reservation.
+    current["verification_budgets"][old_sha]["attempts"][0]["status"] = "reserved"
+    with f.store.db:
+        f.store.db.execute("UPDATE autofix_findings SET data=? WHERE fingerprint=?", (json.dumps(current), current["fingerprint"]))
+    sandbox.candidates = []
+    calls = list(sandbox.calls)
+    f = reopen(autofix)[0]
+    f.discover()
+    saved = f.store.finding(current["fingerprint"])
+    assert saved["verification_budgets"][old_sha]["attempts"][0]["error_code"] == "VerificationInterrupted"
+    for field in ("status", "source_sha", "source_hash", "candidate", "hunter_proof", "evidence", "verification"):
+        assert saved[field] == current[field]
+    assert sandbox.calls.count("verifier") == calls.count("verifier")
+    assert f.promote(saved["fingerprint"])["issue_number"]
+
+
+@pytest.mark.parametrize("failure", ["remote", "requirements", "branch"])
+def test_blocked_legacy_reacquisition_keeps_other_discovery_capacity(autofix, failure):
+    from pathlib import Path
+    from test_autofix import SECOND_CANDIDATE, SECOND_VERIFICATION
+    f, sandbox, scm, _, _ = autofix
+    f.policy.max_outstanding = 3
+    finding, number = ready(autofix, discover_one(autofix))
+    published = f.c.submit("demo", number)
+    assert published["status"] == "published"
+    legacy_proof(f, finding["fingerprint"])
+    if failure == "remote":
+        scm.remote = "f" * 40
+    elif failure == "requirements":
+        scm.issues[number] = replace(scm.issues[number], body="edited requirements")
+    else:
+        git(Path(published["workspace"]), "switch", "-c", "other-owner")
+    old_delivery = f.store.delivery(published["job_id"])
+    old_finding = f.store.finding(finding["fingerprint"])
+    sandbox.candidates, sandbox.verification = [SECOND_CANDIDATE], SECOND_VERIFICATION
+    for _ in range(2):
+        f = reopen(autofix)[0]
+        scan = f.discover()
+        assert scan["status"] == "completed" and not scan.get("pinned")
+    findings = f.store.findings("demo")
+    assert len(findings) == 2 and findings[1]["status"] == "verified"
+    assert f.store.finding(finding["fingerprint"]) == old_finding
+    assert f.store.delivery(published["job_id"]) == old_delivery
+    assert scan["max_new"] == 1  # The blocked issue and unrelated verified finding still occupy slots.
+    assert scm.writes == scm.creates == scm.pushes == 1
+
+
+def test_foreign_legacy_draft_does_not_block_other_linked_refresh(autofix):
+    from test_autofix import SECOND_CANDIDATE, SECOND_VERIFICATION
+    f, sandbox, scm, _, base = autofix
+    f.policy.max_outstanding = 3
+    first, number = ready(autofix, discover_one(autofix))
+    sandbox.candidates, sandbox.verification = [SECOND_CANDIDATE], SECOND_VERIFICATION
+    assert f.discover()["status"] == "completed"
+    second, second_number = ready(autofix, f.store.findings("demo")[1])
+    assert f.c.submit("demo", number)["status"] == "published"
+    legacy_proof(f, first["fingerprint"])
+    scm.remote = "f" * 40
+    (base / "README").write_text("base advanced\n")
+    git(base, "commit", "-am", "docs: advance fixture base")
+    f = reopen(autofix)[0]
+    scan = f.discover()
+    assert scan["status"] == "completed" and scan["refresh"] == [second["fingerprint"]]
+    refreshed = f.store.finding(second["fingerprint"])
+    assert refreshed["status"] == "verified" and refreshed["source_sha"] == git(base, "rev-parse", "HEAD")
+    assert refreshed["issue_number"] == second_number
+    assert scm.writes == 2 and scm.creates == scm.pushes == 1
+
+
+def test_recovery_cannot_settle_reservation_after_losing_scan_lease(autofix, monkeypatch):
+    f, sandbox, _, _, _ = autofix
+    def crash(name):
+        if name == "verifier":
+            raise RuntimeError("worker stopped")
+    sandbox.hook = staticmethod(crash)
+    with pytest.raises(RuntimeError):
+        f.discover()
+    old, = f.store.findings("demo")
+    sandbox.hook = None
+    calls = list(sandbox.calls)
+    save = f.store.save_finding
+    def lose(data, reservation, **kwargs):
+        with f.store.db:
+            f.store.db.execute("UPDATE leases SET owner='other-owner' WHERE job_id=?", (reservation[0],))
+        return save(data, reservation, **kwargs)
+    monkeypatch.setattr(f.store, "save_finding", lose)
+    with pytest.raises(StageBlocked, match="lease ownership lost"):
+        f.discover()
+    assert f.store.finding(old["fingerprint"]) == old and sandbox.calls == calls
+
+
+def test_crash_after_verifier_completion_never_reuses_partial_evidence(autofix, monkeypatch):
+    f, sandbox, _, _, _ = autofix
+    f.policy.max_verifications = 1
+    def crash(*args, **kwargs):
+        raise RuntimeError("worker stopped before replay evidence persisted")
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox, "reproduce", crash)
+        with pytest.raises(RuntimeError):
+            f.discover()
+    old, = f.store.findings("demo")
+    sha = old["source_sha"]
+    job = old["verification_budgets"][sha]["attempts"][0]["job"]
+    review = f.store.stages(job)[0]
+    assert review.status == "completed" and not old.get("evidence")
+    history = f.store.attempt_log(job, "verifier")
+    sandbox.candidates = []
+    for _ in range(2):
+        f = reopen(autofix)[0]
+        f.discover()
+    current = f.store.finding(old["fingerprint"])
+    assert current["status"] == "verified" and sandbox.calls.count("verifier") == 2
+    assert f.store.attempt_log(job, "verifier") == history
+    assert current["evidence"]["evidence_id"] != review.evidence_id
+    assert len(current["verification_budgets"][sha]["attempts"]) == 2
+
+
+def test_interrupted_model_conflict_retry_keeps_only_remaining_runtime_identity_retry(autofix):
+    f, sandbox, scm, _, _ = autofix
+    f.policy.max_verifications = 2
+    configured = f.c.config.profiles["verifier"].model
+    sandbox.models["hunter"] = configured
+    fingerprint, = f.discover()["findings"]
+    hunter = f.store.finding(fingerprint)["hunter_proof"]
+    assert sandbox.calls.count("verifier") == 0
+    def crash(name):
+        if name == "verifier":
+            raise RuntimeError("worker stopped during reserved identity retry")
+    sandbox.hook = staticmethod(crash)
+    sandbox.candidates = []
+    f = reopen(autofix)[0]
+    with pytest.raises(RuntimeError):
+        f.discover()
+    sandbox.hook = None
+    sandbox.models["verifier"] = "independent-runtime-verifier"
+    for _ in range(2):
+        f = reopen(autofix)[0]
+        f.discover()
+    finding = f.store.finding(fingerprint)
+    attempts = finding["verification_budgets"][finding["source_sha"]]["attempts"]
+    assert [a.get("error_code") for a in attempts] == ["ModelConflict", "VerificationInterrupted", None]
+    assert [a["status"] for a in attempts] == ["failed", "failed", "verified"]
+    assert finding["status"] == "verified" and finding["hunter_proof"] == hunter
+    assert finding["evidence"]["model"] == "independent-runtime-verifier"
+    assert f.c.config.profiles["verifier"].model == configured and sandbox.calls.count("verifier") == 2
+    assert scm.writes == 0

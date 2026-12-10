@@ -879,7 +879,7 @@ def test_interrupted_verifier_does_not_get_another_attempt(autofix):
     f.discover()
     assert sandbox.calls.count("verifier") == 1
     finding = f.store.findings("demo")[0]
-    assert finding["status"] == "pending"  # Interrupted evidence cannot admit delivery.
+    assert finding["status"] == "rejected" and finding["error_code"] == "VerificationInterrupted"
     with pytest.raises(StageBlocked):
         f.promote(finding["fingerprint"])
 

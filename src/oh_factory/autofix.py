@@ -24,7 +24,7 @@ from .scm import git
 MARKER = "<!-- oh-factory finding: "
 RETRYABLE_VERIFICATION_ERRORS = ("DiscoveryBudget", "DiscoveryDeadline", "IsolationUnavailable",
                                  "ACPStartupTimeout", *AUTH_ERRORS)
-BOUNDED_VERIFICATION_ERRORS = ("ProbeTimeout", "ModelConflict")
+BOUNDED_VERIFICATION_ERRORS = ("ProbeTimeout", "ModelConflict", "VerificationInterrupted")
 QA_CONTEXT = (
     "Apply OpenHands qa-changes: exercise actual behavior, compare observed and expected results, "
     "reject setup/auth/missing dependency failures and speculative improvements. "
@@ -221,6 +221,29 @@ class AutofixFactory:
             and len(budget["attempts"]) <= budget["limit"]
         )
 
+    def _recover_verifications(self, lease):
+        # A new exclusive scan owner cannot reuse the previous owner's in-flight evidence.
+        scan = self.store.autofix_scan(self.name) or {}
+        for finding in self.store.findings(self.name):
+            interrupted = False
+            for sha, budget in finding.get("verification_budgets", {}).items():
+                for attempt in budget["attempts"]:
+                    if attempt["status"] == "reserved":
+                        attempt.update(status="failed", error_code="VerificationInterrupted")
+                        interrupted = True
+                        proof = scan.get("hunter_proof") or {}
+                        if (not finding.get("hunter_proof") and sha == scan.get("source_sha")
+                                and attempt["input_hash"] == scan.get("source_hash")
+                                and attempt["job"] == f"autofix:{self.name}:{scan.get('id')}:{finding['fingerprint']}:verifier"
+                                and model_proof({"model_proof": proof}, proof.get("conversation_id"))):
+                            finding["hunter_proof"] = proof
+            if interrupted:
+                if not self._complete(finding):
+                    finding.update(status="rejected", error_code="VerificationInterrupted")
+                    finding.pop("evidence", None)
+                    finding.pop("verification", None)
+                self.store.save_finding(finding, (lease.job_id, lease.owner))
+
     def _outstanding(self, current_sha, lease, *, exclude=None, pinned=None):
         outstanding = 0
         refresh = []
@@ -260,10 +283,16 @@ class AutofixFactory:
                 if pinned is not None and not pinned and not self._complete(finding):
                     data = self.store.delivery(finding["delivery_job"])
                     if (data and data.get("draft_url") and data["base_sha"] == finding["source_sha"]
-                            and self._can_attempt(finding, data["base_sha"])
-                            and self.delivery.can_reacquire(issue, data, finding)):
-                        pinned.update(workspace=data["workspace"], sha=data["base_sha"],
-                                      hash=finding["source_hash"], fingerprint=finding["fingerprint"])
+                            and self._can_attempt(finding, data["base_sha"])):
+                        try:
+                            reacquire = self.delivery.can_reacquire(issue, data, finding)
+                        except StageBlocked as exc:
+                            if exc.code == "LeaseLost":
+                                raise
+                            continue
+                        if reacquire:
+                            pinned.update(workspace=data["workspace"], sha=data["base_sha"],
+                                          hash=finding["source_hash"], fingerprint=finding["fingerprint"])
             elif finding.get("promotion_intent") or (
                 finding["source_sha"] == current_sha and self._complete(finding)
             ):
@@ -288,6 +317,7 @@ class AutofixFactory:
                                 global_limit=self.c.config.max_active, project_limit=self.p.max_active):
             return None
         with Lease(self.store, *reservation, self.p.lease_seconds) as lease:
+            self._recover_verifications(lease)
             scan = self.store.autofix_scan(self.name)
             if scan is None or scan["status"] != "running":
                 if scan and time.time() < scan["next_scan"]:
@@ -442,6 +472,11 @@ class AutofixFactory:
             history = finding.setdefault("evidence_history", [])
             if not history or history[-1] != previous:
                 history.append(previous)
+        hunter = finding.get("hunter_proof") if saved_work else scan.get("hunter_proof")
+        if hunter and not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
+            hunter = None
+        if hunter:
+            finding["hunter_proof"] = hunter
         self.store.save_finding(finding, reservation, scan=scan)
 
         updated = {**finding, "candidate": dict(finding["candidate"])}
@@ -450,9 +485,6 @@ class AutofixFactory:
             if new_paths:
                 updated["candidate"]["paths"] = candidate["paths"]
             updated["allowed_paths"] = scan["policy"]["allowed_paths"]
-        hunter = finding.get("hunter_proof") if saved_work else scan.get("hunter_proof")
-        if hunter and not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
-            hunter = None
         updated.update(source_sha=sha, source_hash=scan["source_hash"], inputs=scan["inputs"])
         try:
             if not hunter:
@@ -461,7 +493,8 @@ class AutofixFactory:
             if not linked:
                 self._candidate_paths(updated["candidate"], scan)
             self._verify(scan, updated, lease, attempt, refresh=linked,
-                         retry=bounded and code == "ModelConflict" and same_source)
+                         retry=bounded and same_source and any(a.get("error_code") == "ModelConflict"
+                                                            for a in budget["attempts"][:-1]))
             attempt["status"] = "verified"
             if scan.get("pinned"):
                 data = self.store.delivery(finding["delivery_job"])
