@@ -47,6 +47,7 @@ class Coordinator:
         self.publisher_env = dict(os.environ if env is None else env)
         publisher_vars = {p.token_env for p in config.projects.values() if p.token_env}
         publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
+        publisher_vars |= config.jira_credential_vars
         secrets = {source[k] for source in (os.environ, self.publisher_env)
                    for k in publisher_vars if source.get(k)}
         self.env = {k: v for k, v in self.publisher_env.items()
@@ -57,6 +58,11 @@ class Coordinator:
         self.skip_preflight = skip_preflight
         self.store.capture_environment(os.environ, self.publisher_env, self.agent_env)
 
+
+        jira_values = {self.publisher_env[k] for k in config.jira_credential_vars if self.publisher_env.get(k)}
+        self.jira_env = {k: self.publisher_env[k] for k in config.jira_credential_vars if k in self.publisher_env}
+        self.publisher_env = {k: v for k, v in self.publisher_env.items()
+                              if k not in config.jira_credential_vars and v not in jira_values}
 
         self.scms = {} if scms is None else dict(scms)
 

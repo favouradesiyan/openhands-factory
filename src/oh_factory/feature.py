@@ -23,6 +23,7 @@ class ChildSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     key: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     repo: str
+    project: str | None = None
     issue: int | None = Field(default=None, ge=1)
     title: str = ""
     body: str = ""
@@ -32,6 +33,7 @@ class ChildSpec(BaseModel):
 class FeatureSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project: str
+    jira: dict | None = None
     parent: int | None = Field(default=None, ge=1)
     title: str = ""
     body: str = ""
@@ -101,8 +103,15 @@ class FeatureFactory:
     def _validate(self, data):
         tasks = data["tasks"]
         self._project(data["spec"]["project"])
+        if data["spec"].get("jira"):
+            from .jira import validate_saved_route
+            validate_saved_route(self, data)
         for task in tasks.values():
-            if task.get("identity"):
+            if data["spec"].get("jira"):
+                name, p = task["project"], self._project(task["project"])
+                if task.get("identity") and self.c.issue_identity(name, task["issue"]) != task["identity"]:
+                    raise StageBlocked("Jira mirror identity changed", "SourceMismatch")
+            elif task.get("identity"):
                 name, p, _ = self._reference(task["identity"])
             else:
                 name, p = self._mapped(task["repo"])
@@ -125,13 +134,11 @@ class FeatureFactory:
                 for dep in task["deps"]:
                     if dep in nodes:
                         edges[node].append(nodes[dep])
+                    elif fid == data["feature_id"]:
+                        edges[node].append(self._canonical_reference(dep))
                     else:
-                        try:
-                            edges[node].append(self._canonical_reference(dep))
-                        except StageBlocked:
-                            if fid == data["feature_id"]:
-                                raise
-                            edges[node].append(dep)
+                        # Persisted imports already store canonical external references.
+                        edges[node].append(dep)
                 if fid == data["feature_id"]:
                     roots.append(node)
         visiting, visited = set(), set()
@@ -149,16 +156,18 @@ class FeatureFactory:
         for node in roots:
             visit(node)
 
-    def import_spec(self, feature_id, raw):
+    def import_spec(self, feature_id, raw, *, jira=False):
         if not feature_id or len(feature_id) > 200:
             raise ConfigError("feature id must contain 1 to 200 characters")
         try:
             spec = FeatureSpec.model_validate(raw).model_dump()
         except ValidationError as exc:
             raise ConfigError(f"invalid feature spec: {exc}") from exc
-        existing = self.store.feature(feature_id)
+        if not jira and (spec["jira"] is not None or any(t["project"] is not None for t in spec["tasks"])):
+            raise ConfigError("Jira provenance and mapped project require Jira intake")
+        existing = None if jira else self.store.feature(feature_id)
         if existing:
-            if existing["spec"] != spec:
+            if FeatureSpec.model_validate(existing["spec"]).model_dump() != spec:
                 raise ConfigError("feature id already has a different immutable spec")
             return existing
         data = {"feature_id": feature_id, "spec": spec, "tasks": {}, "status": "pending"}
@@ -172,17 +181,23 @@ class FeatureFactory:
                 key = f"{child['key']}:{index}" if duplicate_keys else child["key"]
                 data["tasks"][key] = task
                 try:
-                    name, p = self._mapped(child["repo"])
+                    if jira:
+                        name = child["project"]
+                        p = self._project(name)
+                    else:
+                        name, p = self._mapped(child["repo"])
                     task.update(project=name, base=p.base_branch)
                     if child["issue"]:
                         task["identity"] = self.c.issue_identity(name, child["issue"])
                         issue = self.c.scm(name).get_issue(child["issue"])
                         task["snapshot"] = issue_snapshot(issue)
-                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(issue.body)]
+                        if not jira:
+                            task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(issue.body)]
                     else:
                         if not child["title"].strip() or not child["body"].strip():
                             raise StageBlocked("new tasks require a title and acceptance criteria body", "InvalidSpec")
-                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(child["body"])]
+                        if not jira:
+                            task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(child["body"])]
                 except StageBlocked as exc:
                     # Enroll every resolvable child even when a sibling is invalid.
                     invalid = invalid or exc
@@ -200,11 +215,12 @@ class FeatureFactory:
                 parent = self.c.scm(spec["project"]).get_issue(spec["parent"])
                 data["parent"] = parent.number
                 data["parent_snapshot"] = issue_snapshot(parent)
-            self.store.save_feature(feature_id, data)
+            if not jira:
+                self.store.save_feature(feature_id, data)
         except StageBlocked as exc:
             data.update(status="blocked", error_code=exc.code, error=str(exc))
             # Conflicting membership must not overwrite another graph's admission.
-            if exc.code == "FeatureConflict":
+            if jira or exc.code == "FeatureConflict":
                 raise
             self.store.save_feature(feature_id, data)
         return data
@@ -224,41 +240,117 @@ class FeatureFactory:
         if not parent.open or p.feature.approval_label not in parent.labels:
             raise StageBlocked("parent approval label is required", "ApprovalRequired")
 
-    def _create(self, data, key, project, title, body):
-        if not self._project(project).feature.tracker_writes:
+    def _mirror_details(self, data, key):
+        spec = data["spec"]
+        if key is None:
+            return spec["project"], spec["title"], spec["body"]
+        task = data["tasks"][key]
+        body = task["body"] + "\n\nFeature: " + data["feature_id"]
+        body += "\nDependencies (manifest): " + ", ".join(task["deps"])
+        return task["project"], task["title"], body
+
+    def _mirror_policy(self, data, project):
+        if data["status"] == "blocked" and data.get("error_code") not in {
+            "MirrorCreateRejected", "MirrorCreateUncertain",
+        }:
+            raise StageBlocked(data["error"], data["error_code"])
+        self._validate(data)
+        p = self._project(project)
+        if not p.feature.tracker_writes:
             raise StageBlocked(f"tracker writes disabled for {project}", "TrackerWritesDisabled")
-        token = hashlib.sha256(json.dumps([data["feature_id"], key]).encode()).hexdigest()
+        return p
+
+    def _mirror(self, data, key, lease=None, *, confirmed=None):
+        fid = data["feature_id"]
+        slot = key or ""
+        saved = self.store.feature(fid)
+        project, title, body = self._mirror_details(saved, key)
+        if key is None and (not title.strip() or not body.strip()):
+            raise StageBlocked("new parent requires title and approved spec body", "InvalidSpec")
+        p = self._mirror_policy(saved, project)
+        target = self.c.issue_identity(project, 1)
+        attempt_target = json.dumps([project, target, p.base_branch])
+        attempt = self.store.pending_mirror(fid, slot)
+        if (attempt and attempt["target"] != attempt_target) or (confirmed and (
+            not attempt or attempt["token"] != confirmed[0]
+        )):
+            raise StageBlocked("mirror attempt or configured destination changed", "SourceMismatch")
+        if lease:
+            lease.check()
+        token = hashlib.sha256(json.dumps([fid, key]).encode()).hexdigest()
         marker = f"<!-- oh-factory feature-task: {token} -->"
         scm = self.c.scm(project)
         found = scm.find_issue(marker)
         expected_body = body + "\n\n" + marker
         if found and (found.title != title or found.body != expected_body):
             raise StageBlocked("marked tracker object changed before reconciliation", "RequirementsChanged")
-        return found if found else scm.create_issue(title, expected_body)
+        self._mirror_policy(self.store.feature(fid), project)
+        if lease:
+            lease.check()
+        attempt_token = attempt["token"] if attempt else None
+        if not found:
+            if confirmed:
+                with self.store.db:
+                    self.store.finish_mirror(attempt_token, "confirmed-unsent", confirmed[1])
+                return
+            if attempt:
+                raise StageBlocked("mirror create is uncertain; reconcile its exact marker or token",
+                                   "MirrorCreateUncertain")
+            # GitLab creation keeps the existing delivery contract pending #27.
+            if p.scm == "github":
+                attempt_token = self.store.start_mirror(fid, slot, attempt_target)
+            if lease:
+                lease.check()
+            try:
+                found = scm.create_issue(title, expected_body)
+            except StageBlocked as exc:
+                if attempt_token and exc.code == "MirrorCreateRejected":
+                    with self.store.db:
+                        self.store.finish_mirror(attempt_token, "rejected", "HTTP 422")
+                elif attempt_token and exc.code != "MirrorCreateUncertain":
+                    raise StageBlocked("GitHub mirror create outcome is uncertain",
+                                       "MirrorCreateUncertain") from None
+                raise
+        if lease:
+            lease.check()
+        if key is None:
+            data.update(parent=found.number, parent_snapshot=issue_snapshot(found))
+        else:
+            data["tasks"][key].update(issue=found.number, identity=self.c.issue_identity(project, found.number),
+                                     snapshot=issue_snapshot(found))
+        self.store.save_feature(fid, data, lease=lease,
+                                mirror=(attempt_token, "bound") if attempt_token else None)
 
     def _materialize(self, data, lease):
-        spec = data["spec"]
-        if not data.get("parent") and self._project(spec["project"]).feature.approval == "parent-label":
-            if not spec["title"].strip() or not spec["body"].strip():
-                raise StageBlocked("new parent requires title and approved spec body", "InvalidSpec")
+        fid = data["feature_id"]
+        with self.store.feature_guard(fid):
             lease.check()
-            parent = self._create(data, None, spec["project"], spec["title"], spec["body"])
-            lease.check()
-            data.update(parent=parent.number, parent_snapshot=issue_snapshot(parent))
-            self.store.save_feature(data["feature_id"], data)
-        # Create children before approval, but without ready labels. Persist the
-        # membership before any child can be admitted by ordinary delivery.
-        for key, task in data["tasks"].items():
-            if task.get("identity"):
-                continue
-            lease.check()
-            body = task["body"] + "\n\nFeature: " + data["feature_id"]
-            body += "\nDependencies (manifest): " + ", ".join(task["deps"])
-            issue = self._create(data, key, task["project"], task["title"], body)
-            lease.check()
-            task.update(issue=issue.number, identity=self.c.issue_identity(task["project"], issue.number),
-                        snapshot=issue_snapshot(issue))
-            self.store.save_feature(data["feature_id"], data)
+            saved = self.store.feature(fid)
+            data.clear()
+            data.update(saved)
+            spec = data["spec"]
+            if not data.get("parent") and self._project(spec["project"]).feature.approval == "parent-label":
+                self._mirror(data, None, lease)
+            # Mirrors carry no ready labels. A bound child still needs normal admission.
+            for key, task in data["tasks"].items():
+                if not task.get("identity"):
+                    self._mirror(data, key, lease)
+
+    def reconcile_mirror(self, feature_id, task, token, *, confirmed_unsent):
+        if not confirmed_unsent.strip() or len(confirmed_unsent) > 200:
+            raise ConfigError("supply an incident reference confirming the request was never sent")
+        owner = uuid.uuid4().hex
+        lease_id = f"feature:{feature_id}:scheduler"
+        with self.store.feature_guard(feature_id):
+            data = self.store.feature(feature_id)
+            key = None if task == "@parent" else task
+            if not data or (key is not None and key not in data["tasks"]):
+                raise ConfigError("unknown feature or task")
+            if not self.store.claim(lease_id, owner, self._project(data["spec"]["project"]).lease_seconds):
+                raise StageBlocked("wait for the active feature scheduler to drain", "LeaseActive")
+            with Lease(self.store, lease_id, owner, self._project(data["spec"]["project"]).lease_seconds) as lease:
+                self._mirror(data, key, lease, confirmed=(token, confirmed_unsent))
+        return self.store.feature(feature_id)
 
     def _check_requirements(self, task, issue):
         if task.get("snapshot") != issue_snapshot(issue):
@@ -272,7 +364,11 @@ class FeatureFactory:
         member = self.store.feature_member(ref)
         if member:
             feature_id, key = member
-            self._check_requirements(self.store.feature(feature_id)["tasks"][key], issue)
+            owner = self.store.feature(feature_id)
+            if owner["status"] == "blocked":
+                raise StageBlocked(owner["error"], owner["error_code"])
+            self._validate(owner)
+            self._check_requirements(owner["tasks"][key], issue)
         branch = f"{p.branch_prefix}issue-{number}"
         draft = scm.find_draft(branch)
         if not merged_delivery(draft, p.repo, p.base_branch, branch, issue):
@@ -291,27 +387,36 @@ class FeatureFactory:
                 raise StageBlocked("delivery lacks validated exact-head review and checks",
                                    "ReviewEvidenceMissing")
             expected = review.input_sha
+        if member:
+            self.require_unblocked(member[0])
         return merged_delivery(draft, p.repo, p.base_branch, branch, issue, expected)
 
-    def admit(self, feature_id, key, issue):
+    def prerequisite_refs(self, data, key):
+        return [(dep, data["tasks"][dep].get("identity") if dep in data["tasks"] else dep)
+                for dep in data["tasks"][key]["deps"]]
+
+    def require_unblocked(self, feature_id):
         data = self.store.feature(feature_id)
         if data["status"] == "blocked":
             raise StageBlocked(data["error"], data["error_code"])
+        return data
+
+    def admit(self, feature_id, key, issue):
+        data = self.require_unblocked(feature_id)
         self._validate(data)
         self._approval(data)
         task = data["tasks"][key]
         self._check_requirements(task, issue)
-        for dep in task["deps"]:
-            ref = data["tasks"][dep].get("identity") if dep in data["tasks"] else dep
+        for dep, ref in self.prerequisite_refs(data, key):
             if not ref or not self._merged(ref):
                 raise StageBlocked(f"prerequisite has not merged into configured base: {dep}", "DependencyPending")
-        return data
+        return self.require_unblocked(feature_id)
 
     def tick(self, feature_id):
         data = self.store.feature(feature_id)
         if data is None:
             raise ConfigError(f"unknown feature {feature_id!r}")
-        if data["status"] == "blocked" and data.get("error_code") != "MRNotReady":
+        if data["status"] == "blocked" and data.get("error_code") not in {"MRNotReady", "MirrorCreateRejected", "MirrorCreateUncertain"}:
             return data
         try:
             p = self._project(data["spec"]["project"])
@@ -325,12 +430,12 @@ class FeatureFactory:
         with Lease(self.store, lease_id, owner, p.lease_seconds) as lease:
             data = self.store.feature(feature_id)
             if data["status"] == "blocked":
-                if data.get("error_code") != "MRNotReady":
+                if data.get("error_code") not in {"MRNotReady", "MirrorCreateRejected", "MirrorCreateUncertain"}:
                     return data
                 # Older schedulers persisted temporary MR preparation as terminal.
                 data.update(status="waiting", error=None, error_code=None)
                 lease.check()
-                self.store.save_feature(feature_id, data)
+                self.store.save_feature(feature_id, data, lease=lease)
             try:
                 self._validate(data)
                 self._materialize(data, lease)
@@ -386,12 +491,15 @@ class FeatureFactory:
                             # Persist rotation before dispatch so recurring polls stay fair after a restart.
                             data["last_dispatched"] = key
                             lease.check()
-                            self.store.save_feature(feature_id, data)
-                            futures.append((task, pool.submit(
-                                _run_child, self.c.config, self.store.path, task["project"], task["issue"],
-                                self.c.publisher_env, self.c.executor_factory, self.c.scms,
-                                self.c.skip_preflight, reservation,
-                            )))
+                            self.store.save_feature(feature_id, data, lease=lease)
+                            with self.store.feature_guard(feature_id):
+                                Delivery(self.c, task["project"])._intake(task["issue"])
+                                lease.check()
+                                futures.append((task, pool.submit(
+                                    _run_child, self.c.config, self.store.path, task["project"], task["issue"],
+                                    self.c.publisher_env, self.c.executor_factory, self.c.scms,
+                                    self.c.skip_preflight, reservation,
+                                )))
                         for task, future in futures:
                             try:
                                 result = future.result()
@@ -405,8 +513,13 @@ class FeatureFactory:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
                 data["status"] = "completed" if all(t["status"] == "merged" for t in data["tasks"].values()) else "waiting"
             except StageBlocked as exc:
-                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled", "MRNotReady") else "blocked",
+                # Jira source blocks are projected separately from scheduler progress.
+                source = data["spec"].get("jira")
+                row = self.store.jira_source(source["site"], source["root_id"]) if source else None
+                if row and row["block_code"]:
+                    return self.store.feature(feature_id)
+                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled", "MRNotReady", "JiraSiteDisabled", "HierarchyIncomplete") else "blocked",
                             error_code=exc.code, error=str(exc))
             lease.check()
-            self.store.save_feature(feature_id, data)
-        return data
+            self.store.save_feature(feature_id, data, lease=lease)
+        return self.store.feature(feature_id)
