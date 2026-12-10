@@ -201,6 +201,17 @@ class StateStore:
     def job(self, job_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
 
+    def job_sequence(self, job_id: str) -> int | None:
+        row = self.db.execute("SELECT rowid FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        return row[0] if row else None
+
+    def completed_hunters(self, project, conversation_id):
+        return self.db.execute(
+            "SELECT stages.* FROM stages JOIN jobs USING(job_id) WHERE jobs.project=?"
+            " AND stages.stage='hunter' AND stages.status='completed' AND stages.conversation_id=?",
+            (project, conversation_id),
+        ).fetchall()
+
     def stages(self, job_id: str) -> list[StageRow]:
         rows = self.db.execute(
             "SELECT * FROM stages WHERE job_id=? ORDER BY seq", (job_id,)
@@ -318,9 +329,10 @@ class StateStore:
         data.setdefault("created_at", now)
         data["updated_at"] = now
         with self.db:
+            if data.get("issue_identity") or owner is not None or restart_owner is not None:
+                self.db.execute("BEGIN IMMEDIATE")
             if issue_identity := data.get("issue_identity"):
                 from .errors import StageBlocked
-                self.db.execute("BEGIN IMMEDIATE")
                 finding = self.finding_for_issue(issue_identity)
                 fingerprint = finding["fingerprint"] if finding else None
                 if fingerprint != data.get("autofix_fingerprint"):
@@ -480,6 +492,11 @@ class StateStore:
                 elif (saved.get("issue_identity") and data["candidate"]["paths"] != candidate["paths"]):
                     from .autofix import AutofixFactory, allowed_path
                     replays = data.get("evidence", {}).get("replays", {})
+                    claim = data.get("hunter_claim", {})
+                    scripts = AutofixFactory._replay_scripts(
+                        data["candidate"], claim.get("candidate", data["candidate"]),
+                        data.get("verification", {}).get("reproducer"),
+                    )
                     paths = data["candidate"]["paths"]
                     verified = {r.get("observed_path") for r in replays.values()}
                     retained = {p for p in saved["candidate"]["paths"] if p in data["inputs"]}
@@ -487,8 +504,7 @@ class StateStore:
                             or not set(paths) <= verified | retained
                             or any(not allowed_path(p, saved["allowed_paths"]) for p in paths)
                             or not all(AutofixFactory._valid_replay(replays.get(role, {}), role, script, data)
-                                       for role, script in (("hunter", data["candidate"]["reproducer"]),
-                                                            ("verifier", data.get("verification", {}).get("reproducer"))))):
+                                       for role, script in scripts.items())):
                         raise StageBlocked("linked path refresh lacks verified scope", "FindingConflict")
                     candidate["paths"] = paths
                 if (any(saved[k] != data[k] for k in ("project", "repo", "base"))

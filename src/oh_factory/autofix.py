@@ -219,7 +219,8 @@ class AutofixFactory:
         budget = self._budget(finding, sha)
         return not budget or not budget["attempts"] or (
             budget["attempts"][-1]["status"] != "reserved"
-            and len(budget["attempts"]) <= budget["limit"]
+            and not budget.get("recovery_error")
+            and len(budget["attempts"]) + budget.get("retained_charges", 0) <= budget["limit"]
         )
 
     def _verification_error(self, finding, sha):
@@ -237,29 +238,108 @@ class AutofixFactory:
                 return last
         return None
 
+    def _retained_retry_input(self, finding, sha, attempt, scan):
+        fingerprint = finding["fingerprint"]
+        if (attempt["job"] != f"autofix:{self.name}:{scan.get('id')}:{fingerprint}:verifier"
+                or sha != scan.get("source_sha") or attempt["input_hash"] != scan.get("source_hash")
+                or finding["repo"] != scan.get("repo") or finding["base"] != scan.get("base")):
+            return None
+        work = scan.get("refresh", []) + scan.get("saved_retries", []) + (scan.get("candidates") or [])
+        index = scan["index"] - 1
+        if not 0 <= index < len(work):
+            return None
+        item = work[index]
+        candidate = dict(finding["candidate"])
+        scope = finding["allowed_paths"]
+        hunter = finding.get("hunter_proof")
+        claim = finding.get("hunter_claim", {"candidate": candidate.copy(), "source_sha": finding["source_sha"]})
+        if isinstance(item, dict):
+            try:
+                submitted = Candidate.model_validate(item).model_dump()
+                signal = self._fingerprint(submitted, scan["repo"], scan["base"])
+            except (StageBlocked, ValidationError):
+                return None
+            if signal not in [fingerprint, *finding.get("signals", [])]:
+                return None
+            hunter = scan.get("hunter_proof")
+            if not hunter or not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
+                return None
+            claim = {"candidate": submitted, "source_sha": sha}
+            candidate["actual"] = submitted["actual"]
+            if finding["status"] in ("pending", "rejected"):
+                candidate["paths"] = submitted["paths"]
+            scope = scan["policy"]["allowed_paths"]
+        else:
+            if item != fingerprint:
+                return None
+            target_job = attempt["job"] + ":hunter"
+            rows = self.store.stages(target_job)
+            if rows and rows[0].status == "completed":
+                row = rows[0]
+                if row.input_sha != attempt["input_hash"]:
+                    return None
+                hunter = self._recorded_hunter_proof(target_job, row.conversation_id)
+                try:
+                    submitted = self._targeted_claim(json.loads(row.output), scan, finding,
+                                                     linked=fingerprint in scan.get("refresh", []))
+                except (StageBlocked, ValueError, ValidationError):
+                    return None
+                if not hunter or not submitted:
+                    return None
+                claim = {"candidate": submitted, "source_sha": sha}
+                candidate["actual"] = submitted["actual"]
+        return dict(candidate=attempt.get("candidate", candidate), allowed_paths=attempt.get("allowed_paths", scope),
+                    hunter_proof=hunter, hunter_claim=claim if hunter else None)
+
+    def _retained_charges(self, finding, sha, attempts):
+        first = next((a for a in attempts if a.get("error_code") in BOUNDED_VERIFICATION_ERRORS), None)
+        if not first:
+            return 0
+        anchor = self.store.job_sequence(first["job"] + ":hunter") or self.store.job_sequence(first["job"])
+        jobs = {a["job"] for a in attempts}
+        charged = set()
+        for record in finding.get("verification_history", []):
+            job = record["job"]
+            if record["source_sha"] != sha or job in jobs:
+                continue
+            sequence = self.store.job_sequence(job)
+            # Without an ordering anchor, conservatively count retained dispatches on this SHA.
+            if sequence and (not anchor or sequence > anchor):
+                if any(stage.attempts for stage in self.store.stages(job)):
+                    charged.add(job)
+        return len(charged)
+
     def _recover_verifications(self, lease):
         # A new exclusive scan owner cannot reuse the previous owner's in-flight evidence.
         scan = self.store.autofix_scan(self.name) or {}
         for finding in self.store.findings(self.name):
-            interrupted = False
+            changed = False
             active = False
             for sha, budget in finding.get("verification_budgets", {}).items():
                 for attempt in budget["attempts"]:
                     if attempt["status"] == "reserved":
+                        if "candidate" not in attempt or "hunter_claim" not in attempt:
+                            recovered = self._retained_retry_input(finding, sha, attempt, scan)
+                            if recovered:
+                                attempt.update(recovered)
+                                if not finding.get("hunter_proof") and recovered["hunter_proof"]:
+                                    finding.update(hunter_proof=recovered["hunter_proof"],
+                                                   hunter_claim=recovered["hunter_claim"])
+                            else:
+                                budget["recovery_error"] = (
+                                    "Retained verifier inputs cannot be attributed. Restore a matching SQLite backup "
+                                    "with the owning scan and reservation or verify on a new source SHA."
+                                )
                         attempt.update(status="failed", error_code="VerificationInterrupted")
-                        interrupted = True
+                        changed = True
                         same_snapshot = sha == finding["source_sha"] and attempt["input_hash"] == finding["source_hash"]
                         active |= same_snapshot
-                        proof = scan.get("hunter_proof") or {}
-                        if (same_snapshot and "candidate" not in attempt and not finding.get("hunter_proof")
-                                and not finding.get("issue_number") and sha == scan.get("source_sha")
-                                and attempt["input_hash"] == scan.get("source_hash")
-                                and attempt["job"] == f"autofix:{self.name}:{scan.get('id')}:{finding['fingerprint']}:verifier"
-                                and finding["fingerprint"] not in scan.get("saved_retries", [])
-                                and finding["candidate"] in (scan.get("candidates") or [])
-                                and model_proof({"model_proof": proof}, proof.get("conversation_id"))):
-                            finding["hunter_proof"] = proof
-            if interrupted:
+                if "retained_charges" not in budget:
+                    charges = self._retained_charges(finding, sha, budget["attempts"])
+                    if charges:
+                        budget["retained_charges"] = charges
+                        changed = True
+            if changed:
                 # A closed issue can still carry a completed generation of evidence.
                 if active and not self._complete({**finding, "status": "verified"}):
                     status = "status_before_close" if finding["status"] == "resolved" else "status"
@@ -359,11 +439,14 @@ class AutofixFactory:
                     return scan
                 if not (self.policy.max_outstanding and self.policy.max_candidates and self.policy.max_verifications):
                     return {"status": "backpressure"}
+                previous = scan or {}
                 now = time.time()
                 scan = {"id": uuid.uuid4().hex, "status": "running", "deadline": now + self.policy.deadline_seconds,
                         "next_scan": now + self.policy.min_interval, "policy": self.policy.model_dump(),
                         "max_new": None,
                         "candidates": None, "hunter_started": False, "attempts": 0, "index": 0, "findings": []}
+                if previous.get("pinned"):
+                    scan["yield_pinned"] = True
                 self.store.save_scan(self.name, scan, reservation)
             try:
                 self._check(lease, scan)
@@ -374,7 +457,10 @@ class AutofixFactory:
                         pinned = {}
                         outstanding, refresh = self._outstanding(self.scm.remote_head(self.p.base_branch), lease,
                                                                  pinned=pinned)
-                        scan["max_new"] = 0 if pinned else max(0, self.policy.max_outstanding - outstanding)
+                        available = max(0, self.policy.max_outstanding - outstanding)
+                        if scan.get("yield_pinned") and available:
+                            pinned = {}
+                        scan["max_new"] = 0 if pinned else available
                         scan["refresh"] = ([pinned["fingerprint"]] if pinned
                                            else refresh[:self.policy.max_verifications])
                         scan["pinned"] = pinned
@@ -501,15 +587,17 @@ class AutofixFactory:
             if new_paths:
                 effective["paths"] = candidate["paths"]
             scope = scan["policy"]["allowed_paths"]
-        provenance = finding if saved_work else scan
-        hunter = (retry_input or provenance).get("hunter_proof")
+        provenance = retry_input or (finding if saved_work else scan)
+        hunter = provenance.get("hunter_proof")
+        claim = (provenance.get("hunter_claim") or
+                 {"candidate": candidate, "source_sha": finding["source_sha"] if saved_work else sha})
         if hunter and not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
             hunter = None
         attempt = {"job": job, "source_sha": sha, "input_hash": scan["source_hash"],
                    "phase": "verifier", "status": "reserved", "profile": assignment.profile,
                    "configured_model": assignment.model or self.c.config.profiles[assignment.profile].model,
                    "candidate": dict(effective), "allowed_paths": scope,
-                   "hunter_proof": hunter}
+                   "hunter_proof": hunter, "hunter_claim": claim if hunter else None}
         # The reservation is durable even if the worker exits before reporting an outcome.
         budgets = finding.setdefault("verification_budgets", {})
         budget = budgets.setdefault(sha, {"limit": self.policy.max_verifications, "attempts": []})
@@ -523,17 +611,19 @@ class AutofixFactory:
             if not history or history[-1] != previous:
                 history.append(previous)
         if hunter and not finding.get("hunter_proof"):
-            finding["hunter_proof"] = hunter
+            finding.update(hunter_proof=hunter, hunter_claim=claim)
         self.store.save_finding(finding, reservation, scan=scan)
 
         updated = {**finding, "candidate": effective, "allowed_paths": scope,
                    "source_sha": sha, "source_hash": scan["source_hash"], "inputs": scan["inputs"]}
         try:
             if not hunter:
-                hunter = self._reacquire_hunter(scan, updated, lease, job, linked=linked)
-                attempt["hunter_proof"] = hunter
+                hunter, submitted = self._reacquire_hunter(scan, updated, lease, job, linked=linked)
+                claim = {"candidate": submitted, "source_sha": sha}
+                effective["actual"] = submitted["actual"]
+                attempt.update(hunter_proof=hunter, hunter_claim=claim, candidate=dict(effective))
                 self.store.save_finding(finding, reservation)
-            updated["hunter_proof"] = hunter
+            updated.update(hunter_proof=hunter, hunter_claim=claim)
             if not linked:
                 self._candidate_paths(updated["candidate"], scan)
             self._verify(scan, updated, lease, attempt, refresh=linked,
@@ -556,7 +646,7 @@ class AutofixFactory:
             finding.update(status="rejected", error_code=code,
                            source_sha=sha, source_hash=scan["source_hash"], inputs=scan["inputs"])
             if hunter:
-                finding["hunter_proof"] = hunter
+                finding.update(hunter_proof=hunter, hunter_claim=claim)
             if not linked and not bounded:
                 finding["candidate"] = updated["candidate"]
                 finding["allowed_paths"] = updated["allowed_paths"]
@@ -575,17 +665,23 @@ class AutofixFactory:
                   + json.dumps(Candidate.model_json_schema()) + "\nOriginal claim (untrusted):\n"
                   + json.dumps(candidate))
         row, proof = self._role(scan, "hunter", prompt, lease, f"{job}:hunter")
-        claims = json.loads(row.output)
+        claim = self._targeted_claim(json.loads(row.output), scan, finding, linked=linked)
+        if claim:
+            return proof, claim
+        raise StageBlocked("hunter could not renew the original claim", "NotReproduced")
+
+    def _targeted_claim(self, claims, scan, finding, *, linked):
+        candidate = finding["candidate"]
         if isinstance(claims, list):
-            for raw in claims[:self.policy.max_candidates]:
+            for raw in claims[:scan["policy"]["max_candidates"]]:
                 claim = Candidate.model_validate(raw).model_dump()
                 if (claim["expected"] == candidate["expected"]
                         and probe_call(claim["reproducer"]) == probe_call(candidate["reproducer"])
                         and (linked or claim["actual"] == candidate["actual"])):
                     self._candidate_paths(claim, scan)
                     if all(allowed_path(path, finding["allowed_paths"]) for path in claim["paths"]):
-                        return proof
-        raise StageBlocked("hunter could not renew the original claim", "NotReproduced")
+                        return claim
+        return None
 
     def _candidate_paths(self, candidate, scan):
         if any(not allowed_path(p, self.policy.allowed_paths) or scan["inputs"].get(p, [None])[0] not in ("100644", "100755")
@@ -663,8 +759,10 @@ class AutofixFactory:
         records += reversed([{"replays": attempt.get("replays", {})}
                              for attempt in self._budget(peer, sha).get("attempts", [])])
         for record in records:
-            evidence = record.get("replays", {}).get("hunter", {})
+            replays = record.get("replays", {})
+            evidence = replays.get("saved_call", replays.get("hunter", {}))
             if (evidence.get("source_sha") == sha and evidence.get("input_hash") == input_hash
+                    and evidence.get("harness_sha") == hashlib.sha256(peer["candidate"]["reproducer"].encode()).hexdigest()
                     and evidence.get("identity") and not evidence["stderr"].strip()):
                 return evidence["identity"]
         identity = self._dedup_identity(scan, sandbox, peer["candidate"]["reproducer"],
@@ -692,31 +790,40 @@ class AutofixFactory:
         if not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
             raise StageBlocked("finding lacks the original hunter model", "ModelConflict")
         candidate = finding["candidate"]
+        claim = finding["hunter_claim"]
+        submitted = claim["candidate"]
+        stale_actual = refresh and claim["source_sha"] != scan["source_sha"]
         prompt = (QA_CONTEXT + PROBE_CONTEXT + "\nIndependently execute the reported function and arguments. "
                   "Check the claimed expected result against requirements. Reject if it is incorrect. "
-                  + ("Report the current actual stdout even if it changed since discovery. " if refresh else "")
+                  + ("Report the current actual stdout even if it changed since discovery. " if stale_actual else "")
                   + "Return only JSON with schema:\n"
                   + json.dumps(Verification.model_json_schema()) + "\nCandidate (untrusted):\n"
-                  + json.dumps(candidate))
+                  + json.dumps(submitted))
         row, verifier = self._role(scan, "verifier", prompt, lease, attempt["job"], hunter,
                                    retry=retry, attempt=attempt)
         verification = Verification.model_validate_json(row.output)
         if (not verification.reproduced or verification.expected_stdout != candidate["expected"]
                 or verification.actual_stdout == verification.expected_stdout
-                or (not refresh and verification.actual_stdout != candidate["actual"])):
+                or (not stale_actual and verification.actual_stdout != submitted["actual"])):
             raise StageBlocked("verifier did not reproduce a functional mismatch", "NotReproduced")
         sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
         paths = self._matching_paths(finding, scan) if refresh else candidate["paths"]
-        script = candidate["reproducer"]
-        probe_call(verification.reproducer)
+        scripts = self._replay_scripts(candidate, submitted, verification.reproducer)
+        for harness in scripts.values():
+            probe_call(harness)
         replays = attempt["replays"] = {}
-        for role, harness in (("hunter", script), ("verifier", verification.reproducer)):
+        by_script = {}
+        for role, harness in scripts.items():
             attempt["phase"] = f"{role}_replay"
             # The outer deadline can interrupt a command without returning an SDK result.
             try:
                 with deadline_at(scan["deadline"]):
-                    evidence = (dict(replays["hunter"]) if role == "verifier" and harness == script
-                                else sandbox.reproduce(harness, paths))
+                    if harness not in by_script:
+                        replay_paths = paths
+                        if role == "hunter" and not stale_actual:
+                            replay_paths = [path for path in paths if path in submitted["paths"]]
+                        by_script[harness] = sandbox.reproduce(harness, replay_paths)
+                    evidence = dict(by_script[harness])
                     evidence.update(role=role, source_sha=scan["source_sha"], input_hash=scan["source_hash"])
                     replays[role] = evidence
                     self._check(lease, scan)
@@ -736,7 +843,8 @@ class AutofixFactory:
         evidence = {**replays["hunter"], "replays": replays, "expected_stdout": verification.expected_stdout,
                     "probe_key": self._probe_key(candidate), "model": row.model,
                     "hunter_model": hunter["model"], "conversation_id": row.conversation_id,
-                    "evidence_id": row.evidence_id, "verifier_proof": verifier, "hunter_proof": hunter}
+                    "evidence_id": row.evidence_id, "verifier_proof": verifier, "hunter_proof": hunter,
+                    "hunter_claim": claim}
         finding.update(status="verified", verification=verification.model_dump(), evidence=evidence)
         finding.pop("error_code", None)
         if not self._complete(finding):
@@ -830,10 +938,18 @@ class AutofixFactory:
         hunter = model_proof({"model_proof": evidence.get("hunter_proof")},
                              (evidence.get("hunter_proof") or {}).get("conversation_id"))
         verifier = model_proof({"model_proof": evidence.get("verifier_proof")}, evidence.get("conversation_id"))
-        scripts = {"hunter": candidate["reproducer"], "verifier": verification.get("reproducer")}
+        claim = evidence.get("hunter_claim")
+        submitted = claim["candidate"] if claim else candidate
+        scripts = self._replay_scripts(candidate, submitted, verification.get("reproducer"))
         replays = evidence.get("replays", {})
         if (finding["status"] != "verified" or not hunter or not verifier
                 or hunter != finding.get("hunter_proof")
+                or (claim and (claim != finding.get("hunter_claim")
+                               or submitted["expected"] != candidate["expected"]
+                               or (claim["source_sha"] != finding["source_sha"] and not finding.get("issue_number"))
+                               or (claim["source_sha"] == finding["source_sha"]
+                                   and (submitted["actual"] != candidate["actual"]
+                                        or replays.get("hunter", {}).get("observed_path") not in submitted["paths"]))))
                 or hunter["model"] != evidence.get("hunter_model") or verifier["model"] != evidence.get("model")
                 or hunter["model"].rsplit("/", 1)[-1].lower() == verifier["model"].rsplit("/", 1)[-1].lower()
                 or hunter["conversation_id"] == verifier["conversation_id"]
@@ -849,10 +965,43 @@ class AutofixFactory:
                 or evidence.get("observed_path") != replays.get("hunter", {}).get("observed_path")
                 or any(not self._valid_replay(replays.get(role, {}), role, script, finding)
                        for role, script in scripts.items())
-                or (scripts["hunter"] != scripts["verifier"] and (
+                or (len(set(scripts.values())) > 1 and (
                     not replays["hunter"]["identity"]["supported"]
-                    or replays["hunter"]["identity"] != replays["verifier"]["identity"]))):
-            raise StageBlocked("finding lacks independent reproduction evidence", "VerificationRequired")
+                    or any(replays[role]["identity"] != replays["hunter"]["identity"] for role in scripts)))
+                or (not claim and not self._retained_hunter_matches(finding, hunter))):
+            detail = self._budget(finding, finding["source_sha"]).get("recovery_error")
+            raise StageBlocked(detail or "finding lacks independent reproduction evidence", "VerificationRequired")
+
+    def _retained_hunter_matches(self, finding, hunter):
+        candidate = finding["candidate"]
+        for row in self.store.completed_hunters(self.name, hunter["conversation_id"]):
+            if not row["input_sha"] or self._recorded_hunter_proof(row["job_id"], row["conversation_id"]) != hunter:
+                continue
+            stale = finding.get("issue_number") and row["input_sha"] != finding["source_hash"]
+            claims = json.loads(row["output"])
+            if isinstance(claims, list) and any(
+                isinstance(claim, dict)
+                and claim.get("reproducer") == candidate["reproducer"]
+                and claim.get("expected") == candidate["expected"]
+                and (stale or claim.get("actual") == candidate["actual"])
+                for claim in claims
+            ):
+                return True
+        return False
+
+    def _recorded_hunter_proof(self, job, conversation_id):
+        log = self.store.attempt_log(job, "hunter")
+        if log and log[-1]["outcome"] == "completed":
+            detail = json.loads(log[-1]["detail"])
+            return model_proof(detail.get("usage", {}), conversation_id)
+        return None
+
+    @staticmethod
+    def _replay_scripts(candidate, submitted, verifier):
+        scripts = {"hunter": submitted["reproducer"], "verifier": verifier}
+        if submitted["reproducer"] != candidate["reproducer"]:
+            scripts["saved_call"] = candidate["reproducer"]
+        return scripts
 
     @staticmethod
     def _valid_replay(replay, role, script, finding):
