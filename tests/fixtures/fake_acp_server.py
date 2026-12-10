@@ -42,7 +42,7 @@ def main():
         if method is None:
             continue  # a response to something we never sent
         log({"method": method, "publisher_present": any(
-            k in os.environ for k in ("PUBLISHER_SECRET", "GH_TOKEN", "GITHUB_TOKEN")
+            k in os.environ for k in ("PUBLISHER_SECRET", "GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN", "GL_TOKEN")
         )})
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": mid, "result": {

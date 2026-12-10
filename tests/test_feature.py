@@ -574,3 +574,65 @@ def test_removed_parent_project_mapping_persists_blocked_status(feature):
     del cfg.projects["demo"]
     assert f.tick("f")["error_code"] == "RepoMappingMissing"
     assert store.feature("f")["status"] == "blocked"
+
+
+@pytest.mark.parametrize("previously_blocked", [False, True])
+def test_unprepared_merge_request_recovers_on_next_tick_after_restart(feature, monkeypatch, previously_blocked):
+    cfg, store, scm, agents, c, factory = feature
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+    def unprepared(branch):
+        raise StageBlocked("merge request head is still being prepared", "MRNotReady")
+    monkeypatch.setattr(scm, "find_draft", unprepared)
+    waiting = factory.tick("f")
+    assert waiting["status"] == "waiting" and waiting["error_code"] == "MRNotReady"
+    if previously_blocked:
+        waiting["status"] = "blocked"  # Persisted by the previous scheduler version.
+        store.save_feature("f", waiting)
+    scm.merge(42)
+    reads = []
+    def prepared(branch):
+        reads.append(branch)
+        return scm.drafts.get(branch)
+    monkeypatch.setattr(scm, "find_draft", prepared)
+    restarted_store = StateStore(store.path)
+    try:
+        restarted = Coordinator(cfg, restarted_store, agents.factory, env=c.publisher_env,
+                                skip_preflight=True, scms={"demo": scm})
+        recovered = FeatureFactory(restarted).tick("f")
+        assert reads == ["factory/issue-42"]
+        assert recovered["status"] == "completed"
+        assert recovered["error_code"] is None
+        assert recovered["tasks"]["a"]["status"] == "merged"
+    finally:
+        restarted_store.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_feature_worker_reconciles_unprepared_publication_on_next_tick(feature, monkeypatch, legacy):
+    cfg, store, scm, agents, c, factory = feature
+    cfg.projects["demo"].publication = "enabled"
+    monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor",
+                        lambda max_workers, mp_context: ThreadPoolExecutor(max_workers=max_workers))
+    original_publish = scm.publish
+    first = [True]
+    def publish(issue, base, branch, sha, body):
+        draft = original_publish(issue, base, branch, sha, body)
+        scm.drafts[branch] = draft
+        if first[0]:
+            first[0] = False
+            raise StageBlocked("preparing merge request", "MRNotReady")
+        return draft
+    monkeypatch.setattr(scm, "publish", publish)
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+    waiting = factory.tick("f")
+    saved = store.delivery("demo:issue-42")
+    assert saved["status"] == "waiting" and saved["error_code"] == "MRNotReady"
+    assert waiting["status"] == "waiting"
+    if legacy:
+        saved["status"] = "blocked"
+        saved.pop("reviewed_sha")
+        store.save_delivery("demo:issue-42", saved)
+    resumed = factory.tick("f")
+    assert resumed["tasks"]["a"]["status"] == "published"
+    assert store.delivery("demo:issue-42")["status"] == "published"
+    assert len(agents.calls) == 4 and scm.pushes == scm.creates == 1

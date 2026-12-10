@@ -10,6 +10,7 @@ import re
 import tomllib
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -108,6 +109,25 @@ DELIVERY_STAGES = [
 ]
 
 
+def validate_gitlab_api_url(value: str) -> str:
+    message = "gitlab_api_url must be a credential-free HTTPS /api/v4 root"
+    try:
+        url = urlsplit(value)
+        valid = (url.scheme == "https" and bool(url.hostname) and url.username is None
+                 and url.password is None and not url.query and not url.fragment
+                 and url.path.rstrip("/").endswith("/api/v4")
+                 and all(part not in (".", "..") for part in url.path.split("/"))
+                 and not any(c.isspace() or ord(c) < 32 for c in value)
+                 and (url.port is None or url.port > 0))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(message)
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    if url.port and url.port != 443:
+        host += f":{url.port}"
+    return urlunsplit(("https", host, url.path.rstrip("/"), "", ""))
+
 class FeaturePolicy(_Model):
     tracker_writes: bool = False
     approval: Literal["parent-label", "approved-spec"] = "parent-label"
@@ -117,7 +137,8 @@ class FeaturePolicy(_Model):
 
 class Project(_Model):
     workspace: str = "."
-    scm: Literal["github"] | None = None
+    scm: Literal["github", "gitlab"] | None = None
+    gitlab_api_url: str = "https://gitlab.com/api/v4"
     repo: str | None = None
     token_env: str | None = None
     base_branch: str = "main"
@@ -148,8 +169,16 @@ class Project(_Model):
     @model_validator(mode="after")
     def _delivery(self):
         if self.scm:
-            if not self.repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):
-                raise ValueError("delivery requires an owner/repository repo")
+            if self.scm == "github":
+                if not self.repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):
+                    raise ValueError("delivery requires an owner/repository repo")
+            else:
+                if not self.repo or not (re.fullmatch(r"[1-9][0-9]*", self.repo) or (
+                    re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", self.repo)
+                    and all(part not in (".", "..") for part in self.repo.split("/"))
+                )):
+                    raise ValueError("GitLab repo must be a numeric project ID or group/subgroup/project path")
+                self.gitlab_api_url = validate_gitlab_api_url(self.gitlab_api_url)
             if (not self.token_env or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.token_env)
                     or not self.ready_label or not self.checks or any(not c.strip() for c in self.checks)):
                 raise ValueError("delivery requires token_env, ready_label and checks")
@@ -190,7 +219,7 @@ class FactoryConfig(_Model):
                         f"profile {assignment.profile!r}"
                     )
         publisher_vars = {p.token_env for p in self.projects.values() if p.scm}
-        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
         for profile in self.profiles.values():
             key = profile.api_key_env
             if isinstance(profile, AcpProfile) and profile.auth == "api_key":

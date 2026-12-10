@@ -109,6 +109,7 @@ reviews; there is no automatic re-plan or graph-edit command in this slice. Reta
 the original issue text to resume unchanged work. Check `feature-status` and each
 child's ordinary `status --job-id PROJECT:issue-N` for evidence and blocked attempts.
 
-Only GitHub transport is currently implemented. The graph, worker coordination,
-SCM interface and merge predicate remain usable by future GitLab/Jira intake and
-SCM adapters. Automated tests use local Git, fake SCM and the fixture ACP server.
+Feature tracker creation currently supports GitHub. GitLab issue delivery uses
+the shared SCM and merge contracts; native Epic discovery and GitLab tracker
+creation remain separate work. Automated tests use local Git, fake SCM and the
+fixture ACP server.

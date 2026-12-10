@@ -86,7 +86,7 @@ def test_github_example_has_delivery_defaults():
     assert cfg.projects["sandbox"].publication == "dry-run"
 
 
-@pytest.mark.parametrize("variable", ["GH_TOKEN", "FACTORY_GITHUB_TOKEN"])
+@pytest.mark.parametrize("variable", ["GH_TOKEN", "FACTORY_GITHUB_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"])
 def test_publisher_variables_cannot_be_agent_keys(tmp_path, variable):
     from pathlib import Path
     text = (Path(__file__).parents[1] / "examples" / "github.toml").read_text()

@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--state-db")
 
     for name in ("tick", "submit"):
-        sp = add(name, _cmd_delivery, "deliver one admitted GitHub issue")
+        sp = add(name, _cmd_delivery, "deliver one admitted SCM issue")
         sp.add_argument("--project", required=True)
         sp.add_argument("--state-db")
         if name == "submit":

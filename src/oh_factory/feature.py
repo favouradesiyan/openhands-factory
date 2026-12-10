@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .dependencies import dependency_numbers
-from .delivery import Delivery, issue_snapshot
+from .delivery import Delivery, approved, issue_snapshot
 from .errors import ConfigError, StageBlocked
 from .lease import Lease
 from .scm import merged_delivery
@@ -68,7 +68,9 @@ class FeatureFactory:
 
     def _mapped(self, repo, provider=None):
         matches = [(name, p) for name, p in self.c.config.projects.items()
-                   if p.scm and p.repo == repo and (provider is None or p.scm == provider)]
+                   if p.scm and (provider is None or p.scm == provider) and
+                   (p.repo == repo or (p.scm == "gitlab"
+                                      and repo in self.c.scm(name).repo_aliases))]
         if len(matches) != 1:
             raise StageBlocked(f"repository needs exactly one project mapping: {repo}", "RepoMappingMissing")
         return matches[0]
@@ -81,11 +83,29 @@ class FeatureFactory:
         name, project = self._mapped(repo, provider)
         return name, project, int(number)
 
+    def check_unregistered(self, project, number):
+        """Old failed imports must not turn feature children into ordinary issues."""
+        p = self._project(project)
+        aliases = self.c.scm(project).repo_aliases if p.scm == "gitlab" else {p.repo}
+        for graph in self.store.features():
+            for task in graph["tasks"].values():
+                if (task.get("issue") == number and not task.get("identity")
+                        and task["repo"] in aliases):
+                    raise StageBlocked("feature child awaits durable membership reconciliation",
+                                       "FeatureReconciliationRequired")
+
+    def _canonical_reference(self, ref):
+        name, _, number = self._reference(ref)
+        return self.c.issue_identity(name, number)
+
     def _validate(self, data):
         tasks = data["tasks"]
         self._project(data["spec"]["project"])
         for task in tasks.values():
-            name, p = self._mapped(task["repo"])
+            if task.get("identity"):
+                name, p, _ = self._reference(task["identity"])
+            else:
+                name, p = self._mapped(task["repo"])
             if name != task["project"] or p.base_branch != task["base"]:
                 raise StageBlocked("feature repository mapping or base changed", "SourceMismatch")
             for dep in task["deps"]:
@@ -101,7 +121,17 @@ class FeatureFactory:
             nodes = {k: t.get("identity") or (fid, k) for k, t in graph["tasks"].items()}
             for key, task in graph["tasks"].items():
                 node = nodes[key]
-                edges[node] = [nodes.get(dep, dep) for dep in task["deps"]]
+                edges[node] = []
+                for dep in task["deps"]:
+                    if dep in nodes:
+                        edges[node].append(nodes[dep])
+                    else:
+                        try:
+                            edges[node].append(self._canonical_reference(dep))
+                        except StageBlocked:
+                            if fid == data["feature_id"]:
+                                raise
+                            edges[node].append(dep)
                 if fid == data["feature_id"]:
                     roots.append(node)
         visiting, visited = set(), set()
@@ -145,14 +175,14 @@ class FeatureFactory:
                     name, p = self._mapped(child["repo"])
                     task.update(project=name, base=p.base_branch)
                     if child["issue"]:
-                        task["identity"] = identity(p, child["issue"])
+                        task["identity"] = self.c.issue_identity(name, child["issue"])
                         issue = self.c.scm(name).get_issue(child["issue"])
                         task["snapshot"] = issue_snapshot(issue)
-                        task["deps"] += [identity(p, n) for n in dependency_numbers(issue.body)]
+                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(issue.body)]
                     else:
                         if not child["title"].strip() or not child["body"].strip():
                             raise StageBlocked("new tasks require a title and acceptance criteria body", "InvalidSpec")
-                        task["deps"] += [identity(p, n) for n in dependency_numbers(child["body"])]
+                        task["deps"] += [self.c.issue_identity(name, n) for n in dependency_numbers(child["body"])]
                 except StageBlocked as exc:
                     # Enroll every resolvable child even when a sibling is invalid.
                     invalid = invalid or exc
@@ -162,7 +192,9 @@ class FeatureFactory:
             if len(aliases) != sum(bool(t.get("identity")) for t in data["tasks"].values()):
                 raise StageBlocked("duplicate issue identities", "AmbiguousDependency")
             for task in data["tasks"].values():
-                task["deps"] = list(dict.fromkeys(aliases.get(d, d) for d in task["deps"]))
+                normalized = [d if d in data["tasks"] else self._canonical_reference(d)
+                              for d in task["deps"]]
+                task["deps"] = list(dict.fromkeys(aliases.get(d, d) for d in normalized))
             self._validate(data)
             if spec["parent"]:
                 parent = self.c.scm(spec["project"]).get_issue(spec["parent"])
@@ -224,7 +256,7 @@ class FeatureFactory:
             body += "\nDependencies (manifest): " + ", ".join(task["deps"])
             issue = self._create(data, key, task["project"], task["title"], body)
             lease.check()
-            task.update(issue=issue.number, identity=identity(self._project(task["project"]), issue.number),
+            task.update(issue=issue.number, identity=self.c.issue_identity(task["project"], issue.number),
                         snapshot=issue_snapshot(issue))
             self.store.save_feature(data["feature_id"], data)
 
@@ -234,16 +266,32 @@ class FeatureFactory:
 
     def _merged(self, ref):
         name, p, number = self._reference(ref)
+        ref = self.c.issue_identity(name, number)
         scm = self.c.scm(name)
         issue = scm.get_issue(number)
         member = self.store.feature_member(ref)
         if member:
             feature_id, key = member
             self._check_requirements(self.store.feature(feature_id)["tasks"][key], issue)
-        saved = self.store.delivery(f"{name}:issue-{number}")
         branch = f"{p.branch_prefix}issue-{number}"
-        return merged_delivery(scm.find_draft(branch), p.repo, p.base_branch, branch, issue,
-                               saved.get("reviewed_sha") if saved else None)
+        draft = scm.find_draft(branch)
+        if not merged_delivery(draft, p.repo, p.base_branch, branch, issue):
+            return False
+        saved = self.store.delivery(f"{name}:issue-{number}")
+        expected = saved.get("reviewed_sha") if saved else None
+        if saved and not expected:
+            # Older interrupted publications saved checks/review but not reviewed_sha.
+            review = next((r for r in self.store.stages(f"{name}:issue-{number}")
+                           if r.stage == "diff_reviewer"), None)
+            checks = saved.get("checks") or {}
+            if not (review and review.status == "completed" and review.evidence_id
+                    and approved(review.output or "") and review.input_sha
+                    and checks.get("status") == "passed"
+                    and checks.get("sha") == review.input_sha):
+                raise StageBlocked("delivery lacks validated exact-head review and checks",
+                                   "ReviewEvidenceMissing")
+            expected = review.input_sha
+        return merged_delivery(draft, p.repo, p.base_branch, branch, issue, expected)
 
     def admit(self, feature_id, key, issue):
         data = self.store.feature(feature_id)
@@ -263,7 +311,7 @@ class FeatureFactory:
         data = self.store.feature(feature_id)
         if data is None:
             raise ConfigError(f"unknown feature {feature_id!r}")
-        if data["status"] == "blocked":
+        if data["status"] == "blocked" and data.get("error_code") != "MRNotReady":
             return data
         try:
             p = self._project(data["spec"]["project"])
@@ -277,7 +325,12 @@ class FeatureFactory:
         with Lease(self.store, lease_id, owner, p.lease_seconds) as lease:
             data = self.store.feature(feature_id)
             if data["status"] == "blocked":
-                return data
+                if data.get("error_code") != "MRNotReady":
+                    return data
+                # Older schedulers persisted temporary MR preparation as terminal.
+                data.update(status="waiting", error=None, error_code=None)
+                lease.check()
+                self.store.save_feature(feature_id, data)
             try:
                 self._validate(data)
                 self._materialize(data, lease)
@@ -288,7 +341,8 @@ class FeatureFactory:
                         task.update(status="merged", error=None, error_code=None)
                         continue
                     saved = self.store.delivery(f"{task['project']}:issue-{task['issue']}")
-                    if saved and (saved["status"] in ("published", "blocked") or
+                    if saved and (saved["status"] == "published" or
+                                  (saved["status"] == "blocked" and saved.get("error_code") != "MRNotReady") or
                                   (saved["status"] == "dry-run" and
                                    self._project(task["project"]).publication == "dry-run")):
                         task.update(status=saved["status"], error=saved.get("error"),
@@ -342,7 +396,7 @@ class FeatureFactory:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
                 data["status"] = "completed" if all(t["status"] == "merged" for t in data["tasks"].values()) else "waiting"
             except StageBlocked as exc:
-                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled") else "blocked",
+                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled", "MRNotReady") else "blocked",
                             error_code=exc.code, error=str(exc))
             lease.check()
             self.store.save_feature(feature_id, data)

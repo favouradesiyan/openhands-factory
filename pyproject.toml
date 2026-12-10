@@ -26,7 +26,7 @@ oh-factory = "oh_factory.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"oh_factory._vendor" = ["LICENSE", "README.md"]
+"oh_factory._vendor" = ["LICENSE", "README.md", "NOTICE.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

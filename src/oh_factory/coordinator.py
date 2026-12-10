@@ -46,7 +46,7 @@ class Coordinator:
         self.executor_factory = executor_factory
         self.publisher_env = dict(os.environ if env is None else env)
         publisher_vars = {p.token_env for p in config.projects.values() if p.token_env}
-        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+        publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
         secrets = {source[k] for source in (os.environ, self.publisher_env)
                    for k in publisher_vars if source.get(k)}
         self.env = {k: v for k, v in self.publisher_env.items()
@@ -59,10 +59,36 @@ class Coordinator:
 
     def scm(self, project_name):
         from .scm import GitHub
+        from .gitlab import GitLab
         if project_name not in self.scms:
             p = self.config.projects[project_name]
-            self.scms[project_name] = GitHub(p.repo, p.token_env, self.publisher_env, self.agent_env)
-        return self.scms[project_name]
+            if p.scm == "gitlab":
+                self.scms[project_name] = GitLab(
+                    p.repo, p.token_env, p.gitlab_api_url, self.publisher_env, self.agent_env,
+                )
+            else:
+                self.scms[project_name] = GitHub(p.repo, p.token_env, self.publisher_env, self.agent_env)
+        selected = self.scms[project_name]
+        if isinstance(selected, GitLab):
+            canonical = selected.canonical_repo
+            for name, other in self.config.projects.items():
+                if name == project_name or other.scm != "gitlab" or other.gitlab_api_url != selected.api_url:
+                    continue
+                if name not in self.scms:
+                    self.scms[name] = GitLab(other.repo, other.token_env, other.gitlab_api_url,
+                                            self.publisher_env, self.agent_env)
+                if self.scms[name].canonical_repo == canonical:
+                    raise StageBlocked("GitLab project resolves to multiple configured mappings",
+                                       "RepoMappingMissing")
+        return selected
+
+    def issue_identity(self, project_name, number):
+        project = self.config.projects[project_name]
+        if project.scm == "gitlab" and self.store.has_legacy_gitlab_members():
+            raise StageBlocked("Saved GitLab feature identities lack an instance; reconcile legacy feature "
+                               "membership before delivery", "FeatureReconciliationRequired")
+        repo = self.scm(project_name).canonical_repo if project.scm == "gitlab" else project.repo
+        return f"{project.scm}:{repo}#{number}"
 
     def run_job(self, project_name: str, job_id: str, task: str) -> list[StageRow]:
         """Seed (idempotently) and run the job; completed stages are skipped."""

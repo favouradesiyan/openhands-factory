@@ -50,3 +50,48 @@ and confirm completed stages are not repeated and the interrupted stage shows `a
 ```bash
 OH_FACTORY_LIVE=1 OH_FACTORY_LIVE_CONFIG=$PWD/examples/mixed.toml python -m pytest -m live -rs
 ```
+
+## 6. GitLab sandbox with internal model roles
+
+This is a manual acceptance procedure; automated tests never call GitLab or a
+model endpoint. Use an approved sandbox and a persistent trusted runner.
+
+1. Copy `examples/gitlab.toml`, set the API root, project path or quoted numeric ID,
+   two distinct approved internal model IDs, endpoint, check commands and workspace.
+   Export the publisher token in `token_env` (API scope, Developer access) and the
+   separate internal model API key. Keep token values out of TOML and logs.
+   Verify the project advertises an HTTPS clone URL on the API instance origin.
+2. Create a small issue and apply the exact `ready_label`. Run `validate`, then
+   `submit --project sandbox --issue IID` with the copied config. In default
+   `dry-run`, inspect `status`: all four roles complete, checks pass, reviewed SHA
+   and evidence persist, and no branch/MR is written.
+3. Set `publication = "enabled"` and repeat `submit`. Check that exactly one open
+   **draft** MR links/closes the issue and includes the reviewed SHA, checks,
+   evidence and model IDs. Repeat `submit` and restart the process against the
+   same database/workspace; verify the MR URL/number, branch and SHA stay the same.
+   Crash-after-create recovery is covered offline by an injected interruption.
+4. Use the adapter's read methods on that MR and inspect CI SHA/status and
+   discussion metadata. To read Epic children, use its **group namespace** and
+   **Work Item IID**, rather than a REST Epic database ID. For example on the
+   trusted host, substitute the sandbox identifiers in this read-only snippet:
+
+   ```python
+   from oh_factory.gitlab import GitLab
+
+   adapter = GitLab("group/subgroup/sandbox", "FACTORY_GITLAB_TOKEN",
+                    "https://gitlab.example/api/v4")
+   print(adapter.pipelines(7))
+   print(adapter.discussions(7))
+   print(adapter.get_work_item("group", 5))
+   print(adapter.children("group", 5))
+   ```
+
+   Confirm the Epic's immediate children and their project/namespace identities
+   match GitLab. A supported Task with no children must return `[]`; Task type
+   alone is **not** an unsupported-capability check. Missing-widget and missing-
+   schema errors are tested with explicit offline fixtures. If this instance
+   actually lacks those capabilities, check that the error tells the operator to
+   inspect its version, tier, namespace features and permissions.
+5. Record instance version/tier, model IDs, sandbox issue/MR links, observed
+   hierarchy and CI results, and which steps passed. Do not report live acceptance
+   without running this procedure. Set publication back to dry-run afterward.
