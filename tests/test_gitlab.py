@@ -566,3 +566,68 @@ def test_gitlab_identities_include_normalized_instance(tmp_path, monkeypatch):
         assert c.issue_identity('b', 3) == 'gitlab:https://two.example/api/v4/projects/42#3'
     finally:
         store.close()
+
+
+@pytest.fixture
+def gitlab_feature(tmp_path, monkeypatch):
+    from oh_factory.feature import FeatureFactory
+    cfg = load_config(Path(__file__).parents[1] / 'examples/gitlab.toml')
+    project = cfg.projects.pop('sandbox')
+    project.repo, project.gitlab_api_url = '42', API
+    project.feature.approval = 'approved-spec'
+    cfg.projects['demo'] = project
+    issues = {n: GitLab._issue(issue_json(iid=n, web_url=SOURCE.rsplit('/', 1)[0] + f'/{n}'))
+              for n in (3, 4)}
+    monkeypatch.setattr(GitLab, '_project', lambda self: PROJECT)
+    monkeypatch.setattr(GitLab, 'get_issue', lambda self, n: issues[n])
+    def merged(self, branch):
+        n = int(branch.rsplit('-', 1)[-1])
+        return self._draft(draft_json(state='merged', draft=False, source_branch=branch,
+                                      description=f'<!-- oh-factory issue: {issues[n].url} -->'))
+    monkeypatch.setattr(GitLab, 'find_draft', merged)
+    store = StateStore(tmp_path / 'state.db')
+    c = Coordinator(cfg, store, env={project.token_env: 'fixture-only'})
+    yield cfg, store, issues, c, FeatureFactory(c)
+    store.close()
+
+
+def test_legacy_gitlab_membership_blocks_until_reconciled(gitlab_feature):
+    from oh_factory.delivery import Delivery
+    cfg, store, issues, c, factory = gitlab_feature
+    graph = factory.import_spec('f', {'project': 'demo', 'approved': False,
+                                      'tasks': [{'key': 'a', 'repo': '42', 'issue': 3}]})
+    graph['tasks']['a']['identity'] = 'gitlab:42#3'
+    with store.db:
+        store.db.execute("DELETE FROM feature_members WHERE feature_id='f'")
+    store.save_feature('f', graph)
+    cfg.projects['demo'].repo = REPO
+    with pytest.raises(StageBlocked) as exc:
+        Delivery(c, 'demo')._admit(issues[3])
+    assert exc.value.code == 'FeatureReconciliationRequired'
+
+
+def test_gitlab_alias_dependencies_preserve_requirement_gates(gitlab_feature):
+    from dataclasses import replace
+    _, _, issues, _, factory = gitlab_feature
+    graph = factory.import_spec('f', {'project': 'demo', 'approved': True, 'tasks': [
+        {'key': 'a', 'repo': '42', 'issue': 3},
+        {'key': 'b', 'repo': '42', 'issue': 4, 'depends_on': ['gitlab:42#3']},
+    ]})
+    assert graph['tasks']['b']['deps'] == ['a']
+    issues[3] = replace(issues[3], title='New requirements')
+    for ref in ('gitlab:42#3', f'gitlab:{REPO}#3'):
+        with pytest.raises(StageBlocked) as exc:
+            factory._merged(ref)
+        assert exc.value.code == 'RequirementsChanged'
+    with pytest.raises(StageBlocked) as exc:
+        factory.admit('f', 'b', issues[4])
+    assert exc.value.code == 'RequirementsChanged'
+
+
+def test_gitlab_alias_dependencies_cannot_hide_cycles(gitlab_feature):
+    *_, factory = gitlab_feature
+    graph = factory.import_spec('f', {'project': 'demo', 'approved': True, 'tasks': [
+        {'key': 'a', 'repo': '42', 'issue': 3, 'depends_on': [f'gitlab:{REPO}#4']},
+        {'key': 'b', 'repo': '42', 'issue': 4, 'depends_on': ['gitlab:42#3']},
+    ]})
+    assert graph['status'] == 'blocked' and graph['error_code'] == 'DependencyCycle'

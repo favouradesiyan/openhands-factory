@@ -72,6 +72,11 @@ class GitLab(GitRemote):
         return f"{self.api_url}/projects/{self._project()['id']}"
 
     @property
+    def repo_aliases(self):
+        data = self._project()
+        return {self.repo, str(data['id']), data['path_with_namespace'], self.canonical_repo}
+
+    @property
     def remote(self):
         url = self._project()["http_url_to_repo"]
         try:

@@ -66,3 +66,9 @@ normalized instance API root and project ID. Resolve canonical graph references
 through the coordinator, and reject duplicate resolved mappings before delivery.
 Tests cover both aliases, membership after a restart/configured-alias change, and
 distinct instances with the same project ID. No new API client or tracker is added.
+
+Follow-up validation also covers legacy raw GitLab membership and alias-qualified
+manifest edges. Legacy membership lacks an instance identity and is not safe to
+migrate automatically, so GitLab identity resolution blocks until an operator
+reconciles it. Normalize dependency references before local-task rewriting, graph
+cycle checks and merge evidence lookups, preserving prerequisite snapshots.

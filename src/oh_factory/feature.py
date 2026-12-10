@@ -69,8 +69,8 @@ class FeatureFactory:
     def _mapped(self, repo, provider=None):
         matches = [(name, p) for name, p in self.c.config.projects.items()
                    if p.scm and (provider is None or p.scm == provider) and
-                   (p.repo == repo or (p.scm == "gitlab" and repo.startswith("https://")
-                                      and self.c.scm(name).canonical_repo == repo))]
+                   (p.repo == repo or (p.scm == "gitlab" and provider == "gitlab"
+                                      and repo in self.c.scm(name).repo_aliases))]
         if len(matches) != 1:
             raise StageBlocked(f"repository needs exactly one project mapping: {repo}", "RepoMappingMissing")
         return matches[0]
@@ -82,6 +82,10 @@ class FeatureFactory:
         provider, repo, number = match.groups()
         name, project = self._mapped(repo, provider)
         return name, project, int(number)
+
+    def _canonical_reference(self, ref):
+        name, _, number = self._reference(ref)
+        return self.c.issue_identity(name, number)
 
     def _validate(self, data):
         tasks = data["tasks"]
@@ -106,7 +110,17 @@ class FeatureFactory:
             nodes = {k: t.get("identity") or (fid, k) for k, t in graph["tasks"].items()}
             for key, task in graph["tasks"].items():
                 node = nodes[key]
-                edges[node] = [nodes.get(dep, dep) for dep in task["deps"]]
+                edges[node] = []
+                for dep in task["deps"]:
+                    if dep in nodes:
+                        edges[node].append(nodes[dep])
+                    else:
+                        try:
+                            edges[node].append(self._canonical_reference(dep))
+                        except StageBlocked:
+                            if fid == data["feature_id"]:
+                                raise
+                            edges[node].append(dep)
                 if fid == data["feature_id"]:
                     roots.append(node)
         visiting, visited = set(), set()
@@ -167,7 +181,9 @@ class FeatureFactory:
             if len(aliases) != sum(bool(t.get("identity")) for t in data["tasks"].values()):
                 raise StageBlocked("duplicate issue identities", "AmbiguousDependency")
             for task in data["tasks"].values():
-                task["deps"] = list(dict.fromkeys(aliases.get(d, d) for d in task["deps"]))
+                normalized = [d if d in data["tasks"] else self._canonical_reference(d)
+                              for d in task["deps"]]
+                task["deps"] = list(dict.fromkeys(aliases.get(d, d) for d in normalized))
             self._validate(data)
             if spec["parent"]:
                 parent = self.c.scm(spec["project"]).get_issue(spec["parent"])
@@ -239,6 +255,7 @@ class FeatureFactory:
 
     def _merged(self, ref):
         name, p, number = self._reference(ref)
+        ref = self.c.issue_identity(name, number)
         scm = self.c.scm(name)
         issue = scm.get_issue(number)
         member = self.store.feature_member(ref)

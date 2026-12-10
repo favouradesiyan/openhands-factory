@@ -301,6 +301,12 @@ class StateStore:
                               (identity,)).fetchone()
         return tuple(row) if row else None
 
+    def has_legacy_gitlab_members(self):
+        return self.db.execute(
+            "SELECT 1 FROM feature_members WHERE identity LIKE 'gitlab:%'"
+            " AND identity NOT LIKE 'gitlab:https://%' LIMIT 1"
+        ).fetchone() is not None
+
     def renew(self, job_id: str, owner: str, seconds: float) -> bool:
         with self._lease_connection() as db:
             return db.execute(

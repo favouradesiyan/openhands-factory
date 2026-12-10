@@ -126,6 +126,9 @@ GitLab issue identities use the normalized instance API root and resolved projec
 ID, so switching between a numeric ID and path preserves feature membership.
 Multiple configured aliases resolving to the same project are rejected before
 delivery; each configured mapping on that instance must be readable.
+Dependency references are normalized before cycle and merge checks. Legacy saved
+GitLab memberships without an instance identifier block with
+`FeatureReconciliationRequired`; reconcile that state before delivery.
 
 The project API's HTTPS clone URL must use the configured instance origin
 (scheme, host and port). Other clone hosts and credential-bearing URLs block

@@ -84,6 +84,9 @@ class Coordinator:
 
     def issue_identity(self, project_name, number):
         project = self.config.projects[project_name]
+        if project.scm == "gitlab" and self.store.has_legacy_gitlab_members():
+            raise StageBlocked("Saved GitLab feature identities lack an instance; reconcile legacy feature "
+                               "membership before delivery", "FeatureReconciliationRequired")
         repo = self.scm(project_name).canonical_repo if project.scm == "gitlab" else project.repo
         return f"{project.scm}:{repo}#{number}"
 
