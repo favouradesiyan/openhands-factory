@@ -141,8 +141,8 @@ class Delivery:
             return False
         self._check_requirements(issue, data)
         self._autofix().admit(issue, polling=True)
-        if self._git(Path(data["workspace"]), "branch", "--show-current") != data["branch"]:
-            raise StageBlocked("owned workspace branch changed", "HeadMismatch")
+        workspace = Path(data["workspace"])
+        self._check_workspace_branch(workspace, data["branch"])
         if data.get("repair"):
             if not self._repair_checkpoint(data):
                 return False
@@ -150,7 +150,6 @@ class Delivery:
             allowed = {repair["from_sha"]}
             if intent and intent["expected"] == repair["from_sha"]:
                 allowed.add(intent["sha"])
-            workspace = Path(data["workspace"])
             local = self._head(workspace)
             if repair.get("sha", local) != local:
                 raise StageBlocked("replacement differs from repair checkpoint", "HeadMismatch")
@@ -160,7 +159,6 @@ class Delivery:
                 return False
             sha = data.get("reviewed_sha") or data["checks"]["sha"]
             rows = {r.stage: r for r in self.store.stages(finding["delivery_job"])}
-            workspace = Path(data["workspace"])
             if self._head(workspace) != sha:
                 raise StageBlocked("owned workspace head changed", "HeadMismatch")
             self._clean(workspace)
@@ -209,7 +207,8 @@ class Delivery:
                     if (snapshot and snapshot.sha == data["reviewed_sha"]
                             and data.get("ci") == {"sha": snapshot.sha, "status": snapshot.ci}
                             and not any(f.trusted(draft, self.project.feedback.review_bots)
-                                        and f.key not in data.get("feedback_receipts", {}) for f in snapshot.findings)):
+                                        and self._awaits_feedback(data.get("feedback_receipts", {}), f.key)
+                                        for f in snapshot.findings)):
                         continue
                 if resume:
                     reservation = self._reserve(issue.number, self._intake(issue.number)[1])
@@ -331,8 +330,17 @@ class Delivery:
                 initialize = data is None or restart
                 if initialize:
                     expected = None
+                    recovering = False
+                    restart_checkout_sha = None
                     if restart:
                         self._check_requirements(issue, data)
+                        workspace = root / key
+                        if Path(data["workspace"]) != workspace:
+                            raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                        saved_head = data.get("reviewed_sha") or data.get("checks", {}).get("sha") or data.get("base_sha")
+                        restart_checkout_sha = data.get("restart_checkout_sha", saved_head)
+                        self._check_restart_checkout(workspace, data["branch"], restart_checkout_sha)
+                        recovering = data.get("auth_recovery") or data.get("error_code") == "SCMAuthRequired"
                         intent = data.get("publication_intent")
                         expected = data.get("restart_remote_sha")
                         if intent:
@@ -351,7 +359,9 @@ class Delivery:
                         data["task"] += "\n\n" + self._autofix().evidence_text(finding)
                     if expected:
                         data["restart_remote_sha"] = expected
-                    if restart and finding and self.store.delivery(job_id).get("error_code") == "SCMAuthRequired":
+                    if restart:
+                        data["restart_checkout_sha"] = restart_checkout_sha
+                    if recovering:
                         data["auth_recovery"] = True
                 if data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
                     data["auth_recovery"] = True
@@ -386,12 +396,17 @@ class Delivery:
     def _deliver(self, job_id, issue, data, lease):
         p, workspace = self.project, Path(data["workspace"])
         if not data.get("base_sha"):
+            # A restart may have committed its database transition before reaching checkout.
+            if "restart_checkout_sha" in data:
+                self._check_restart_checkout(workspace, data["branch"], data["restart_checkout_sha"])
+            lease.check()
             # An interrupted initial clone has no agent work to preserve.
             if workspace.exists():
                 shutil.rmtree(workspace)
             self.scm.checkout(workspace, p.base_branch, data["branch"])
             lease.check()
             data["base_sha"] = self._git(workspace, "rev-parse", "HEAD")
+            data.pop("restart_checkout_sha", None)
             self.store.save_delivery(job_id, data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
@@ -406,8 +421,8 @@ class Delivery:
                 data["ci"] = {"sha": draft.sha, "status": snapshot.ci}
                 receipts = data.setdefault("feedback_receipts", {})
                 for receipt in snapshot.findings:
-                    if receipt.trusted(draft, p.feedback.review_bots) and receipt.key not in receipts:
-                        receipts[receipt.key] = {"finding": asdict(receipt), "status": "verifying"}
+                    if receipt.trusted(draft, p.feedback.review_bots) and self._awaits_feedback(receipts, receipt.key):
+                        receipts.setdefault(receipt.key, {"finding": asdict(receipt), "status": "verifying"})
                         data.setdefault("feedback_pending", receipt.key)
                         data.setdefault("repair_limit", p.feedback.max_repairs)
                 data.update(status="blocked" if data.get("repair") else "published",
@@ -611,6 +626,7 @@ class Delivery:
             data.pop("repair")
         data.pop("publication_intent", None)
         data.pop("restart_remote_sha", None)
+        data.pop("auth_recovery", None)
         self.store.save_delivery(job_id, data)
 
     def _owned_remote(self, issue, data, allowed):
@@ -623,6 +639,10 @@ class Delivery:
         if draft.sha not in allowed or self.scm.remote_head(data["branch"]) != draft.sha:
             raise StageBlocked("remote head differs from the owned delivery", "HeadMismatch")
         return draft
+
+    @staticmethod
+    def _awaits_feedback(receipts, key):
+        return key not in receipts or receipts[key]["status"] == "verifying"
 
     def _feedback(self, job_id, issue, data, lease):
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
@@ -650,12 +670,12 @@ class Delivery:
             data.update(status="published", error=None, error_code=None)
             key = None
         if key is None:
-            key = next((k for k in candidates if k not in receipts), None)
+            key = next((k for k in candidates if self._awaits_feedback(receipts, k)), None)
             if key is None:
                 data.update(status="published", error=None, error_code=None)
                 self.store.save_delivery(job_id, data)
                 return False
-            receipts[key] = {"finding": asdict(candidates[key]), "status": "verifying"}
+            receipts.setdefault(key, {"finding": asdict(candidates[key]), "status": "verifying"})
             data.update(feedback_pending=key, status="feedback")
             data.setdefault("repair_limit", policy.max_repairs)
             self.store.save_delivery(job_id, data)
@@ -726,7 +746,10 @@ class Delivery:
         return False
 
     def _git(self, workspace, *args):
-        return git(workspace, *args, env=self.c.agent_env)
+        try:
+            return git(workspace, *args, env=self.c.agent_env)
+        except (FileNotFoundError, NotADirectoryError):
+            raise StageBlocked("owned workspace is unavailable", "GitFailed") from None
 
     def _commit_work(self, workspace, job_id, *, repair=False):
         """Commit the implementer's working-tree changes with the coordinator's identity.
@@ -740,6 +763,18 @@ class Delivery:
 
     def _head(self, workspace):
         return self._git(workspace, "rev-parse", "HEAD")
+
+    def _check_workspace_branch(self, workspace, branch):
+        if (workspace.is_symlink() or Path(self._git(workspace, "rev-parse", "--show-toplevel")) != workspace
+                or self._git(workspace, "branch", "--show-current") != branch):
+            raise StageBlocked("owned workspace or branch changed", "HeadMismatch")
+
+    def _check_restart_checkout(self, workspace, branch, sha):
+        if workspace.exists() or workspace.is_symlink():
+            self._check_workspace_branch(workspace, branch)
+            if self._head(workspace) != sha:
+                raise StageBlocked("owned workspace head changed", "HeadMismatch")
+            self._clean(workspace)
 
     def _clean(self, workspace):
         if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
