@@ -16,7 +16,7 @@ import uuid
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.io import LocalFileStore
@@ -108,14 +108,19 @@ class Dashboard:
                        ('completed', 'published', 'dry-run', 'blocked') else None)
             if status == 'running' and now - updated >= self.stale_after:
                 status = 'stale'
+            branch_url = None
+            if delivery.get('repo') and delivery.get('branch'):
+                branch = quote(delivery['branch'], safe='/')
+                source = delivery.get('issue') or ''
+                branch_url = (source.split('/-/', 1)[0] + '/-/tree/' + branch if '/-/' in source else
+                              f"https://github.com/{delivery['repo']}/tree/{branch}")
             run = {
                 'job_id': jid, 'project': record.get('project') or job.get('project') or jid.split(':')[0],
                 'source': {'kind': 'issue' if delivery else record.get('source_kind', 'brief'),
                            'ref': delivery.get('issue') or record.get('source_ref'),
                            'parent': record.get('parent')},
                 'branch': delivery.get('branch') or record.get('branch'),
-                'branch_url': (f"https://github.com/{delivery['repo']}/tree/{delivery['branch']}"
-                               if delivery.get('repo') and delivery.get('branch') else None),
+                'branch_url': branch_url,
                 'draft_url': delivery.get('draft_url') or record.get('draft_url'),
                 'status': status,
                 'current_stage': (delivery.get('phase') if delivery.get('status') == 'running'

@@ -25,9 +25,10 @@ oh-factory = "oh_factory.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"oh_factory._vendor" = ["LICENSE", "README.md", "NOTICE.md"]
+oh_factory = ["static/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["live: needs a real provider login on a trusted host; skipped unless OH_FACTORY_LIVE=1"]
-
-[tool.setuptools.package-data]
-oh_factory = ["static/*"]

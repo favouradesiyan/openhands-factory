@@ -105,3 +105,20 @@ def test_serve_missing_db_does_not_create_it(mixed_config, capsys):
     assert main(['serve', '-c', str(mixed_config)]) == 2
     assert not Path(cfg.state_db).exists()
     assert 'state database does not exist' in capsys.readouterr().err
+
+
+def test_feature_commands_show_persisted_status_and_spec_errors(mixed_config, tmp_path, capsys):
+    import json
+    from oh_factory.config import load_config
+    from oh_factory.state import StateStore
+    store = StateStore(load_config(mixed_config).state_db)
+    store.save_feature("f", {"feature_id": "f", "spec": {}, "tasks": {}, "status": "blocked",
+                             "error_code": "DependencyCycle"})
+    store.close()
+    assert main(["feature-status", "-c", str(mixed_config), "--feature-id", "f"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "DependencyCycle"
+    assert main(["feature-status", "-c", str(mixed_config), "--feature-id", "unknown"]) == 2
+    assert "unknown feature" in capsys.readouterr().err
+    assert main(["feature-import", "-c", str(mixed_config), "--feature-id", "f",
+                 "--spec", str(tmp_path / "missing.json")]) == 2
+    assert "cannot read feature spec" in capsys.readouterr().err

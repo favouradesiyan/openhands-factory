@@ -144,3 +144,30 @@ def test_missing_gh_is_an_actionable_block(github, monkeypatch):
     monkeypatch.setattr(subprocess, "run", missing)
     with pytest.raises(StageBlocked, match="check gh"):
         github.get_issue(3)
+
+
+def test_merge_evidence_comes_from_pull_request_not_issue_state(github, monkeypatch):
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: [[draft_json(
+        state="closed", draft=False, merged_at="2026-12-10T00:00:00Z")]])
+    assert github.find_draft("factory/issue-3").merged
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: [[draft_json(state="closed")]])
+    assert not github.find_draft("factory/issue-3").merged
+
+
+def test_child_issue_creation_and_marker_reconciliation(github, monkeypatch):
+    calls = []
+    def api(path, method="GET", data=None, **kwargs):
+        calls.append((path, method, data))
+        if method == "POST":
+            assert data == {"title": "Child", "body": "checks\n<!-- marker -->"}
+            assert "labels" not in data
+            return issue_json(body=data["body"], labels=[])
+        assert kwargs["pages"]
+        return [[issue_json(body="<!-- marker -->"), issue_json(4, body="unrelated")]]
+    monkeypatch.setattr(github, "_api", api)
+    assert github.create_issue("Child", "checks\n<!-- marker -->").labels == ()
+    assert github.find_issue("<!-- marker -->").number == 3
+    assert calls[1][0] == "repos/owner/repo/issues?state=all&per_page=100"
+    monkeypatch.setattr(github, "_api", lambda *a, **kw: [[issue_json(body="marker"), issue_json(4, body="marker")]])
+    with pytest.raises(StageBlocked, match="multiple issues"):
+        github.find_issue("marker")

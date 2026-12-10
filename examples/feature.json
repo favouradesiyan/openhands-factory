@@ -1,0 +1,9 @@
+{
+  "project": "sandbox",
+  "parent": 1,
+  "tasks": [
+    {"key": "foundation", "repo": "owner/sandbox", "issue": 2},
+    {"key": "dependent", "repo": "owner/sandbox", "issue": 3, "depends_on": ["foundation"]},
+    {"key": "independent", "repo": "owner/sandbox", "issue": 4}
+  ]
+}

@@ -18,9 +18,12 @@ ready_label = "ready-for-dev"
 ```
 
 The default remains `factory:ready`. The planner already receives the complete
-saved issue body, including triage acceptance criteria. **`Depends on: #N`
-semantics are not yet honored here**: a ready label does not establish that
-dependencies are complete. Keep dependency readiness under manual control.
+saved issue body, including triage acceptance criteria. `Depends on: #N` references
+are parsed through the pinned upstream adapter and resolved in the source repository.
+Delivery requires an owned PR merged into the configured base, rather than a closed
+issue. Cross-repository edges use the [feature manifest](features.md); lossy qualified
+textual references are blocked. Feature membership and parent approval apply even
+to ordinary submit/tick calls.
 
 Intake binds a hash of the issue title and body. A changed title or body blocks
 publication with `RequirementsChanged`; reconcile the saved task, spec and
@@ -74,12 +77,33 @@ The audited station workflows and SDK do not replace this combination of role
 coordination and credential boundaries. Existing SDK execution, SCM injection,
 ownership checks, leases and review protocols remain in use.
 
-Skill loading, a pinned upstream transport adapter, status publication and
-`Depends on:` handling are deferred to the follow-up issue; this integration
-guide does not implement them.
+The pinned dependency-parser adapter uses an injected callback without constructing
+the upstream repository or calling its transport. Skill loading, broader transport
+reuse and commit-status publication remain follow-up work. The durable graph and
+parallel workers are described in [feature coordination](features.md).
+GitLab reuses its pinned upstream transport; see below.
 
 ## Recovery and edge cases
 
 - **`RequirementsChanged`.** If an issue's title or body changes after intake, the factory blocks and will not publish against stale requirements. There is no automated re-plan yet: restore the original issue text to continue. A `retry` command is tracked in issue #15.
 - **Edited after publication.** `submit` checks the snapshot before anything else, so editing an already published issue moves the stored status from `published` to `blocked`; the recorded draft URL is kept.
 - **Commits.** Implementers leave changes uncommitted; the coordinator commits them, so the reviewed and published commit is always created by trusted code.
+
+## GitLab boundary
+
+[The GitLab reuse survey](gitlab-plan.md) records the pinned extensions transport
+and why the adapter mapping is needed for the existing durable role gate.
+`gitlab-issue-to-mr` supplies existing automation/discovery and MR conventions;
+the factory does not run a second copy of its delivery workflow. It uses the
+shared transport from `gitlab-mr-reviewer`/`gitlab-prd-refiner` with redirect
+hardening and isolated publisher credentials.
+
+Use `gitlab-prd-refiner` for requirements refinement and `gitlab-mr-reviewer`
+for subsequent review. Scheduled reviewer discovery skips drafts; use a supported
+explicit trigger when reviewing a draft. The existing revision-ownership limits
+above also apply to MRs: upstream changes do not automatically re-enter factory
+checks and cross-model review. Pipeline/discussion reads preserve provider
+metadata for callers but do not implement repair or merge-status publication.
+Work Item hierarchy is read-only, with namespace/project identities retained;
+child scheduling, dependency resolution and tracker writes are not part of this
+adapter slice. Unsupported instance schema/widgets block explicitly.

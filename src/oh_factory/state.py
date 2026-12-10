@@ -26,6 +26,17 @@ CREATE TABLE IF NOT EXISTS redactions (
     length INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(length, digest)
 );
 
+
+
+CREATE TABLE IF NOT EXISTS features (
+    feature_id TEXT PRIMARY KEY, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feature_members (
+    identity TEXT PRIMARY KEY, feature_id TEXT NOT NULL, task_key TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS capacity (
+    job_id TEXT PRIMARY KEY, project TEXT NOT NULL, feature_id TEXT
+);
 CREATE TABLE IF NOT EXISTS leases (
     job_id TEXT PRIMARY KEY, owner TEXT NOT NULL, expires REAL NOT NULL
 );
@@ -329,14 +340,73 @@ class StateStore:
         finally:
             db.close()
 
-    def claim(self, job_id: str, owner: str, seconds: float) -> bool:
+    def claim(self, job_id: str, owner: str, seconds: float, *, project=None,
+              global_limit=None, project_limit=None, feature_id=None, feature_limit=None) -> bool:
         with self._lease_connection() as db:
+            # Serialize reservations across ordinary delivery and every feature pool.
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            if project is not None:
+                active = db.execute(
+                    "SELECT c.project, c.feature_id FROM capacity c JOIN leases l USING(job_id)"
+                    " WHERE l.expires>?", (now,),
+                ).fetchall()
+                if (len(active) >= global_limit
+                        or sum(r[0] == project for r in active) >= project_limit
+                        or (feature_id is not None and
+                            sum(r[1] == feature_id for r in active) >= feature_limit)):
+                    return False
             result = db.execute(
                 "INSERT INTO leases VALUES (?,?,?) ON CONFLICT(job_id) DO UPDATE"
                 " SET owner=excluded.owner, expires=excluded.expires WHERE leases.expires<=?",
-                (job_id, owner, time.time() + seconds, time.time()),
+                (job_id, owner, now + seconds, now),
             )
+            if result.rowcount == 1 and project is not None:
+                db.execute("INSERT OR REPLACE INTO capacity VALUES (?,?,?)",
+                           (job_id, project, feature_id))
             return result.rowcount == 1
+
+    def feature(self, feature_id):
+        row = self.db.execute("SELECT data FROM features WHERE feature_id=?", (feature_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def features(self):
+        return [json.loads(r[0]) for r in self.db.execute("SELECT data FROM features")]
+
+    def save_feature(self, feature_id, data):
+        from .errors import StageBlocked
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            saved = self.feature(feature_id)
+            if saved and saved["spec"] != data["spec"]:
+                raise StageBlocked("feature id already has a different immutable spec", "FeatureConflict")
+            for key, task in data.get("tasks", {}).items():
+                identity = task.get("identity")
+                if not identity:
+                    continue
+                member = self.db.execute(
+                    "SELECT feature_id, task_key FROM feature_members WHERE identity=?", (identity,),
+                ).fetchone()
+                if member and tuple(member) != (feature_id, key):
+                    if not (member[0] == feature_id and data["status"] == "blocked"):
+                        raise StageBlocked(f"{identity} already belongs to another feature task", "FeatureConflict")
+                self.db.execute("INSERT OR IGNORE INTO feature_members VALUES (?,?,?)",
+                                (identity, feature_id, key))
+            self.db.execute(
+                "INSERT INTO features VALUES (?,?) ON CONFLICT(feature_id) DO UPDATE SET data=excluded.data",
+                (feature_id, json.dumps(data)),
+            )
+
+    def feature_member(self, identity):
+        row = self.db.execute("SELECT feature_id, task_key FROM feature_members WHERE identity=?",
+                              (identity,)).fetchone()
+        return tuple(row) if row else None
+
+    def has_legacy_gitlab_members(self):
+        return self.db.execute(
+            "SELECT 1 FROM feature_members WHERE identity LIKE 'gitlab:%'"
+            " AND identity NOT LIKE 'gitlab:https://%' LIMIT 1"
+        ).fetchone() is not None
 
     def renew(self, job_id: str, owner: str, seconds: float) -> bool:
         with self._lease_connection() as db:

@@ -754,3 +754,16 @@ def test_credential_values_cannot_hide_under_token_usage_field_names():
     assert Redactor().clean(payload) == {"tokens": "[REDACTED]", "prompt_tokens": "[REDACTED]",
                                         "completion_tokens": 8}
     assert Redactor().clean({"tokens": None}) == {"tokens": None}
+
+
+@pytest.mark.parametrize("repo", ["42", "group/team/repo"])
+def test_gitlab_delivery_branch_links_use_source_project_url(dashboard, repo):
+    dash, store = dashboard
+    seed(store)
+    project = "https://gitlab.example/prefix/group/team/repo"
+    store.save_delivery("fixture", {"status": "published", "repo": repo,
+                                    "issue": project + "/-/issues/3", "branch": "factory/fix#3",
+                                    "draft_url": project + "/-/merge_requests/7"})
+    detail = dash.snapshot("fixture")[0]
+    assert detail["branch_url"] == project + "/-/tree/factory/fix%233"
+    assert detail["draft_url"] == project + "/-/merge_requests/7"

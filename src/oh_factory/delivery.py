@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .errors import ConfigError, StageBlocked
 from .lease import Lease
-from .scm import GitHub, git, validate_draft
+from .scm import git, validate_draft
 
 
 def issue_snapshot(issue):
@@ -45,16 +45,23 @@ class Delivery:
         self.project = coordinator.config.projects.get(project_name)
         if self.project is None or not self.project.scm:
             raise ConfigError(f"project {project_name!r} is not configured for delivery")
-        p = self.project
-        self.scm = scm if scm is not None else GitHub(p.repo, p.token_env, coordinator.publisher_env, coordinator.agent_env)
+        if scm is not None:
+            coordinator.scms[project_name] = scm
+        self.scm = coordinator.scm(project_name)
 
     def tick(self):
         for issue in self.scm.eligible_issues(self.project.ready_label):
             if not self._eligible(issue):
                 continue
+            try:
+                self._admit(issue)
+            except StageBlocked:
+                continue
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
-            if data and (data.get("status") in ("published", "blocked") or (
+            if data and (data.get("status") == "published" or (
+                data.get("status") == "blocked" and data.get("error_code") != "MRNotReady"
+            ) or (
                 data.get("status") == "dry-run" and self.project.publication == "dry-run"
             )):
                 continue
@@ -69,6 +76,23 @@ class Delivery:
     def _eligible(self, issue):
         return issue.open and self.project.ready_label in issue.labels
 
+    def _admit(self, issue):
+        from .feature import FeatureFactory
+        from .dependencies import dependency_numbers
+        if not self._eligible(issue):
+            raise StageBlocked("issue admission was revoked", "IneligibleIssue")
+        factory = FeatureFactory(self.c)
+        member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
+        if member:
+            return factory.admit(*member, issue)
+        factory.check_unregistered(self.name, issue.number)
+        if "<!-- oh-factory feature-task:" in issue.body:
+            raise StageBlocked("feature issue awaits durable membership reconciliation", "FeatureUnregistered")
+        for number in dependency_numbers(issue.body):
+            if not factory._merged(self.c.issue_identity(self.name, number)):
+                raise StageBlocked("prerequisite has not merged into configured base", "DependencyPending")
+        return None
+
     def _check_requirements(self, issue, data):
         if data.get("issue_snapshot") != issue_snapshot(issue):
             raise StageBlocked(
@@ -78,16 +102,39 @@ class Delivery:
                 "RequirementsChanged",
             )
 
-    def submit(self, number):
+    def _intake(self, number):
         if not isinstance(number, int) or number < 1:
             raise ConfigError("issue number must be a positive integer")
         issue = self.scm.get_issue(number)
         if not self._eligible(issue):
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
+        return issue, self._admit(issue)
+
+    def reserve(self, number):
+        """Reserve shared capacity before a feature worker is dispatched."""
+        _, feature = self._intake(number)
+        return self._reserve(number, feature)
+
+    def _reserve(self, number, feature):
         job_id, owner = self._job_id(number), uuid.uuid4().hex
         p = self.project
-        if not self.store.claim(job_id, owner, p.lease_seconds):
+        feature_project = self.c.config.projects[feature["spec"]["project"]] if feature else None
+        if not self.store.claim(job_id, owner, p.lease_seconds, project=self.name,
+                                global_limit=self.c.config.max_active, project_limit=p.max_active,
+                                feature_id=feature["feature_id"] if feature else None,
+                                feature_limit=feature_project.feature.max_active if feature else None):
             return None
+        return job_id, owner
+
+    def submit(self, number, reservation=None):
+        issue, feature = self._intake(number)
+        reservation = reservation or self._reserve(number, feature)
+        if reservation is None:
+            return None
+        job_id, owner = reservation
+        if job_id != self._job_id(number) or not self.store.owns(job_id, owner):
+            raise StageBlocked("delivery reservation expired or changed", "LeaseLost")
+        p = self.project
         with Lease(self.store, job_id, owner, p.lease_seconds) as lease:
             root = Path(p.workspace).expanduser().resolve() / ".oh-factory-workspaces"
             root.mkdir(parents=True, exist_ok=True)
@@ -97,6 +144,7 @@ class Delivery:
             lock_root.mkdir(parents=True, exist_ok=True)
             with (lock_root / f"{key}.lock").open("w") as lock:
                 try:
+                    self._admit(issue)
                     # A stalled turn must finish before a new owner touches its checkout.
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -121,8 +169,9 @@ class Delivery:
                 except Exception as exc:
                     # A former owner must not overwrite a new owner's state or evidence.
                     lease.check()
-                    data.update(status="blocked", error=str(exc),
-                                error_code=getattr(exc, "code", type(exc).__name__))
+                    code = getattr(exc, "code", type(exc).__name__)
+                    data.update(status="waiting" if code == "MRNotReady" else "blocked",
+                                error=str(exc), error_code=code)
                     self.store.save_delivery(job_id, data)
                     running = [r for r in self.store.stages(job_id) if r.status == "running"]
                     if running:
@@ -225,6 +274,10 @@ class Delivery:
         if not self._eligible(current_issue):
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
         self._check_requirements(current_issue, data)
+        self._admit(current_issue)
+        # Persist the immutable approval before any provider write can interrupt us.
+        data["reviewed_sha"] = sha
+        self.store.save_delivery(job_id, data)
         if p.publication == "dry-run":
             data.update(status="dry-run", reviewed_sha=sha, error=None, error_code=None)
             self.store.save_delivery(job_id, data)
@@ -264,9 +317,11 @@ class Delivery:
             raise StageBlocked("PR metadata exceeds the body limit; shorten check commands or model IDs "
                                "before retrying", "PRBodyTooLarge")
         self._gate(workspace, sha, review, checks, lease)
+        self._admit(self.scm.get_issue(issue.number))
         if remote != sha:
             self.scm.push(workspace, data["branch"], sha, remote)
         self._gate(workspace, sha, review, checks, lease)
+        self._admit(self.scm.get_issue(issue.number))
         draft = self.scm.publish(issue, p.base_branch, data["branch"], sha, body)
         lease.check()
         validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)

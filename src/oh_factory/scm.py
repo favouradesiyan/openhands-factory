@@ -1,4 +1,4 @@
-"""Provider-neutral delivery boundary; GitHub uses gh and credential-free remotes."""
+"""Provider-neutral delivery contracts and trusted Git operations."""
 
 from __future__ import annotations
 
@@ -37,6 +37,26 @@ class Draft:
     body: str
     draft: bool = True
     open: bool = True
+    merged: bool = False
+
+
+@dataclass(frozen=True)
+class WorkItem:
+    id: str
+    number: int
+    namespace: str
+    project: str | None
+    kind: str
+    title: str
+    body: str
+    url: str
+    open: bool
+    parent_id: str | None = None
+
+
+class Tracker(Protocol):
+    def get_work_item(self, namespace: str, number: int) -> WorkItem: ...
+    def children(self, namespace: str, number: int) -> list[WorkItem]: ...
 
 
 def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue):
@@ -44,7 +64,15 @@ def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue
     if (draft.repo != repo or draft.head_repo != repo or draft.base != base
             or draft.branch != branch or marker not in draft.body
             or not draft.draft or not draft.open):
-        raise StageBlocked("existing PR does not match this open draft delivery", "DraftMismatch")
+        raise StageBlocked("existing draft does not match this open draft delivery", "DraftMismatch")
+
+
+def merged_delivery(draft, repo, base, branch, issue, sha=None):
+    """A closed issue alone is never merge evidence; keep delivery ownership checks."""
+    return bool(draft and draft.merged and not draft.open
+                and draft.repo == repo and draft.head_repo == repo and draft.base == base
+                and draft.branch == branch and (sha is None or draft.sha == sha)
+                and f"<!-- oh-factory issue: {issue.url} -->" in draft.body)
 
 
 class SCM(Protocol):
@@ -55,6 +83,8 @@ class SCM(Protocol):
     def remote_head(self, branch: str) -> str | None: ...
     def push(self, workspace: Path, branch: str, sha: str, expected: str | None) -> None: ...
     def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str) -> Draft: ...
+    def find_issue(self, marker: str) -> Issue | None: ...
+    def create_issue(self, title: str, body: str) -> Issue: ...
 
 
 def git(workspace: Path, *args: str, env=None) -> str:
@@ -68,7 +98,37 @@ def git(workspace: Path, *args: str, env=None) -> str:
     return result.stdout.strip()
 
 
-class GitHub:
+class GitRemote:
+    """Shared credential-free checkout and trusted staging for publication."""
+
+    def checkout(self, workspace, base, branch):
+        remote = self.remote
+        workspace.mkdir(parents=True)
+        git(workspace, "init", env=self.agent_env)
+        git(workspace, "remote", "add", "origin", remote, env=self.agent_env)
+        git(workspace, "fetch", "--no-tags", "origin", f"refs/heads/{base}", env=self._git_env())
+        git(workspace, "switch", "-c", branch, "FETCH_HEAD", env=self.agent_env)
+        git(workspace, "config", "user.name", "OpenHands Factory", env=self.agent_env)
+        git(workspace, "config", "user.email", "factory@localhost", env=self.agent_env)
+        # Do not let agent terminals use an ambient credential helper.
+        git(workspace, "config", "credential.helper", "", env=self.agent_env)
+        git(workspace, "config", "core.hooksPath", "/dev/null", env=self.agent_env)
+
+    def push(self, workspace, branch, sha, expected):
+        remote = self.remote
+        # Agent-controlled git config must never execute with publisher credentials.
+        with tempfile.TemporaryDirectory(prefix="oh-factory-publish-") as directory:
+            staging = Path(directory)
+            bundle = staging / "reviewed.bundle"
+            git(workspace, "bundle", "create", str(bundle), branch, env=self.agent_env)
+            git(staging, "init", "--bare", "repo.git", env=self.agent_env)
+            trusted = staging / "repo.git"
+            git(trusted, "fetch", str(bundle), f"refs/heads/{branch}", env=self.agent_env)
+            git(trusted, "push", f"--force-with-lease=refs/heads/{branch}:{expected or ''}",
+                remote, f"{sha}:refs/heads/{branch}", env=self._git_env())
+
+
+class GitHub(GitRemote):
     def __init__(self, repo: str, token_env: str, env=None, agent_env=None):
         self.repo = repo
         self.env = dict(os.environ if env is None else env)
@@ -114,12 +174,24 @@ class GitHub:
             raise StageBlocked("source must be an issue", "IneligibleIssue")
         return self._issue(data)
 
+    def find_issue(self, marker):
+        pages = self._api(f"repos/{self.repo}/issues?state=all&per_page=100", pages=True)
+        matches = [self._issue(i) for page in pages for i in page
+                   if "pull_request" not in i and marker in (i["body"] or "")]
+        if len(matches) > 1:
+            raise StageBlocked("multiple issues match the feature task marker", "FeatureConflict")
+        return matches[0] if matches else None
+
+    def create_issue(self, title, body):
+        # Created children are deliberately unlabeled until a maintainer admits them.
+        return self._issue(self._api(f"repos/{self.repo}/issues", "POST", {"title": title, "body": body}))
+
     @staticmethod
     def _draft(p):
         return Draft(p["number"], p["html_url"], p["base"]["repo"]["full_name"],
                      p["head"]["repo"]["full_name"] if p["head"]["repo"] else "",
                      p["base"]["ref"], p["head"]["ref"], p["head"]["sha"],
-                     p["body"] or "", p["draft"], p["state"] == "open")
+                     p["body"] or "", p["draft"], p["state"] == "open", bool(p.get("merged_at")))
 
     def find_draft(self, branch):
         query = urlencode({"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}",
@@ -137,36 +209,12 @@ class GitHub:
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}", GIT_TERMINAL_PROMPT="0")
         return env
 
-    def checkout(self, workspace, base, branch):
-        workspace.mkdir(parents=True)
-        git(workspace, "init", env=self.agent_env)
-        git(workspace, "remote", "add", "origin", self.remote, env=self.agent_env)
-        git(workspace, "fetch", "--no-tags", "origin", f"refs/heads/{base}", env=self._git_env())
-        git(workspace, "switch", "-c", branch, "FETCH_HEAD", env=self.agent_env)
-        git(workspace, "config", "user.name", "OpenHands Factory", env=self.agent_env)
-        git(workspace, "config", "user.email", "factory@localhost", env=self.agent_env)
-        # Do not let agent terminals use an ambient credential helper.
-        git(workspace, "config", "credential.helper", "", env=self.agent_env)
-        git(workspace, "config", "core.hooksPath", "/dev/null", env=self.agent_env)
-
     def remote_head(self, branch):
         # matching-refs returns [] for an absent branch, without suppressing API errors.
         from urllib.parse import quote
         refs = self._api(f"repos/{self.repo}/git/matching-refs/{quote('heads/' + branch, safe='/')}")
         matches = [r["object"]["sha"] for r in refs if r["ref"] == f"refs/heads/{branch}"]
         return matches[0] if matches else None
-
-    def push(self, workspace, branch, sha, expected):
-        # Agent-controlled git config must never execute with publisher credentials.
-        with tempfile.TemporaryDirectory(prefix="oh-factory-publish-") as directory:
-            staging = Path(directory)
-            bundle = staging / "reviewed.bundle"
-            git(workspace, "bundle", "create", str(bundle), branch, env=self.agent_env)
-            git(staging, "init", "--bare", "repo.git", env=self.agent_env)
-            trusted = staging / "repo.git"
-            git(trusted, "fetch", str(bundle), f"refs/heads/{branch}", env=self.agent_env)
-            git(trusted, "push", f"--force-with-lease=refs/heads/{branch}:{expected or ''}",
-                self.remote, f"{sha}:refs/heads/{branch}", env=self._git_env())
 
     def publish(self, issue, base, branch, sha, body):
         existing = self.find_draft(branch)
