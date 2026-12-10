@@ -83,6 +83,7 @@ class Delivery:
         member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
         if member:
             return factory.admit(*member, issue)
+        factory.check_unregistered(self.name, issue.number)
         if "<!-- oh-factory feature-task:" in issue.body:
             raise StageBlocked("feature issue awaits durable membership reconciliation", "FeatureUnregistered")
         for number in dependency_numbers(issue.body):

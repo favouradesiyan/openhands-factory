@@ -633,13 +633,29 @@ def test_gitlab_alias_dependencies_cannot_hide_cycles(gitlab_feature):
     assert graph['status'] == 'blocked' and graph['error_code'] == 'DependencyCycle'
 
 
-def test_canonical_gitlab_manifest_repo_retains_admission(gitlab_feature):
+@pytest.mark.parametrize("configured,manifest", [("42", REPO), (REPO, "42"), ("42", f"{API}/projects/42")])
+def test_gitlab_manifest_repo_aliases_retain_admission(gitlab_feature, configured, manifest):
     from oh_factory.delivery import Delivery
-    _, _, issues, c, factory = gitlab_feature
+    cfg, _, issues, c, factory = gitlab_feature
+    cfg.projects["demo"].repo = configured
     graph = factory.import_spec('f', {'project': 'demo', 'approved': False, 'tasks': [
-        {'key': 'a', 'repo': f'{API}/projects/42', 'issue': 3},
+        {'key': 'a', 'repo': manifest, 'issue': 3},
     ]})
     assert graph['status'] == 'pending'
     with pytest.raises(StageBlocked) as exc:
         Delivery(c, 'demo')._admit(issues[3])
     assert exc.value.code == 'ApprovalRequired'
+
+
+def test_old_unregistered_alias_import_cannot_be_admitted_as_ordinary_issue(gitlab_feature):
+    from oh_factory.delivery import Delivery
+    _, store, issues, c, factory = gitlab_feature
+    raw = {'project': 'demo', 'approved': False,
+           'tasks': [{'key': 'a', 'repo': REPO, 'issue': 3}]}
+    # Reproduce the persisted shape written before manifest aliases resolved.
+    store.save_feature('old', {'feature_id': 'old', 'spec': raw, 'status': 'blocked',
+                              'error_code': 'RepoMappingMissing', 'error': 'missing mapping',
+                              'tasks': {'a': {**raw['tasks'][0], 'deps': []}}})
+    with pytest.raises(StageBlocked) as exc:
+        Delivery(c, 'demo')._admit(issues[3])
+    assert exc.value.code == 'FeatureReconciliationRequired'

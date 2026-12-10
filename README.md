@@ -129,6 +129,8 @@ delivery; each configured mapping on that instance must be readable.
 Dependency references are normalized before cycle and merge checks. Legacy saved
 GitLab memberships without an instance identifier block with
 `FeatureReconciliationRequired`; reconcile that state before delivery.
+Manifest tasks accept numeric, path and canonical repository aliases. Older failed
+imports without child membership also block ordinary admission until reconciled.
 
 The project API's HTTPS clone URL must use the configured instance origin
 (scheme, host and port). Other clone hosts and credential-bearing URLs block
@@ -140,6 +142,8 @@ linking the source and reviewed commit, then reconciles retries to that same MR.
 A response without an MR head SHA is re-read up to three times before blocking
 with `MRNotReady`; retry publication once GitLab has prepared the MR. Exact-SHA
 and ownership checks still apply.
+Feature scheduling treats this preparation delay as waiting and reads the MR again
+on the next tick, including recovery of older graphs blocked with `MRNotReady`.
 An existing ready, closed, merged, foreign-source or mismatched MR blocks publication.
 Maintainers control readiness and merging.
 

@@ -69,7 +69,7 @@ class FeatureFactory:
     def _mapped(self, repo, provider=None):
         matches = [(name, p) for name, p in self.c.config.projects.items()
                    if p.scm and (provider is None or p.scm == provider) and
-                   (p.repo == repo or (p.scm == "gitlab" and (provider == "gitlab" or repo.startswith("https://"))
+                   (p.repo == repo or (p.scm == "gitlab"
                                       and repo in self.c.scm(name).repo_aliases))]
         if len(matches) != 1:
             raise StageBlocked(f"repository needs exactly one project mapping: {repo}", "RepoMappingMissing")
@@ -82,6 +82,17 @@ class FeatureFactory:
         provider, repo, number = match.groups()
         name, project = self._mapped(repo, provider)
         return name, project, int(number)
+
+    def check_unregistered(self, project, number):
+        """Old failed imports must not turn feature children into ordinary issues."""
+        p = self._project(project)
+        aliases = self.c.scm(project).repo_aliases if p.scm == "gitlab" else {p.repo}
+        for graph in self.store.features():
+            for task in graph["tasks"].values():
+                if (task.get("issue") == number and not task.get("identity")
+                        and task["repo"] in aliases):
+                    raise StageBlocked("feature child awaits durable membership reconciliation",
+                                       "FeatureReconciliationRequired")
 
     def _canonical_reference(self, ref):
         name, _, number = self._reference(ref)
@@ -285,7 +296,7 @@ class FeatureFactory:
         data = self.store.feature(feature_id)
         if data is None:
             raise ConfigError(f"unknown feature {feature_id!r}")
-        if data["status"] == "blocked":
+        if data["status"] == "blocked" and data.get("error_code") != "MRNotReady":
             return data
         try:
             p = self._project(data["spec"]["project"])
@@ -299,7 +310,12 @@ class FeatureFactory:
         with Lease(self.store, lease_id, owner, p.lease_seconds) as lease:
             data = self.store.feature(feature_id)
             if data["status"] == "blocked":
-                return data
+                if data.get("error_code") != "MRNotReady":
+                    return data
+                # Older schedulers persisted temporary MR preparation as terminal.
+                data.update(status="waiting", error=None, error_code=None)
+                lease.check()
+                self.store.save_feature(feature_id, data)
             try:
                 self._validate(data)
                 self._materialize(data, lease)
@@ -364,7 +380,7 @@ class FeatureFactory:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
                 data["status"] = "completed" if all(t["status"] == "merged" for t in data["tasks"].values()) else "waiting"
             except StageBlocked as exc:
-                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled") else "blocked",
+                data.update(status="waiting" if exc.code in ("ApprovalRequired", "TrackerWritesDisabled", "MRNotReady") else "blocked",
                             error_code=exc.code, error=str(exc))
             lease.check()
             self.store.save_feature(feature_id, data)
