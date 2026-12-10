@@ -13,7 +13,7 @@ from contextlib import ExitStack
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .dependencies import dependency_numbers
-from .delivery import Delivery, issue_snapshot
+from .delivery import Delivery, approved, issue_snapshot
 from .errors import ConfigError, StageBlocked
 from .lease import Lease
 from .scm import merged_delivery
@@ -273,10 +273,25 @@ class FeatureFactory:
         if member:
             feature_id, key = member
             self._check_requirements(self.store.feature(feature_id)["tasks"][key], issue)
-        saved = self.store.delivery(f"{name}:issue-{number}")
         branch = f"{p.branch_prefix}issue-{number}"
-        return merged_delivery(scm.find_draft(branch), p.repo, p.base_branch, branch, issue,
-                               saved.get("reviewed_sha") if saved else None)
+        draft = scm.find_draft(branch)
+        if not merged_delivery(draft, p.repo, p.base_branch, branch, issue):
+            return False
+        saved = self.store.delivery(f"{name}:issue-{number}")
+        expected = saved.get("reviewed_sha") if saved else None
+        if saved and not expected:
+            # Older interrupted publications saved checks/review but not reviewed_sha.
+            review = next((r for r in self.store.stages(f"{name}:issue-{number}")
+                           if r.stage == "diff_reviewer"), None)
+            checks = saved.get("checks") or {}
+            if not (review and review.status == "completed" and review.evidence_id
+                    and approved(review.output or "") and review.input_sha
+                    and checks.get("status") == "passed"
+                    and checks.get("sha") == review.input_sha):
+                raise StageBlocked("delivery lacks validated exact-head review and checks",
+                                   "ReviewEvidenceMissing")
+            expected = review.input_sha
+        return merged_delivery(draft, p.repo, p.base_branch, branch, issue, expected)
 
     def admit(self, feature_id, key, issue):
         data = self.store.feature(feature_id)
@@ -326,7 +341,8 @@ class FeatureFactory:
                         task.update(status="merged", error=None, error_code=None)
                         continue
                     saved = self.store.delivery(f"{task['project']}:issue-{task['issue']}")
-                    if saved and (saved["status"] in ("published", "blocked") or
+                    if saved and (saved["status"] == "published" or
+                                  (saved["status"] == "blocked" and saved.get("error_code") != "MRNotReady") or
                                   (saved["status"] == "dry-run" and
                                    self._project(task["project"]).publication == "dry-run")):
                         task.update(status=saved["status"], error=saved.get("error"),

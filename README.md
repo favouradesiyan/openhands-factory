@@ -139,9 +139,11 @@ redirects are disabled. Publisher credentials remain transient and origin-scoped
 
 Publication defaults to `dry-run`. Enabled publication creates a `Draft: ` MR
 linking the source and reviewed commit, then reconciles retries to that same MR.
-A response without an MR head SHA is re-read up to three times before blocking
-with `MRNotReady`; retry publication once GitLab has prepared the MR. Exact-SHA
-and ownership checks still apply.
+A response without an MR head SHA is re-read up to three times before returning
+`MRNotReady`. Delivery waits and retries on a later tick once GitLab has prepared
+the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
+before publication; older interrupted deliveries require matching passed checks
+and exact-head review evidence before a merged MR can complete a feature.
 Feature scheduling treats this preparation delay as waiting and reads the MR again
 on the next tick, including recovery of older graphs blocked with `MRNotReady`.
 An existing ready, closed, merged, foreign-source or mismatched MR blocks publication.

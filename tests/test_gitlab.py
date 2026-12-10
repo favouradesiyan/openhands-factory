@@ -659,3 +659,111 @@ def test_old_unregistered_alias_import_cannot_be_admitted_as_ordinary_issue(gitl
     with pytest.raises(StageBlocked) as exc:
         Delivery(c, 'demo')._admit(issues[3])
     assert exc.value.code == 'FeatureReconciliationRequired'
+
+
+@pytest.fixture
+def unprepared_delivery(delivery, monkeypatch):
+    cfg, store, local, agents, _ = delivery
+    p = cfg.projects["demo"]
+    p.scm, p.repo, p.gitlab_api_url, p.publication = "gitlab", REPO, API, "enabled"
+    p.feature.approval = "approved-spec"
+    adapter = GitLab(REPO, "TOKEN", API, env={"TOKEN": "sentinel"})
+    adapter._project_data = PROJECT
+    monkeypatch.setattr(adapter, "checkout", local.checkout)
+    monkeypatch.setattr(adapter, "push", local.push)
+    monkeypatch.setattr(adapter, "remote_head", local.remote_head)
+    monkeypatch.setattr("oh_factory.gitlab.time.sleep", lambda _: None)
+    state = {"record": None, "ready": False, "labels": ["factory:ready"], "writes": []}
+    def api(path, method="GET", data=None, **kwargs):
+        if path.endswith("/issues/3"):
+            return issue_json(labels=state["labels"])
+        if kwargs.get("pages"):
+            return [{"iid": 7}] if state["record"] else []
+        if method in ("POST", "PUT"):
+            state["writes"].append(method)
+            state["record"] = draft_json(description=data["description"], sha=local.remote)
+        return {**state["record"], "sha": state["record"]["sha"] if state["ready"] else None}
+    monkeypatch.setattr(adapter, "_api", api)
+    monkeypatch.setattr(adapter, "eligible_issues", lambda label: [adapter.get_issue(3)])
+    c = Coordinator(cfg, store, agents.factory, skip_preflight=True, scms={"demo": adapter})
+    return cfg, store, adapter, agents, c, state
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unprepared_publication_is_retried_without_rebuilding(unprepared_delivery, legacy):
+    cfg, store, adapter, agents, c, state = unprepared_delivery
+    waiting = c.submit("demo", 3)
+    assert waiting["status"] == "waiting" and waiting["error_code"] == "MRNotReady"
+    assert waiting["reviewed_sha"] == waiting["checks"]["sha"]
+    if legacy:
+        waiting["status"] = "blocked"
+        waiting.pop("reviewed_sha")
+        store.save_delivery(waiting["job_id"], waiting)
+    before = list(agents.calls)
+    state["ready"] = True
+    restarted_store = StateStore(store.path)
+    try:
+        restarted = Coordinator(cfg, restarted_store, agents.factory, skip_preflight=True, scms={"demo": adapter})
+        result = restarted.tick("demo")
+        assert result["status"] == "published"
+        assert result["reviewed_sha"] == waiting["checks"]["sha"]
+        assert state["writes"] == ["POST", "PUT"]
+        assert agents.calls == before
+    finally:
+        restarted_store.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("changed_sha", [False, True])
+def test_unprepared_creation_requires_reviewed_sha_before_feature_completion(unprepared_delivery, legacy, changed_sha):
+    from oh_factory.feature import FeatureFactory
+    cfg, store, adapter, agents, c, state = unprepared_delivery
+    factory = FeatureFactory(c)
+    graph = factory.import_spec("f", {"project": "demo", "approved": True,
+                                      "tasks": [{"key": "a", "repo": REPO, "issue": 3}]})
+    waiting = c.submit("demo", 3)
+    assert waiting["error_code"] == "MRNotReady"
+    if legacy:
+        waiting.pop("reviewed_sha", None)
+        waiting["status"] = "blocked"
+        store.save_delivery(waiting["job_id"], waiting)
+        graph.update(status="blocked", error_code="MRNotReady", error="preparing")
+        store.save_feature("f", graph)
+    state["ready"] = True
+    state["labels"] = []  # No new worker is eligible if the merged SHA is rejected.
+    state["record"].update(state="merged", draft=False,
+                            sha="unreviewed" if changed_sha else waiting["checks"]["sha"])
+    restarted_store = StateStore(store.path)
+    try:
+        restarted = Coordinator(cfg, restarted_store, agents.factory, skip_preflight=True, scms={"demo": adapter})
+        result = FeatureFactory(restarted).tick("f")
+        assert (result["status"] == "completed") is not changed_sha
+        assert (result["tasks"]["a"]["status"] == "merged") is not changed_sha
+        assert len(agents.calls) == 4
+    finally:
+        restarted_store.close()
+
+
+@pytest.mark.parametrize("invalid", ["missing", "incomplete", "rejected", "different-sha", "failed-checks"])
+def test_legacy_merged_delivery_without_valid_evidence_blocks(unprepared_delivery, invalid):
+    from oh_factory.feature import FeatureFactory
+    _, store, _, _, c, state = unprepared_delivery
+    saved = c.submit("demo", 3)
+    saved.pop("reviewed_sha")
+    if invalid == "missing":
+        with store.db:
+            store.db.execute("DELETE FROM stages WHERE job_id=? AND stage='diff_reviewer'", (saved["job_id"],))
+    elif invalid in ("incomplete", "rejected", "different-sha"):
+        field, value = {"incomplete": ("status", "blocked"),
+                        "rejected": ("output", "VERDICT: REJECT"),
+                        "different-sha": ("input_sha", "other")}[invalid]
+        with store.db:
+            store.db.execute(f"UPDATE stages SET {field}=? WHERE job_id=? AND stage='diff_reviewer'", (value, saved["job_id"]))
+    else:
+        saved["checks"]["status"] = "failed"
+    store.save_delivery(saved["job_id"], saved)
+    state["ready"] = True
+    state["record"].update(state="merged", draft=False)
+    with pytest.raises(StageBlocked) as exc:
+        FeatureFactory(c)._merged(c.issue_identity("demo", 3))
+    assert exc.value.code == "ReviewEvidenceMissing"

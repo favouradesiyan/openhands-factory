@@ -59,7 +59,9 @@ class Delivery:
                 continue
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
-            if data and (data.get("status") in ("published", "blocked") or (
+            if data and (data.get("status") == "published" or (
+                data.get("status") == "blocked" and data.get("error_code") != "MRNotReady"
+            ) or (
                 data.get("status") == "dry-run" and self.project.publication == "dry-run"
             )):
                 continue
@@ -164,8 +166,9 @@ class Delivery:
                 except Exception as exc:
                     # A former owner must not overwrite a new owner's state or evidence.
                     lease.check()
-                    data.update(status="blocked", error=str(exc),
-                                error_code=getattr(exc, "code", type(exc).__name__))
+                    code = getattr(exc, "code", type(exc).__name__)
+                    data.update(status="waiting" if code == "MRNotReady" else "blocked",
+                                error=str(exc), error_code=code)
                     self.store.save_delivery(job_id, data)
                     running = [r for r in self.store.stages(job_id) if r.status == "running"]
                     if running:
@@ -265,6 +268,9 @@ class Delivery:
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
         self._check_requirements(current_issue, data)
         self._admit(current_issue)
+        # Persist the immutable approval before any provider write can interrupt us.
+        data["reviewed_sha"] = sha
+        self.store.save_delivery(job_id, data)
         if p.publication == "dry-run":
             data.update(status="dry-run", reviewed_sha=sha, error=None, error_code=None)
             self.store.save_delivery(job_id, data)
