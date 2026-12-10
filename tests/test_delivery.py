@@ -2,6 +2,9 @@
 
 import json
 import os
+import re
+import shlex
+import sys
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -14,7 +17,7 @@ from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import approved
 from oh_factory.errors import StageBlocked
 from oh_factory.executors import StageResult
-from oh_factory.scm import Draft, Issue, git
+from oh_factory.scm import Draft, Issue, git, validate_draft
 from oh_factory.state import StateStore
 
 
@@ -62,6 +65,7 @@ class FakeSCM:
         self.remote = sha
 
     def publish(self, issue, base, branch, sha, body):
+        assert len(body) <= 65_536
         if self.draft:
             self.updates += 1
             self.draft = replace(self.draft, body=body)
@@ -92,8 +96,6 @@ class Agents:
                     outer.hooks[name](workspace)
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
-                    git(workspace, "add", "answer.txt")
-                    git(workspace, "commit", "-m", "Add answer")
                 output = outer.replies.get(name, "Spec" if name == "planner" else "VERDICT: APPROVE")
                 return StageResult(f"conversation-{len(outer.calls)}", output, {})
 
@@ -183,6 +185,81 @@ def test_restart_after_draft_creation_adopts_one_draft(delivery):
     assert scm.creates == scm.pushes == 1
     assert scm.updates == 1
     assert "Closes https://github.com/owner/repo/issues/3" in scm.draft.body
+
+
+@pytest.mark.parametrize("verbose", ["checks", "planner", "diff_reviewer"])
+def test_large_pr_body_preserves_publication_metadata(delivery, verbose):
+    cfg, store, scm, agents, _ = delivery
+    enable(delivery)
+    if verbose == "checks":
+        cfg.projects["demo"].checks.append(
+            f'{shlex.quote(sys.executable)} -c "import sys; print(\'o\' * 70000); '
+            'print(\'e\' * 70000, file=sys.stderr)"'
+        )
+    else:
+        agents.replies[verbose] = "Details\n" * 12000 + "\nVERDICT: APPROVE"
+    result = submit(delivery)
+    assert result["status"] == "published", result
+    assert scm.pushes == scm.creates == 1
+    summary, metadata = scm.draft.body.split("\n\n---\n\n")
+    assert len(summary) <= 50_000
+    assert "[truncated; full output is retained in local evidence]" in summary
+    fences = [l for l in summary.splitlines() if re.fullmatch(r"`{3,}(text)?", l)]
+    assert len(fences) % 2 == 0, "a code fence was left open"
+    assert "Review:" in summary  # truncating one section never drops a later one
+    assert len(scm.draft.body) <= 65_536
+    assert f"<!-- oh-factory issue: {scm.issues[3].url} -->" in metadata
+    assert f"Closes {scm.issues[3].url}" in metadata
+    assert f"Reviewed commit: `{result['reviewed_sha']}`" in metadata
+    for command in cfg.projects["demo"].checks:
+        assert f"- PASS: `{command}`" in metadata
+    assert "AI-assisted" in metadata
+    for row in store.stages(result["job_id"]):
+        assert row.evidence_id in metadata
+        assert f"{row.role}={row.model}" in metadata
+    validate_draft(scm.draft, "owner/repo", "main", "factory/issue-3", scm.issues[3])
+    assert scm.draft.sha == result["reviewed_sha"]
+
+
+def test_fenced_uses_a_fence_longer_than_any_backtick_run_in_the_text():
+    from oh_factory.delivery import _fenced
+
+    out = _fenced("before\n```python\nx\n```\nafter", 1000)
+    assert out.startswith("````text\n") and out.endswith("\n````")
+    assert "[truncated" in _fenced("x" * 50, 10)
+
+
+def test_implementer_leaves_changes_uncommitted_and_the_coordinator_commits(delivery):
+    cfg, store, scm, agents, _ = delivery
+    enable(delivery)
+    seen = {}
+    agents.hooks["diff_reviewer"] = lambda ws: seen.update(
+        log=git(ws, "log", "--format=%an|%s", "-1"), status=git(ws, "status", "--porcelain"))
+    result = submit(delivery)
+    assert result["status"] == "published", result
+    assert seen["status"] == ""
+    assert seen["log"].endswith("|Implement demo:issue-3")  # made by the coordinator, not the agent
+
+
+def test_oversized_pr_metadata_blocks_before_push(delivery):
+    enable(delivery)
+    delivery[0].profiles["planner"].model = "m" * 66000
+    result = submit(delivery)
+    assert result["error_code"] == "PRBodyTooLarge"
+    assert delivery[2].pushes == delivery[2].creates == 0
+
+
+def test_ai_disclosure_uses_completed_roles_on_resume(delivery):
+    cfg, store, scm, _, _ = delivery
+    result = submit(delivery)
+    original_models = [r.model for r in store.stages(result["job_id"])]
+    for role in agents_role_names():
+        cfg.profiles[role].model = f"new-{role}"
+    enable(delivery)
+    assert submit(delivery)["status"] == "published"
+    for model in original_models:
+        assert model in scm.draft.body
+    assert "new-planner" not in scm.draft.body
 
 
 @pytest.mark.parametrize("stage", ["plan_reviewer", "diff_reviewer"])
@@ -346,6 +423,43 @@ def test_label_revoked_during_turn_blocks(delivery):
     agents.hooks["implementer"] = lambda w: scm.issues.update({3: replace(scm.issues[3], labels=())})
     assert submit(delivery)["error_code"] == "IneligibleIssue"
     assert scm.pushes == 0
+
+
+@pytest.mark.parametrize("field", ["title", "body"])
+def test_requirements_changed_during_turn_block_publication(delivery, field):
+    _, store, scm, agents, _ = delivery
+    enable(delivery)
+    agents.hooks["diff_reviewer"] = lambda w: scm.issues.update({
+        3: replace(scm.issues[3], **{field: "Changed requirements"})
+    })
+    result = submit(delivery)
+    assert result["status"] == "blocked" and result["error_code"] == "RequirementsChanged"
+    assert "stale requirements" in result["error"] and "retry" in result["error"]
+    assert len(result["issue_snapshot"]) == 64
+    assert store.delivery(result["job_id"])["issue_snapshot"] == result["issue_snapshot"]
+    assert scm.pushes == scm.creates == 0
+
+
+@pytest.mark.parametrize("field", ["title", "body", "missing_snapshot"])
+def test_resume_cannot_rebind_issue_snapshot(delivery, field):
+    cfg, store, scm, agents, _ = delivery
+    initial = submit(delivery)
+    before = list(agents.calls)
+    if field == "missing_snapshot":
+        legacy = dict(initial)
+        del legacy["issue_snapshot"]
+        store.save_delivery(initial["job_id"], legacy)
+    else:
+        scm.issues[3] = replace(scm.issues[3], **{field: "Changed requirements"})
+    enable(delivery)
+    store.close()
+    store = StateStore(cfg.state_db)
+    result = Coordinator(cfg, store, agents.factory, skip_preflight=True).tick("demo", scm)
+    assert result["status"] == "blocked" and result["error_code"] == "RequirementsChanged"
+    assert result.get("issue_snapshot") == (None if field == "missing_snapshot" else initial["issue_snapshot"])
+    assert agents.calls == before
+    assert scm.pushes == scm.creates == 0
+    store.close()
 
 
 def test_submit_and_tick_respect_existing_lease(delivery):

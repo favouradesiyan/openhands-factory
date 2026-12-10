@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import shutil
 import os
 import signal
@@ -15,6 +16,20 @@ from pathlib import Path
 from .errors import ConfigError, StageBlocked
 from .lease import Lease
 from .scm import GitHub, git, validate_draft
+
+
+def issue_snapshot(issue):
+    return hashlib.sha256(json.dumps([issue.title, issue.body]).encode()).hexdigest()
+
+
+def _fenced(text: str, limit: int) -> str:
+    """Return text, truncated to limit characters, inside a fence longer than any backtick run."""
+    notice = "\n[truncated; full output is retained in local evidence]"
+    if len(text) > limit:
+        text = text[:limit] + notice
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{text}\n{fence}"
 
 
 def approved(output: str) -> bool:
@@ -54,6 +69,15 @@ class Delivery:
     def _eligible(self, issue):
         return issue.open and self.project.ready_label in issue.labels
 
+    def _check_requirements(self, issue, data):
+        if data.get("issue_snapshot") != issue_snapshot(issue):
+            raise StageBlocked(
+                "issue title/body changed since intake, or the saved snapshot is missing. The factory will not "
+                "publish against stale requirements. Restore the original issue text to continue; "
+                "there is no automated re-plan yet (a `retry` command is tracked in issue #15)",
+                "RequirementsChanged",
+            )
+
     def submit(self, number):
         if not isinstance(number, int) or number < 1:
             raise ConfigError("issue number must be a positive integer")
@@ -83,11 +107,13 @@ class Delivery:
                             "branch": f"{p.branch_prefix}issue-{number}", "issue": issue.url}
                 if data is None:
                     data = {**identity, "workspace": str(root / key), "status": "pending",
+                            "issue_snapshot": issue_snapshot(issue),
                             "task": f"{issue.title}\n\n{issue.body}\n\nSource: {issue.url}"}
                     self.store.save_delivery(job_id, data)
                 try:
                     if any(data[k] != v for k, v in identity.items()):
                         raise StageBlocked("delivery repository, base, branch or source changed", "SourceMismatch")
+                    self._check_requirements(issue, data)
                     self._deliver(job_id, issue, data, lease)
                 except Exception as exc:
                     # A former owner must not overwrite a new owner's state or evidence.
@@ -137,8 +163,9 @@ class Delivery:
                    + task + "\n\nSpec:\n" + (spec.output or ""), spec.model)
         if not approved(plan.output or ""):
             raise StageBlocked("spec review rejected or malformed", "ReviewRejected")
-        implementation = run("implementer", "Implement the approved spec. Run its checks and commit all changes "
-                             "on the current branch.\n\n" + task + "\n\nSpec:\n" + (spec.output or ""))
+        implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
+                             "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or ""))
+        self._commit_work(workspace, job_id)
         sha = self._head(workspace)
         self._clean(workspace)
         self._git(workspace, "merge-base", "--is-ancestor", data["base_sha"], sha)
@@ -187,8 +214,10 @@ class Delivery:
             raise StageBlocked("diff review rejected or malformed", "ReviewRejected")
         self._gate(workspace, sha, review, checks, lease)
         # Admission can be revoked while an agent is running.
-        if not self._eligible(self.scm.get_issue(issue.number)):
+        current_issue = self.scm.get_issue(issue.number)
+        if not self._eligible(current_issue):
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
+        self._check_requirements(current_issue, data)
         if p.publication == "dry-run":
             data.update(status="dry-run", reviewed_sha=sha, error=None, error_code=None)
             self.store.save_delivery(job_id, data)
@@ -200,14 +229,35 @@ class Delivery:
         # This slice publishes one immutable implementation; no remote edits are adopted.
         if remote not in (None, sha) or (existing and (existing.sha != sha or remote != existing.sha)):
             raise StageBlocked("remote branch differs from reviewed SHA", "HeadMismatch")
+        results = checks["results"]
+        per_check = max(500, 12_000 // max(1, len(results)))
+        check_output = "\n\n".join(
+            f"`{r['command']}` (exit {r['exit_code']}):\n"
+            + _fenced(f"{r.get('stdout', '')}{r.get('stderr', '')}", per_check)
+            for r in results
+        )
+        # Each section is bounded and fenced on its own, so truncation can never leave a code
+        # block open or drop a later section.
+        summary = (f"Spec:\n{_fenced(spec.output or '', 15_000)}\n\n"
+                   f"Check output:\n{check_output}\n\n"
+                   f"Review:\n{_fenced(review.output or '', 15_000)}")
+        stages = self.store.stages(job_id)
+        check_summary = "\n".join(
+            f"- {'PASS' if r['exit_code'] == 0 else 'FAIL'}: `{r['command']}`"
+            for r in checks["results"]
+        )
+        evidence = ", ".join(f"{r.stage}: `{r.evidence_id}`" for r in stages)
+        models = ", ".join(f"{r.role}={r.model}" for r in stages)
+        body = (f"{summary}\n\n---\n\n<!-- oh-factory issue: {issue.url} -->\nCloses {issue.url}\n\n"
+                f"Reviewed commit: `{sha}`\n\nChecks:\n{check_summary}\n\nEvidence: {evidence}\n\n"
+                f"AI-assisted by OpenHands factory (roles/models used): {models}.")
+        if len(body) > 65_536:
+            raise StageBlocked("PR metadata exceeds the body limit; shorten check commands or model IDs "
+                               "before retrying", "PRBodyTooLarge")
         self._gate(workspace, sha, review, checks, lease)
         if remote != sha:
             self.scm.push(workspace, data["branch"], sha, remote)
         self._gate(workspace, sha, review, checks, lease)
-        body = (f"<!-- oh-factory issue: {issue.url} -->\nCloses {issue.url}\n\n"
-                f"Reviewed commit: `{sha}`\n\nSpec:\n{spec.output}\n\n"
-                f"Checks:\n```json\n{json.dumps(checks, indent=2)}\n```\n\n"
-                f"Review ({review.model}, {review.evidence_id}):\n{review.output}")
         draft = self.scm.publish(issue, p.base_branch, data["branch"], sha, body)
         lease.check()
         validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)
@@ -219,6 +269,15 @@ class Delivery:
 
     def _git(self, workspace, *args):
         return git(workspace, *args, env=self.c.agent_env)
+
+    def _commit_work(self, workspace, job_id):
+        """Commit the implementer's working-tree changes with the coordinator's identity.
+
+        Idempotent: a clean tree (already committed, or a restart after this step) is left as is.
+        """
+        if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
+            self._git(workspace, "add", "-A")
+            self._git(workspace, "commit", "-m", f"Implement {job_id}")
 
     def _head(self, workspace):
         return self._git(workspace, "rev-parse", "HEAD")

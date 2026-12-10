@@ -31,6 +31,9 @@ for the live checks that need your login.
 
 ## GitHub issue to draft
 
+See [OpenHands station interoperability](docs/interop.md) for triage, review and
+watchdog integration, current handoff limits and revision ownership.
+
 Start with [examples/github.toml](examples/github.toml). Set the allowlisted `repo`,
 explicit model IDs and check commands for your sandbox. Install `git` and `gh` and
 export the configured publisher token and agent API keys on the trusted runner.
