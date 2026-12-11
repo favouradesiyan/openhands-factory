@@ -356,6 +356,9 @@ class AutofixFactory:
             lease.check()
             if finding["fingerprint"] == exclude:
                 continue
+            if finding["repo"] != self._repo() or finding["base"] != self.p.base_branch:
+                outstanding += 1
+                continue
             number = finding.get("issue_number")
             if (not number and finding.get("promotion_intent") == "create"
                     and (finding["source_sha"] != current_sha or not self._complete(finding))):

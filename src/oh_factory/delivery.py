@@ -135,6 +135,8 @@ class Delivery:
                     else code in ("RuntimeError", "TimeoutError", "ConnectionError", "OSError", "EOFError")))
 
     def can_reacquire(self, issue, data, finding):
+        self._check_destination(issue.number)
+        self._check_checkout_source(data)
         if (not self._eligible(issue) or data.get("autofix_fingerprint") != finding["fingerprint"]
                 or finding.get("delivery_job") != self._job_id(issue.number)
                 or finding.get("issue_identity") != self.c.issue_identity(self.name, issue.number)
@@ -412,6 +414,8 @@ class Delivery:
                         self._check_requirements(issue, data)
                         self._check_restart_checkout(root / key, data["branch"], next(iter(heads)))
                         self._check_checkout_source({**data, "base_sha": next(iter(heads))})
+                        if p.scm == "gitlab" and p.publication == "enabled":
+                            self.scm.require_safe_publication()
                         data["base_sha"] = next(iter(heads))
                         data.pop("restart_checkout_sha")
                         self.store.save_delivery(job_id, data, owner=owner)
@@ -440,9 +444,12 @@ class Delivery:
                     expected = None
                     recovering = False
                     restart_checkout_sha = None
+                    restart_source = None
                     previous_checkouts = data.get("previous_checkouts", []) if data else []
                     if restart:
-                        self._check_checkout_source(data)
+                        restart_source = data.get("restart_source") or {
+                            "base_sha": data.get("base_sha"), "checkout_source": data.get("checkout_source")}
+                        self._check_checkout_source(restart_source)
                         self._check_requirements(issue, data)
                         workspace = root / key
                         if Path(data["workspace"]) != workspace:
@@ -471,6 +478,8 @@ class Delivery:
                         data["restart_remote_sha"] = expected
                     if restart:
                         data["restart_checkout_sha"] = restart_checkout_sha
+                        if p.scm == "gitlab":
+                            data["restart_source"] = restart_source
                         data["previous_checkouts"] = previous_checkouts
                     if recovering:
                         data["auth_recovery"] = True
@@ -514,6 +523,8 @@ class Delivery:
         return {"job_id": job_id, **data}
 
     def _install_checkout(self, workspace, data, lease):
+        if self.project.scm == "gitlab" and self.project.publication == "enabled":
+            self.scm.require_safe_publication()
         branch = data["branch"]
         old_sha = data.get("restart_checkout_sha")
         install = data.get("checkout_install")
@@ -562,13 +573,12 @@ class Delivery:
         if self.project.scm == "gitlab":
             data["checkout_source"] = install["checkout_source"]
         data.pop("restart_checkout_sha", None)
+        data.pop("restart_source", None)
         data.pop("checkout_install")
         self.store.save_delivery(lease.job_id, data, owner=lease.owner)
 
     def _deliver(self, job_id, issue, data, lease):
         p, workspace = self.project, Path(data["workspace"])
-        if (p.scm == "gitlab" and p.publication == "enabled" and not data.get("base_sha")):
-            self.scm.require_safe_publication()
         if not data.get("base_sha"):
             self._install_checkout(workspace, data, lease)
         self._check_checkout_source(data)

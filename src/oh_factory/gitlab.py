@@ -210,6 +210,8 @@ class GitLab(GitRemote):
 
     def find_issue(self, marker):
         data = self._api(self._path("issues"), params={"scope": "all", "issue_type": "issue"}, pages=True)
+        for item in data:
+            self._require_owner(item, "project_id")
         matches = [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"
                    and marker in (i.get("description") or "")]
         if len(matches) > 1:
@@ -217,7 +219,9 @@ class GitLab(GitRemote):
         return matches[0] if matches else None
 
     def create_issue(self, title, body):
-        return self._issue(self._api(self._path("issues"), "POST", {"title": title, "description": body}))
+        data = self._api(self._path("issues"), "POST", {"title": title, "description": body})
+        self._require_owner(data, "project_id")
+        return self._issue(data)
 
     def _prepared_draft(self, data):
         self._require_owner(data, "source_project_id", "target_project_id")

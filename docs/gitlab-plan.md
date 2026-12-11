@@ -105,6 +105,9 @@ base to equal today's moving branch. Already-bound records missing this receipt
 fail closed with `CheckoutSourceUnverified` without restarting or erasing evidence.
 Autofix replacement stores that receipt in its prepared checkout record before
 renaming directories and validates it again on resume before installing the base.
+The restart transaction also retains the original receipt so interruption before
+staging completes can resume safely. Publication admission runs before installing
+either a new or recovered checkout; saved-base verification requires the receipt too.
 GitLab Git operations strip inherited Git overrides and askpass commands, ignore
 global/system configuration, and allow only HTTPS for authenticated fetch/push.
 The bundle import remains a credential-free local operation in trusted staging.
