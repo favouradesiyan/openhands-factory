@@ -35,6 +35,7 @@ class FakeSCM:
         self.advance_before_push = False
         self.findings = []
         self.ci = "pending"
+        self.base_heads = {}
 
     def eligible_issues(self, label):
         # Deliberately return unlabeled issues too: the coordinator must filter them.
@@ -51,13 +52,14 @@ class FakeSCM:
         (workspace / "README").write_text("Base\n")
         git(workspace, "add", ".")
         git(workspace, "commit", "-m", "Base")
+        self.base_heads[base] = git(workspace, "rev-parse", "HEAD")
         git(workspace, "switch", "-c", branch)
 
     def find_draft(self, branch):
         return self.draft
 
     def remote_head(self, branch):
-        return self.remote
+        return self.base_heads.get(branch, self.remote)
 
     def feedback(self, draft, bots):
         return FeedbackSnapshot(draft.sha, tuple(self.findings), self.ci)

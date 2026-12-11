@@ -666,7 +666,8 @@ class StateStore:
             self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (job_id,))
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
-    def start_initial_repair(self, job_id, owner, stage, expected, *, source_snapshot, malformed=False):
+    def start_initial_repair(self, job_id, owner, stage, expected, *, source_snapshot,
+                             source_finding=None, malformed=False):
         """Claim one exact failure and retire its inputs under the owning lease."""
         from .errors import StageBlocked
         from .delivery import approved
@@ -680,6 +681,12 @@ class StateStore:
                 raise StageBlocked("initial repair requires an enrolled unpublished delivery", "InitialRepairConflict")
             if not source_snapshot or data.get("issue_snapshot") != source_snapshot:
                 raise StageBlocked("validated source snapshot changed before repair admission", "RequirementsChanged")
+            if source_finding != self.finding_for_issue(data["issue_identity"]):
+                raise StageBlocked("validated finding changed before repair admission", "StaleVerification")
+            if source_finding and (source_finding["source_sha"] != data["base_sha"]
+                    or source_finding["fingerprint"] != data.get("autofix_fingerprint")
+                    or source_finding.get("evidence", {}).get("evidence_id") != data.get("autofix_evidence_id")):
+                raise StageBlocked("finding differs from the initial delivery source", "StaleVerification")
             receipts = policy["receipts"]
             if any(r["key"] == key for r in receipts):
                 return data
@@ -741,6 +748,7 @@ class StateStore:
             data.update(status="pending", error=None, error_code=None)
             data.pop("interrupted_error", None)
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            self._check_owner((job_id, owner))
             return data
 
     def bind_input(self, job_id: str, stage: str, sha: str) -> None:
