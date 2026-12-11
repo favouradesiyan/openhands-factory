@@ -930,9 +930,9 @@ def test_drift_during_publication_intent_save_blocks_push(feature, monkeypatch, 
     save_delivery = store.save_delivery
     blocked = False
 
-    def save_then_block(job_id, data):
+    def save_then_block(job_id, data, **kwargs):
         nonlocal blocked
-        save_delivery(job_id, data)
+        save_delivery(job_id, data, **kwargs)
         if not blocked and data.get("publication_intent"):
             commit_requirements_block(store.path, block_owner)
             blocked = True

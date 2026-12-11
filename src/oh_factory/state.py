@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS redactions (
 
 
 
+CREATE TABLE IF NOT EXISTS autofix_scans (
+    project TEXT PRIMARY KEY, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS autofix_findings (
+    fingerprint TEXT PRIMARY KEY, project TEXT NOT NULL, issue_identity TEXT UNIQUE,
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS features (
     feature_id TEXT PRIMARY KEY, data TEXT NOT NULL
 );
@@ -392,6 +399,17 @@ class StateStore:
     def job(self, job_id: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
 
+    def job_sequence(self, job_id: str) -> int | None:
+        row = self.db.execute("SELECT rowid FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        return row[0] if row else None
+
+    def completed_hunters(self, project, conversation_id):
+        return self.db.execute(
+            "SELECT stages.* FROM stages JOIN jobs USING(job_id) WHERE jobs.project=?"
+            " AND stages.stage='hunter' AND stages.status='completed' AND stages.conversation_id=?",
+            (project, conversation_id),
+        ).fetchall()
+
     def stages(self, job_id: str) -> list[StageRow]:
         rows = self.db.execute(
             "SELECT * FROM stages WHERE job_id=? ORDER BY seq", (job_id,)
@@ -520,11 +538,32 @@ class StateStore:
         row = self.db.execute("SELECT data FROM deliveries WHERE job_id=?", (job_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def save_delivery(self, job_id: str, data: dict) -> None:
+    def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None) -> None:
         now = time.time()
         data.setdefault("created_at", now)
         data["updated_at"] = now
         with self.db:
+            if data.get("issue_identity") or owner is not None or restart_owner is not None:
+                self.db.execute("BEGIN IMMEDIATE")
+            if issue_identity := data.get("issue_identity"):
+                from .errors import StageBlocked
+                finding = self.finding_for_issue(issue_identity)
+                fingerprint = finding["fingerprint"] if finding else None
+                if fingerprint != data.get("autofix_fingerprint"):
+                    raise StageBlocked("finding association changed during issue intake", "FindingConflict")
+            if owner is not None:
+                self._check_owner((job_id, owner))
+            if restart_owner is not None:
+                self._check_owner((job_id, restart_owner))
+                # The replacement checkout needs its own baseline; keep contributor and attempt history.
+                self.db.execute("DELETE FROM stage_baselines WHERE job_id=?", (job_id,))
+                self.db.execute("UPDATE jobs SET task=? WHERE job_id=?", (data["task"], job_id))
+                self.db.execute(
+                    "UPDATE stages SET status='pending', model=configured_model, conversation_id=NULL,"
+                    " evidence_id=NULL, output=NULL, input_sha=NULL, error=NULL, error_code=NULL,"
+                    " started_at=NULL, finished_at=NULL, tokens=NULL, cost=NULL, log_path=NULL, updated_at=?"
+                    " WHERE job_id=?", (now, job_id),
+                )
             self.db.execute(
                 "UPDATE runs SET source_kind='issue',source_ref=?,branch=?,draft_url=?,"
                 "updated_at=? WHERE job_id=?",
@@ -540,16 +579,21 @@ class StateStore:
         from .errors import StageBlocked
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if not self.db.execute(
-                "SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
-                (job_id, owner, time.time()),
-            ).fetchone():
-                raise StageBlocked("task lease ownership lost", "LeaseLost")
+            self._check_owner((job_id, owner))
             saved = self.delivery(job_id)
             key = data["repair"]["receipt"]
             if (saved.get("feedback_pending") != key or saved.get("repair")
                     or len(data["repairs"]) != len(saved.get("repairs", [])) + 1):
                 raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
+            rows = {r.stage: r for r in self.stages(job_id)}
+            review = rows["diff_reviewer"]
+            from .delivery import approved
+            if (review.evidence_id != data["repair"]["prior_review_evidence"]
+                    or review.input_sha != data["repair"]["from_sha"]
+                    or review.status != "completed" or not approved(review.output or "")):
+                raise StageBlocked("repair prior approval changed", "FeedbackConflict")
+            data["repair"]["prior_review_approval"] = review.output
+            data["repairs"][-1]["prior_review_approval"] = review.output
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
                 " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
@@ -606,6 +650,98 @@ class StateStore:
                 db.execute("INSERT OR REPLACE INTO capacity VALUES (?,?,?)",
                            (job_id, project, feature_id))
             return result.rowcount == 1
+
+    def autofix_scan(self, project):
+        row = self.db.execute("SELECT data FROM autofix_scans WHERE project=?", (project,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def finding(self, fingerprint):
+        row = self.db.execute("SELECT data FROM autofix_findings WHERE fingerprint=?",
+                              (fingerprint,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def findings(self, project):
+        return [json.loads(r[0]) for r in self.db.execute(
+            "SELECT data FROM autofix_findings WHERE project=? ORDER BY rowid", (project,))]
+
+    def finding_by_signal(self, project, fingerprint):
+        return self.finding(fingerprint) or next((finding for finding in self.findings(project)
+            if fingerprint in finding.get("signals", [])), None)
+
+    def finding_for_issue(self, identity):
+        row = self.db.execute("SELECT data FROM autofix_findings WHERE issue_identity=?",
+                              (identity,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _check_owner(self, reservation):
+        from .errors import StageBlocked
+        if not self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
+                               (*reservation, time.time())).fetchone():
+            raise StageBlocked("task lease ownership lost", "LeaseLost")
+
+    def save_scan(self, project, data, reservation):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._check_owner(reservation)
+            self.db.execute("INSERT INTO autofix_scans VALUES (?,?) ON CONFLICT(project)"
+                            " DO UPDATE SET data=excluded.data", (project, json.dumps(data)))
+
+    def save_finding(self, data, reservation, *, observation=False, scan=None):
+        from .errors import StageBlocked
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._check_owner(reservation)
+            saved = (self.finding_by_signal(data["project"], data["fingerprint"])
+                     if observation else self.finding(data["fingerprint"]))
+            if saved and observation:
+                # Replayed signals cannot reset verification, approval or delivery.
+                signal = data.get("signal", data["fingerprint"])
+                data = saved
+                if signal != data["fingerprint"] and signal not in data.setdefault("signals", []):
+                    data["signals"].append(signal)
+                data["observations"] += 1
+                data["last_seen"] = time.time()
+            elif saved:
+                # Actual output can change across verification attempts.
+                candidate = {**saved["candidate"], "actual": data["candidate"]["actual"]}
+                if (saved["status"] in ("pending", "rejected") and not saved.get("issue_identity")
+                        and not saved.get("promotion_intent")):
+                    candidate["paths"] = data["candidate"]["paths"]
+                elif (saved.get("issue_identity") and data["candidate"]["paths"] != candidate["paths"]):
+                    from .autofix import AutofixFactory, allowed_path
+                    replays = data.get("evidence", {}).get("replays", {})
+                    claim = data.get("hunter_claim", {})
+                    scripts = AutofixFactory._replay_scripts(
+                        data["candidate"], claim.get("candidate", data["candidate"]),
+                        data.get("verification", {}).get("reproducer"),
+                    )
+                    paths = data["candidate"]["paths"]
+                    verified = {r.get("observed_path") for r in replays.values()}
+                    retained = {p for p in saved["candidate"]["paths"] if p in data["inputs"]}
+                    if (data["status"] != "verified" or data["allowed_paths"] != saved["allowed_paths"]
+                            or not set(paths) <= verified | retained
+                            or any(not allowed_path(p, saved["allowed_paths"]) for p in paths)
+                            or not all(AutofixFactory._valid_replay(replays.get(role, {}), role, script, data)
+                                       for role, script in scripts.items())):
+                        raise StageBlocked("linked path refresh lacks verified scope", "FindingConflict")
+                    candidate["paths"] = paths
+                if (any(saved[k] != data[k] for k in ("project", "repo", "base"))
+                        or candidate != data["candidate"]):
+                    raise StageBlocked("finding identity changed", "FindingConflict")
+            if (data.get("issue_identity") and not (saved and saved.get("issue_identity"))
+                    and self.delivery(data["delivery_job"])):
+                raise StageBlocked("issue already entered delivery before finding association", "FindingConflict")
+            try:
+                self.db.execute(
+                    "INSERT INTO autofix_findings VALUES (?,?,?,?) ON CONFLICT(fingerprint)"
+                    " DO UPDATE SET issue_identity=excluded.issue_identity,data=excluded.data",
+                    (data["fingerprint"], data["project"], data.get("issue_identity"), json.dumps(data)))
+            except sqlite3.IntegrityError:
+                raise StageBlocked("issue already belongs to another finding", "FindingConflict") from None
+            if scan is not None:
+                self.db.execute("INSERT INTO autofix_scans VALUES (?,?) ON CONFLICT(project)"
+                                " DO UPDATE SET data=excluded.data", (data["project"], json.dumps(scan)))
+        return data
 
     @contextmanager
     def _write_guard(self, kind, key):

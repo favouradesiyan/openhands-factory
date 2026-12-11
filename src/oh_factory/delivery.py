@@ -7,7 +7,6 @@ import fcntl
 import hashlib
 import json
 import re
-import shutil
 import os
 import signal
 import subprocess
@@ -16,10 +15,13 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from .errors import ConfigError, StageBlocked
+from .errors import AUTH_ERRORS, ConfigError, StageBlocked
 from .lease import Lease
 from .feedback import Finding
 from .scm import git, validate_draft
+
+
+RESTART_WITH_FRESH_EVIDENCE = ("CheckFailed", *AUTH_ERRORS)
 
 
 def issue_snapshot(issue):
@@ -53,23 +55,188 @@ class Delivery:
             coordinator.scms[project_name] = scm
         self.scm = coordinator.scm(project_name)
 
+    def _autofix(self):
+        from .autofix import AutofixFactory
+        return AutofixFactory(self.c, self.name, delivery=self)
+
+    def _review_checkpoint(self, data, job_id):
+        rows = {r.stage: r for r in self.store.stages(job_id)}
+        review = rows.get("diff_reviewer")
+        checks = data.get("checks", {})
+        job = self.store.job(job_id)
+        return bool(job and job["project"] == self.name and job["task"] == data.get("task")
+                    and review and review.status == "completed" and review.evidence_id
+                    and approved(review.output or "") and review.input_sha
+                    and checks.get("status") == "passed" and checks.get("sha") == review.input_sha
+                    and checks.get("commands") == self.project.checks
+                    and data.get("reviewed_sha", review.input_sha) == review.input_sha)
+
+    def can_refresh_finding(self, data, job_id=None):
+        if data is None:
+            return True
+        if not data.get("autofix_fingerprint") or data.get("draft_url"):
+            return False
+        if not data.get("base_sha") and data.get("checkout_install"):
+            return True
+        if data.get("error_code") == "SCMAuthRequired":
+            finding = self.store.finding(data["autofix_fingerprint"])
+            job_id = job_id or (finding or {}).get("delivery_job")
+            return bool(finding and job_id and finding.get("delivery_job") == job_id
+                        and finding.get("issue_snapshot") == data.get("issue_snapshot")
+                        and self._review_checkpoint(data, job_id))
+        return data["status"] in ("pending", "dry-run") or data.get("error_code") in (
+            "StaleVerification", "IneligibleIssue", *RESTART_WITH_FRESH_EVIDENCE)
+
+    def _repair_checkpoint(self, data):
+        try:
+            repair = data.get("repair") or {}
+            repairs = data.get("repairs") or []
+            key = repair.get("receipt")
+            receipt = data.get("feedback_receipts", {}).get(key, {})
+            sha = repair.get("from_sha")
+            checks = repair.get("prior_checks", {})
+            finding = self.store.finding(data.get("autofix_fingerprint", ""))
+            job_id = (finding or {}).get("delivery_job") or self._job_id(int(data["issue"].rsplit("/", 1)[-1]))
+            if (not repairs or repairs[-1].get("receipt") != key
+                    or repairs[-1].get("attempt") != repair.get("attempt")
+                    or repair.get("attempt") != len(repairs) or len(repairs) > data.get("repair_limit", 0)
+                    or receipt.get("status") != "confirmed" or not approved(receipt.get("verification", ""))
+                    or not approved(repair.get("prior_review_approval", ""))
+                    or checks.get("status") != "passed" or checks.get("sha") != sha
+                    or checks.get("commands") != self.project.checks):
+                return False
+            original = [a for a in self.store.attempt_log(job_id, "diff_reviewer")
+                        if a["outcome"] == "completed"
+                        and f"{job_id}:diff_reviewer:{a['attempt']}" == repair.get("prior_review_evidence")]
+            verifiers = self.store.stages(f"{job_id}:feedback:{key}")
+            return bool(original and json.loads(original[-1]["detail"]).get("input_sha") == sha
+                        and verifiers and verifiers[0].status == "completed" and verifiers[0].input_sha == sha
+                        and verifiers[0].evidence_id == receipt.get("evidence_id")
+                        and approved(verifiers[0].output or ""))
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            return False
+
+    def can_resume_repair(self, data):
+        if (not data or not data.get("repair") or not data.get("draft_url")
+                or not data.get("draft_number") or not self._repair_checkpoint(data)):
+            return False
+        number = data["issue"].rsplit("/", 1)[-1]
+        if (data.get("repo") != self.project.repo or data.get("base") != self.project.base_branch
+                or data.get("branch") != f"{self.project.branch_prefix}issue-{number}"
+                or data["repairs"][-1].get("resume_attempts", 0) >= 3):
+            return False
+        code = data.get("error_code", "")
+        if code == "VerificationRequired":
+            finding = self.store.finding(data.get("autofix_fingerprint", ""))
+            return bool(finding and self._autofix()._complete(finding)
+                        and finding["source_sha"] == data["base_sha"] and self._finding_changed(data, finding))
+        return (code in ("LeaseLost", "SCMAuthRequired", "SCMFailed", "GitFailed", *AUTH_ERRORS)
+                or (data["interrupted_error"] == code if "interrupted_error" in data
+                    else code in ("RuntimeError", "TimeoutError", "ConnectionError", "OSError", "EOFError")))
+
+    def can_reacquire(self, issue, data, finding):
+        if (not self._eligible(issue) or data.get("autofix_fingerprint") != finding["fingerprint"]
+                or finding.get("delivery_job") != self._job_id(issue.number)
+                or finding.get("issue_identity") != self.c.issue_identity(self.name, issue.number)
+                or finding["source_sha"] != data.get("base_sha")
+                or any(data.get(k) != value for k, value in {
+                    "repo": self.project.repo, "base": self.project.base_branch,
+                    "branch": f"{self.project.branch_prefix}issue-{issue.number}", "issue": issue.url}.items())):
+            return False
+        self._check_requirements(issue, data)
+        self._autofix().admit(issue, polling=True)
+        workspace = Path(data["workspace"])
+        self._check_workspace_branch(workspace, data["branch"])
+        if data.get("repair"):
+            if not self._repair_checkpoint(data):
+                return False
+            repair = data["repair"]
+            allowed = self._repair_heads(data)
+            local = self._head(workspace)
+            if repair.get("sha", local) != local:
+                raise StageBlocked("replacement differs from repair checkpoint", "HeadMismatch")
+            self._git(workspace, "merge-base", "--is-ancestor", repair["from_sha"], local)
+        else:
+            if not self._review_checkpoint(data, finding["delivery_job"]):
+                return False
+            sha = data.get("reviewed_sha") or data["checks"]["sha"]
+            rows = {r.stage: r for r in self.store.stages(finding["delivery_job"])}
+            if self._head(workspace) != sha:
+                raise StageBlocked("owned workspace head changed", "HeadMismatch")
+            self._clean(workspace)
+            self._autofix().check_diff(finding, workspace, data["base_sha"], sha)
+            allowed = {sha}
+        self._owned_remote(issue, data, allowed)
+        return True
+
+    def _legacy_poll(self, issue, data):
+        finding = self.store.finding(data.get("autofix_fingerprint", "")) if data else None
+        return bool(finding and data.get("draft_url") and not self._autofix()._complete(finding)
+                    and self.can_reacquire(issue, data, finding))
+
+    @staticmethod
+    def _finding_changed(data, finding):
+        if not finding or finding["status"] != "verified":
+            return False
+        evidence_id = finding.get("evidence", {}).get("evidence_id")
+        return bool(evidence_id and (data.get("base_sha") != finding["source_sha"]
+                                     or data.get("autofix_evidence_id") != evidence_id))
+
     def tick(self):
         for issue in self.scm.eligible_issues(self.project.ready_label):
             if not self._eligible(issue):
                 continue
             try:
                 self._check_destination(issue.number)
-                self._admit(issue)
             except StageBlocked:
                 continue
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
-            if data and ((data.get("status") == "blocked"
-                          and data.get("error_code") not in {"MRNotReady", "HierarchyIncomplete"}) or (
-                data.get("status") == "dry-run" and self.project.publication == "dry-run"
-            )):
+            resume = data and data["status"] == "blocked" and self.can_resume_repair(data)
+            checkout_interrupted = (data and not data.get("base_sha") and data.get("interrupted_error")
+                                    and (data.get("checkout_install") or "restart_checkout_sha" in data))
+            if (data and data["status"] == "blocked" and data.get("error_code") not in {"MRNotReady", "HierarchyIncomplete"}
+                    and not (resume or checkout_interrupted)):
+                if not self.can_refresh_finding(data, job_id):
+                    continue
+                if data.get("error_code") in RESTART_WITH_FRESH_EVIDENCE and not self._finding_changed(
+                    data, self.store.finding(data["autofix_fingerprint"])
+                ):
+                    continue
+            if data and data["status"] == "dry-run" and self.project.publication == "dry-run":
                 continue
-            result = self.submit(issue.number)
+            reservation = None
+            try:
+                if data and data["status"] == "published" and not data.get("error_code") and not data.get("feedback_pending"):
+                    try:
+                        draft = self._owned_remote(issue, data, {data["reviewed_sha"]})
+                        snapshot = self.scm.feedback(draft, self.project.feedback.review_bots)
+                    except StageBlocked:
+                        snapshot = None
+                    if (snapshot and snapshot.sha == data["reviewed_sha"]
+                            and data.get("ci") == {"sha": snapshot.sha, "status": snapshot.ci}
+                            and not any(f.trusted(draft, self.project.feedback.review_bots)
+                                        and self._awaits_feedback(data.get("feedback_receipts", {}), f.key)
+                                        for f in snapshot.findings)):
+                        continue
+                if resume:
+                    reservation = self._reserve(issue.number, self._intake(issue.number)[1])
+                    if reservation is None:
+                        continue
+                    data = self.store.delivery(job_id)
+                    if not self.can_resume_repair(data):
+                        self.store.release(*reservation)
+                        continue
+                    data["repairs"][-1]["resume_attempts"] = data["repairs"][-1].get("resume_attempts", 0) + 1
+                    self.store.save_delivery(job_id, data, owner=reservation[1])
+                    result = self.submit(issue.number, reservation=reservation)
+                else:
+                    result = self.submit(issue.number)
+            except StageBlocked:
+                continue
+            finally:
+                if reservation and self.store.owns(*reservation):
+                    self.store.release(*reservation)
             if result is not None:
                 previous = {"job_id": job_id, **data} if data else {}
                 fields = (result.keys() | previous.keys()) - {"created_at", "updated_at", "phase"}
@@ -83,11 +250,12 @@ class Delivery:
     def _eligible(self, issue):
         return issue.open and self.project.ready_label in issue.labels
 
-    def _admit(self, issue):
+    def _admit(self, issue, *, check_source=False, delivery_base=None, polling=False):
         from .feature import FeatureFactory
         from .dependencies import dependency_numbers
         if not self._eligible(issue):
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
+        self._autofix().admit(issue, check_source=check_source, delivery_base=delivery_base, polling=polling)
         factory = FeatureFactory(self.c)
         member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
         if member:
@@ -128,7 +296,7 @@ class Delivery:
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
-                self._admit(fresh)
+                self._admit(fresh, check_source=not data.get("repair"), delivery_base=data["base_sha"])
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
@@ -161,7 +329,9 @@ class Delivery:
         issue = self.scm.get_issue(number)
         if not self._eligible(issue):
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
-        return issue, self._admit(issue)
+        data = self.store.delivery(self._job_id(number)) or {}
+        # Feedback and repairs operate on the owned draft and its saved base.
+        return issue, self._admit(issue, check_source=not data.get("draft_url"), polling=self._legacy_poll(issue, data))
 
     def _check_checkout_source(self, data):
         if (self.project.scm == "gitlab" and (not data.get("base_sha") or
@@ -205,6 +375,7 @@ class Delivery:
             lock_root.mkdir(parents=True, exist_ok=True)
             with (lock_root / f"{key}.lock").open("w") as lock:
                 try:
+                    self._admit(issue, polling=self._legacy_poll(issue, self.store.delivery(job_id)))
                     # A stalled turn must finish before a new owner touches its checkout.
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -216,17 +387,100 @@ class Delivery:
                 if capacity is None or capacity[0] != expected_feature:
                     raise StageBlocked("delivery membership changed; reserve capacity again", "SourceMismatch")
                 lease.check()
-                self.store.begin_run(job_id, self.name, "issue", issue.url)
                 data = self.store.delivery(job_id)
                 identity = {"repo": p.repo, "base": p.base_branch,
                             "branch": f"{p.branch_prefix}issue-{number}", "issue": issue.url}
                 if p.scm == "gitlab":
                     identity["destination"] = self.scm.canonical_repo
-                if data is None:
-                    data = {**identity, "workspace": str(root / key), "status": "pending",
+                issue_identity = self.c.issue_identity(self.name, issue.number)
+                finding = self.store.finding_for_issue(issue_identity)
+                evidence_id = finding.get("evidence", {}).get("evidence_id") if finding else None
+                installed = False
+                if (data and finding and not data.get("base_sha") and data.get("restart_checkout_sha")
+                        and not data.get("checkout_install") and (root / key).exists()):
+                    # Older versions could install the replacement before saving its SHA.
+                    saved_evidence = [finding.get("evidence", {})] + [
+                        item.get("evidence", {}) for item in finding.get("evidence_history", [])]
+                    heads = {item.get("source_sha") for item in saved_evidence
+                             if item.get("evidence_id") == data.get("autofix_evidence_id")}
+                    heads.discard(None)
+                    if (len(heads) == 1 and self._head(root / key) in heads
+                            and self._head(root / key) != data["restart_checkout_sha"]):
+                        if (any(data[k] != value for k, value in identity.items())
+                                or Path(data["workspace"]) != root / key):
+                            raise StageBlocked("checkout identity changed", "SourceMismatch")
+                        self._check_requirements(issue, data)
+                        self._check_restart_checkout(root / key, data["branch"], next(iter(heads)))
+                        self._check_checkout_source({**data, "base_sha": next(iter(heads))})
+                        data["base_sha"] = next(iter(heads))
+                        data.pop("restart_checkout_sha")
+                        self.store.save_delivery(job_id, data, owner=owner)
+                        installed = True
+                if data and not data.get("base_sha") and data.get("checkout_install"):
+                    if any(data[k] != value for k, value in identity.items()):
+                        raise StageBlocked("checkout identity changed", "SourceMismatch")
+                    self._check_requirements(issue, data)
+                    if Path(data["workspace"]) != root / key:
+                        raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                    try:
+                        self._install_checkout(root / key, data, lease)
+                    except StageBlocked:
+                        raise
+                    except Exception as exc:
+                        lease.check()
+                        self.store.begin_run(job_id, self.name, "issue", issue.url)
+                        return self._record_failure(job_id, data, lease, exc)
+                    installed = True
+                restart = (data is not None and (installed or self.can_refresh_finding(data))
+                           and not data.get("checkout_install")
+                           and self._finding_changed(data, finding)
+                           and all(data[k] == v for k, v in identity.items()))
+                initialize = data is None or restart
+                if initialize:
+                    expected = None
+                    recovering = False
+                    restart_checkout_sha = None
+                    previous_checkouts = data.get("previous_checkouts", []) if data else []
+                    if restart:
+                        self._check_checkout_source(data)
+                        self._check_requirements(issue, data)
+                        workspace = root / key
+                        if Path(data["workspace"]) != workspace:
+                            raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                        saved_head = data.get("reviewed_sha") or data.get("checks", {}).get("sha") or data.get("base_sha")
+                        restart_checkout_sha = data.get("restart_checkout_sha", saved_head)
+                        self._check_restart_checkout(workspace, data["branch"], restart_checkout_sha)
+                        recovering = data.get("auth_recovery") or data.get("error_code") == "SCMAuthRequired"
+                        intent = data.get("publication_intent")
+                        expected = data.get("restart_remote_sha")
+                        if intent:
+                            remote = self.scm.remote_head(data["branch"])
+                            if remote not in (intent["sha"], intent["expected"]):
+                                raise StageBlocked("remote branch differs from publication intent", "HeadMismatch")
+                            expected = remote
+                    original_created_at = {"created_at": data["created_at"]} if data else {}
+                    data = {**identity, **original_created_at, "workspace": str(root / key), "status": "pending",
+                            "issue_identity": issue_identity,
                             "issue_snapshot": issue_snapshot(issue),
                             "task": f"{issue.title}\n\n{issue.body}\n\nSource: {issue.url}"}
-                    self.store.save_delivery(job_id, data)
+                    if finding:
+                        data["autofix_fingerprint"] = finding["fingerprint"]
+                        data["autofix_evidence_id"] = evidence_id
+                        data["task"] += "\n\n" + self._autofix().evidence_text(finding)
+                    if expected:
+                        data["restart_remote_sha"] = expected
+                    if restart:
+                        data["restart_checkout_sha"] = restart_checkout_sha
+                        data["previous_checkouts"] = previous_checkouts
+                    if recovering:
+                        data["auth_recovery"] = True
+                if data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
+                    data["auth_recovery"] = True
+                self.store.begin_run(job_id, self.name, "issue", issue.url)
+                if restart:
+                    self.store.save_delivery(job_id, data, restart_owner=owner)
+                elif initialize:
+                    self.store.save_delivery(job_id, data, owner=owner)
                 try:
                     self.store.run_phase(job_id, "checkout")
                     if any(data.get(k) != v for k, v in identity.items()
@@ -235,42 +489,118 @@ class Delivery:
                     self._check_requirements(issue, data)
                     self._deliver(job_id, issue, data, lease)
                 except Exception as exc:
-                    # A former owner must not overwrite a new owner's state or evidence.
-                    lease.check()
-                    code = getattr(exc, "code", type(exc).__name__)
-                    data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
-                                error=str(exc), error_code=code)
-                    if data.get("repair"):
-                        data["repairs"][-1].update(status=data["status"], error_code=code,
-                                                  error=data["error"])
-                    self.store.save_delivery(job_id, data)
-                    running = [r for r in self.store.stages(job_id) if r.status == "running"]
-                    if running:
-                        self.store.block(job_id, running[0].stage, data["error_code"], str(exc),
-                                         no_retained_work=getattr(exc, "no_retained_work", False))
+                    return self._record_failure(job_id, data, lease, exc)
                 lease.check()
                 self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
                 return {"job_id": job_id, **data}
+
+    def _record_failure(self, job_id, data, lease, exc):
+        # A former owner must not overwrite a new owner's state or evidence.
+        lease.check()
+        code = getattr(exc, "code", type(exc).__name__)
+        data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
+                    error=str(exc), error_code=code)
+        data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
+        if data.get("repair"):
+            data["repairs"][-1].update(status=data["status"], error_code=code,
+                                      error=data["error"])
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        running = [r for r in self.store.stages(job_id) if r.status == "running"]
+        if running:
+            self.store.block(job_id, running[0].stage, data["error_code"], str(exc),
+                             no_retained_work=getattr(exc, "no_retained_work", False))
+        lease.check()
+        self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
+        return {"job_id": job_id, **data}
+
+    def _install_checkout(self, workspace, data, lease):
+        branch = data["branch"]
+        old_sha = data.get("restart_checkout_sha")
+        install = data.get("checkout_install")
+        if not install:
+            if old_sha:
+                self._check_restart_checkout(workspace, branch, old_sha)
+            elif workspace.exists() or workspace.is_symlink():
+                raise StageBlocked("move the existing checkout aside before retrying", "CheckoutRecoveryRequired")
+            staged = workspace.with_name(f"{workspace.name}-checkout-{uuid.uuid4().hex}")
+            lease.check()
+            source = self.scm.checkout(staged, data["base"], branch)
+            self._check_workspace_branch(staged, branch)
+            self._clean(staged)
+            install = {"name": staged.name, "sha": self._head(staged)}
+            if self.project.scm == "gitlab":
+                install["checkout_source"] = source
+            self._check_checkout_source({"base_sha": install["sha"],
+                                         "checkout_source": install.get("checkout_source")})
+            if fingerprint := data.get("autofix_fingerprint"):
+                self._autofix().check_source(self.store.finding(fingerprint), install["sha"])
+            data["checkout_install"] = install
+            self.store.save_delivery(lease.job_id, data, owner=lease.owner)
+
+        self._check_checkout_source({"base_sha": install["sha"],
+                                     "checkout_source": install.get("checkout_source")})
+        staged = workspace.with_name(install["name"])
+        backup = staged.with_name(f"{staged.name}-previous")
+        sha = install["sha"]
+        if staged.exists() or staged.is_symlink():
+            self._check_restart_checkout(staged, branch, sha)
+            if workspace.exists() or workspace.is_symlink():
+                if not old_sha or backup.exists() or backup.is_symlink():
+                    raise StageBlocked("move the unexpected checkout aside before retrying", "CheckoutRecoveryRequired")
+                self._check_restart_checkout(workspace, branch, old_sha)
+                lease.check()
+                # Keep the entire old checkout, including local refs, ignored files and empty directories.
+                workspace.rename(backup)
+            lease.check()
+            staged.rename(workspace)
+        if not workspace.exists():
+            raise StageBlocked("restore the prepared checkout or its installed directory", "CheckoutRecoveryRequired")
+        self._check_restart_checkout(workspace, branch, sha)
+        if backup.exists():
+            data.setdefault("previous_checkouts", []).append(str(backup))
+        data["base_sha"] = sha
+        if self.project.scm == "gitlab":
+            data["checkout_source"] = install["checkout_source"]
+        data.pop("restart_checkout_sha", None)
+        data.pop("checkout_install")
+        self.store.save_delivery(lease.job_id, data, owner=lease.owner)
 
     def _deliver(self, job_id, issue, data, lease):
         p, workspace = self.project, Path(data["workspace"])
         if (p.scm == "gitlab" and p.publication == "enabled" and not data.get("base_sha")):
             self.scm.require_safe_publication()
         if not data.get("base_sha"):
-            # An interrupted initial clone has no agent work to preserve.
-            if workspace.exists():
-                shutil.rmtree(workspace)
-            source = self.scm.checkout(workspace, p.base_branch, data["branch"])
-            lease.check()
-            base = {"base_sha": self._git(workspace, "rev-parse", "HEAD")}
-            if p.scm == "gitlab":
-                base["checkout_source"] = source
-            self._check_checkout_source(base)
-            data.update(base)
-            self.store.save_delivery(job_id, data)
+            self._install_checkout(workspace, data, lease)
         self._check_checkout_source(data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
+        finding = self.store.finding(data["autofix_fingerprint"]) if data.get("autofix_fingerprint") else None
+        if finding:
+            self._autofix().check_source(finding, data["base_sha"])
+            if self._legacy_poll(issue, data):
+                allowed = self._repair_heads(data) if data.get("repair") else {data["reviewed_sha"]}
+                draft = self._owned_remote(issue, data, allowed)
+                snapshot = self.scm.feedback(draft, p.feedback.review_bots)
+                if snapshot.sha != draft.sha:
+                    raise StageBlocked("feedback head changed", "HeadMismatch")
+                data["ci"] = {"sha": draft.sha, "status": snapshot.ci}
+                receipts = data.setdefault("feedback_receipts", {})
+                for receipt in snapshot.findings:
+                    if receipt.trusted(draft, p.feedback.review_bots) and self._awaits_feedback(receipts, receipt.key):
+                        receipts.setdefault(receipt.key, {"finding": asdict(receipt), "status": "verifying"})
+                        if not data.get("repair"):
+                            data.setdefault("feedback_pending", receipt.key)
+                        data.setdefault("repair_limit", p.feedback.max_repairs)
+                data.update(status="blocked" if data.get("repair") else "published",
+                            error_code="VerificationRequired", error="fresh discovery evidence is required")
+                self.store.save_delivery(job_id, data, owner=lease.owner)
+                return
+            if self._autofix()._complete(finding) and finding["source_sha"] == data["base_sha"]:
+                if data.get("draft_url") and data.get("autofix_evidence_id") != finding["evidence"]["evidence_id"]:
+                    if not self.can_reacquire(issue, data, finding):
+                        raise StageBlocked("saved-base adoption no longer owned", "DraftMismatch")
+                    data["autofix_evidence_id"] = finding["evidence"]["evidence_id"]
+                    self.store.save_delivery(job_id, data, owner=lease.owner)
         self.store.run_phase(job_id, "stages")
         task = data["task"]
         existing_job = self.store.job(job_id)
@@ -285,17 +615,13 @@ class Delivery:
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
-        if data["status"] == "published" or data.get("feedback_pending"):
+        if not data.get("repair") and (data["status"] == "published" or data.get("feedback_pending")):
             if not self._feedback(job_id, issue, data, lease):
                 return
         repair = data.get("repair")
         if repair:
             # Remote edits never become repair input, even after an interrupted turn.
-            intent = data.get("publication_intent")
-            allowed = {repair["from_sha"]}
-            if intent and intent["expected"] == repair["from_sha"]:
-                allowed.add(intent["sha"])
-            self._owned_remote(issue, data, allowed)
+            self._owned_remote(issue, data, self._repair_heads(data))
 
         def run(stage, prompt, peer=None):
             member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
@@ -326,6 +652,8 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
+        if finding:
+            self._autofix().check_diff(finding, workspace, data["base_sha"])
         self._commit_work(workspace, job_id, repair=bool(repair))
         sha = self._head(workspace)
         self._clean(workspace)
@@ -385,12 +713,15 @@ class Delivery:
         if not approved(review.output or ""):
             raise StageBlocked("diff review rejected or malformed", "ReviewRejected")
         self._gate(workspace, sha, review, checks, lease)
+        # Preserve approval before post-review SCM reads can fail authentication.
+        data["reviewed_sha"] = sha
+        self.store.save_delivery(job_id, data)
         # Admission can be revoked while an agent is running.
         current_issue = self.scm.get_issue(issue.number)
         if not self._eligible(current_issue):
             raise StageBlocked("issue admission was revoked", "IneligibleIssue")
         self._check_requirements(current_issue, data)
-        self._admit(current_issue)
+        self._admit(current_issue, check_source=not repair, delivery_base=data["base_sha"])
         # Persist the immutable approval before any provider write can interrupt us.
         data["reviewed_sha"] = sha
         self.store.save_delivery(job_id, data)
@@ -403,11 +734,12 @@ class Delivery:
         if existing:
             validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
         remote = self.scm.remote_head(data["branch"])
-        expected = repair["from_sha"] if repair else None
+        expected = repair["from_sha"] if repair else data.get("restart_remote_sha")
         intent = data.get("publication_intent")
         # Accept a replacement remotely only when its exact publication intent was durable.
         allowed = {expected}
-        if intent == {"expected": expected, "sha": sha} or not repair:
+        recovering = data.get("auth_recovery", False) or data.get("error_code") == "SCMAuthRequired"
+        if intent == {"expected": expected, "sha": sha} or (not repair and not recovering):
             allowed.add(sha)
         if (remote not in allowed or (existing and existing.sha != remote)
                 or (repair and (not existing or existing.number != data["draft_number"]))):
@@ -424,6 +756,10 @@ class Delivery:
         summary = (f"Spec:\n{_fenced(spec.output or '', 15_000)}\n\n"
                    f"Check output:\n{check_output}\n\n"
                    f"Review:\n{_fenced(review.output or '', 15_000)}")
+        if data.get("autofix_fingerprint"):
+            finding = self.store.finding(data["autofix_fingerprint"])
+            summary += "\n\nIndependent reproduction:\n" + _fenced(
+                json.dumps({"finding": finding["fingerprint"], **finding["evidence"]}, indent=2), 4000)
         stages = self.store.stages(job_id)
         check_summary = "\n".join(
             f"- {'PASS' if r['exit_code'] == 0 else 'FAIL'}: `{r['command']}`"
@@ -439,13 +775,16 @@ class Delivery:
             raise StageBlocked("PR metadata exceeds the body limit; shorten check commands or model IDs "
                                "before retrying", "PRBodyTooLarge")
         self._gate(workspace, sha, review, checks, lease)
-        self._admit(self.scm.get_issue(issue.number))
+        self._admit(self.scm.get_issue(issue.number), check_source=not repair, delivery_base=data["base_sha"])
         data["publication_intent"] = {"expected": expected, "sha": sha}
-        self.store.save_delivery(job_id, data)
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        lease.check()
         if remote != sha:
             with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+                lease.check()
                 self.scm.push(workspace, data["branch"], sha, remote)
         with self._publication_guard(issue, data, workspace, sha, review, checks, lease) as fresh:
+            lease.check()
             draft = self.scm.publish(fresh, p.base_branch, data["branch"], sha, body)
         lease.check()
         validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)
@@ -458,9 +797,22 @@ class Delivery:
                 checks=checks, review_evidence=review.evidence_id, model=implementation.model,
                 review_model=review.model)
             data["feedback_receipts"][repair["receipt"]]["status"] = "repaired"
+            for receipt in data["feedback_receipts"].values():
+                if receipt["status"] == "verifying" and receipt["finding"]["sha"] != sha:
+                    receipt["status"] = "obsolete"
+            data.pop("feedback_pending", None)
             data.pop("repair")
+        data.pop("interrupted_error", None)
         data.pop("publication_intent", None)
+        data.pop("restart_remote_sha", None)
+        data.pop("auth_recovery", None)
         self.store.save_delivery(job_id, data)
+
+    @staticmethod
+    def _repair_heads(data):
+        original = data["repair"]["from_sha"]
+        intent = data.get("publication_intent")
+        return {original, intent["sha"]} if intent and intent["expected"] == original else {original}
 
     def _owned_remote(self, issue, data, allowed):
         draft = self.scm.find_draft(data["branch"])
@@ -472,6 +824,10 @@ class Delivery:
         if draft.sha not in allowed or self.scm.remote_head(data["branch"]) != draft.sha:
             raise StageBlocked("remote head differs from the owned delivery", "HeadMismatch")
         return draft
+
+    @staticmethod
+    def _awaits_feedback(receipts, key):
+        return key not in receipts or receipts[key]["status"] == "verifying"
 
     def _feedback(self, job_id, issue, data, lease):
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
@@ -502,12 +858,12 @@ class Delivery:
             data.update(status="published", error=None, error_code=None)
             key = None
         if key is None:
-            key = next((k for k in candidates if k not in receipts), None)
+            key = next((k for k in candidates if self._awaits_feedback(receipts, k)), None)
             if key is None:
                 data.update(status="published", error=None, error_code=None)
                 self.store.save_delivery(job_id, data)
                 return False
-            receipts[key] = {"finding": asdict(candidates[key]), "status": "verifying"}
+            receipts.setdefault(key, {"finding": asdict(candidates[key]), "status": "verifying"})
             data.update(feedback_pending=key, status="feedback")
             data.setdefault("repair_limit", policy.max_repairs)
             self.store.save_delivery(job_id, data)
@@ -580,7 +936,10 @@ class Delivery:
         return False
 
     def _git(self, workspace, *args):
-        return git(workspace, *args, env=self.c.project_environment(self.name))
+        try:
+            return git(workspace, *args, env=self.c.project_environment(self.name))
+        except (FileNotFoundError, NotADirectoryError):
+            raise StageBlocked("owned workspace is unavailable", "GitFailed") from None
 
     def _commit_work(self, workspace, job_id, *, repair=False):
         """Commit the implementer's working-tree changes with the coordinator's identity.
@@ -595,12 +954,28 @@ class Delivery:
     def _head(self, workspace):
         return self._git(workspace, "rev-parse", "HEAD")
 
+    def _check_workspace_branch(self, workspace, branch):
+        if (workspace.is_symlink() or Path(self._git(workspace, "rev-parse", "--show-toplevel")) != workspace
+                or self._git(workspace, "branch", "--show-current") != branch):
+            raise StageBlocked("owned workspace or branch changed", "HeadMismatch")
+
+    def _check_restart_checkout(self, workspace, branch, sha):
+        if workspace.exists() or workspace.is_symlink():
+            self._check_workspace_branch(workspace, branch)
+            if self._head(workspace) != sha:
+                raise StageBlocked("owned workspace head changed", "HeadMismatch")
+            self._clean(workspace)
+
     def _clean(self, workspace):
         if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
             raise StageBlocked("workspace must be clean", "DirtyWorkspace")
 
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
+        data = self.store.delivery(lease.job_id)
+        if data and data.get("autofix_fingerprint"):
+            finding = self.store.finding(data["autofix_fingerprint"])
+            self._autofix().check_diff(finding, workspace, data["base_sha"], sha)
         if self._head(workspace) != sha or review.input_sha != sha or checks["sha"] != sha:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
         if review.status != "completed" or not approved(review.output or "") or checks["status"] != "passed":

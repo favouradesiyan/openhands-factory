@@ -12,6 +12,8 @@ requires-python = ">=3.12"
 dependencies = [
     "openhands-sdk>=1.67,<1.68",
     "openhands-tools>=1.67,<1.68",
+    "openhands-workspace>=1.67,<1.68",
+    "openhands-agent-server>=1.67,<1.68",
     "agent-client-protocol>=1.0",
     "pydantic>=2.7",
 ]

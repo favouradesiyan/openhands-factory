@@ -45,6 +45,7 @@ def test_verified_token_push_uses_numeric_refresh_and_trusted_git(scoped_token, 
     source_env["TOKEN"] = "later-broad-token"  # Verification and push use the captured secret.
     git_calls = []
     monkeypatch.setattr("oh_factory.scm.git", lambda cwd, *args, env: git_calls.append((cwd, args, env)))
+    monkeypatch.setattr(adapter, "_push", lambda cwd, *args, env: git_calls.append((cwd, args, env)))
     adapter.push(tmp_path, BRANCH, "reviewed-sha", "expected-sha")
     assert calls == ["/personal_access_tokens/self", "/projects/42/access_tokens/91", "/projects/42"]
     assert [args[0] for _, args, _ in git_calls] == ["bundle", "init", "fetch", "push"]
@@ -131,6 +132,7 @@ def test_receive_pack_denial_never_retries_with_another_credential(scoped_token,
             raise StageBlocked("git push failed (exit 128)", "GitFailed")
 
     monkeypatch.setattr("oh_factory.scm.git", git)
+    monkeypatch.setattr(adapter, "_push", git)
     with pytest.raises(StageBlocked, match="git push failed"):
         adapter.push(tmp_path, BRANCH, "reviewed", "shared-sha")
     assert len(pushes) == 1
@@ -262,3 +264,25 @@ def test_feature_merge_requires_checkout_receipt_after_reopen(unprepared_deliver
             assert result["status"] == "completed"
         assert agents.calls == previous_calls
         assert reopened.delivery("demo:issue-3") == saved
+
+
+def test_verified_project_token_keeps_real_bundle_sha(scoped_token, monkeypatch, tmp_path):
+    from oh_factory.scm import git
+    from test_delivery import FakeSCM
+
+    adapter, _, _, _ = scoped_token
+    workspace = tmp_path / "workspace"
+    FakeSCM().checkout(workspace, "main", BRANCH)
+    sha, calls = git(workspace, "rev-parse", "HEAD"), []
+
+    def push(path, *args, env):
+        assert path != workspace
+        assert git(path, "rev-parse", "FETCH_HEAD", env=adapter.agent_env) == sha
+        assert args == ("push", f"--force-with-lease=refs/heads/{BRANCH}:",
+                        PROJECT["http_url_to_repo"], f"{sha}:refs/heads/{BRANCH}")
+        assert env["GIT_CONFIG_VALUE_1"] == "false" and env["GIT_ALLOW_PROTOCOL"] == "https"
+        calls.append(args)
+
+    monkeypatch.setattr(adapter, "_push", push)
+    adapter.push(workspace, BRANCH, sha, None)
+    assert len(calls) == 1

@@ -103,6 +103,8 @@ receipt binds that SHA to the numeric destination and base branch. Every resume
 requires this receipt to match the saved checkout; it does not require the historical
 base to equal today's moving branch. Already-bound records missing this receipt
 fail closed with `CheckoutSourceUnverified` without restarting or erasing evidence.
+Autofix replacement stores that receipt in its prepared checkout record before
+renaming directories and validates it again on resume before installing the base.
 GitLab Git operations strip inherited Git overrides and askpass commands, ignore
 global/system configuration, and allow only HTTPS for authenticated fetch/push.
 The bundle import remains a credential-free local operation in trusted staging.
