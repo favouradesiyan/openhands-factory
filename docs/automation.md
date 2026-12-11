@@ -65,7 +65,10 @@ names to `pass_env`. Keep credential values out of recipes, TOML, prompts and lo
 filters Automation and Agent Server credentials from the CLI environment. A scoped secret handoff
 and private checkout setup remain part of #26.
 
+Set `PROJECT` to the TOML project name; the supplied example uses `sandbox`.
+
 ```sh
+PROJECT=sandbox   # the [projects.<name>] key in CONFIG
 chmod go-w "$CONFIG" "$RUNNER_VENV/bin/oh-factory"
 "$RUNNER_VENV/bin/oh-factory" validate -c "$CONFIG"
 "$RUNNER_VENV/bin/oh-factory" doctor -c "$CONFIG" --project "$PROJECT"
@@ -82,8 +85,8 @@ and environment variables. Use the polling recipe when the desktop stack has no 
 source. [Agent Canvas service discovery](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/agent-canvas-environment/SKILL.md)
 · [OpenHands API](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/openhands-api/SKILL.md)
 
-In a new shell, first re-set `RUNNER_VENV`, `CONFIG`, `PLUGIN_SOURCE` and `PLUGIN_SHA` to the same
-values as the install. Fetch the recipe template from the same commit into a fresh scratch directory,
+In a new shell, first re-set `RUNNER_VENV`, `CONFIG`, `PLUGIN_SOURCE`, `PLUGIN_SHA` and `PROJECT` to
+the same values as the install. Fetch the recipe template from the same commit into a fresh scratch directory,
 then use `jq` to render one recipe at a time. Set `STATE_DB`, `WORKSPACE`, `REPO` and `READY_LABEL`
 to the exact values in `CONFIG`, and set `MODE` to `poll` or `github-issue`. Set `PASS_ENV_JSON` to a JSON
 array of names, for example `["REVIEWER_API_KEY"]`.
@@ -156,7 +159,8 @@ and check timings.
    issue A. For polling, manually dispatch the
    installed poll recipe with `POST /{id}/dispatch`. For event intake, deliver the labeled event
    through the configured source to the installed recipe. Require its first run to report
-   `COMPLETED` with `dry-run` and `oh-factory status -c "$CONFIG" --job-id "$PROJECT:issue-N"` to
+   `COMPLETED` with `dry-run` and
+   `"$RUNNER_VENV/bin/oh-factory" status -c "$CONFIG" --job-id "$PROJECT:issue-N"` to
    show the reviewed SHA and four completed roles.
 2. For the installed event recipe, redeliver with the same delivery ID and verify Automation
    deduplicates it. Replay the same payload with a fresh delivery ID and check the job ID, reviewed

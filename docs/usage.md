@@ -41,7 +41,8 @@ clean-Mac acceptance run has been performed.
 
 ## 2. Configure one sandbox
 
-Fetch the example configuration from the same commit, the first time only. Use
+In a new shell, first re-set `RUNNER_VENV`, `CONFIG` and `PLUGIN_SHA` to the same values as
+in §1. Fetch the example configuration from the same commit, the first time only. Use
 `gitlab.toml` instead of `github.toml` in the URL for GitLab. An existing `$CONFIG`
 is never replaced:
 
@@ -91,7 +92,7 @@ working directory, not the config file's directory.
 ## 3. Supply credentials and check readiness
 
 In a new shell, re-set `RUNNER_VENV` and `CONFIG` to the same values as in §1
-before running the commands in this guide.
+before running the remaining commands in this guide.
 
 Config stores **variable names**, never secrets. Load the publisher token and
 model API keys through your approved credential manager into the runner process.
