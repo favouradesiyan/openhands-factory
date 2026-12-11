@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from .errors import AUTH_ERRORS, ConfigError, StageBlocked
+from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationError
 from .lease import Lease
 from .feedback import Finding
 from .scm import git, validate_draft
@@ -469,6 +469,9 @@ class Delivery:
                 return {"job_id": job_id, **data}
 
     def _record_failure(self, job_id, data, lease, exc):
+        # Failed reconciliation has no established state outcome to persist.
+        if isinstance(exc, StateReconciliationError):
+            raise exc
         # A former owner must not overwrite a new owner's state or evidence.
         lease.check()
         code = getattr(exc, "code", type(exc).__name__)
@@ -575,6 +578,7 @@ class Delivery:
              "model": p.roles[s.role].model or self.c.config.profiles[p.roles[s.role].profile].model}
             for s in p.stages
         ])
+        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner))
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
@@ -934,6 +938,7 @@ class Delivery:
 
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
+        self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
         data = self.store.delivery(lease.job_id)
         if data and data.get("autofix_fingerprint"):
             finding = self.store.finding(data["autofix_fingerprint"])

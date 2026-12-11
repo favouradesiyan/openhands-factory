@@ -90,8 +90,8 @@ def test_unsupported_override_never_runs_or_claims_requested_identity(tmp_path, 
     cfg = config(tmp_path, "--ignore-model")
     store = StateStore(cfg.state_db)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "t")[0]
-    assert row.status == "blocked" and row.error_code == "ModelMismatch"
-    assert row.model == "fake-default" and row.configured_model == "primary-model"
+    assert row.status == "blocked" and row.error_code == "ModelIdentityMissing"
+    assert row.model is None and row.configured_model == "primary-model"
     assert not [e for e in acp_log() if e.get("method") == "session/prompt"]
 
 
@@ -347,6 +347,8 @@ def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
     db.commit()
     db.close()
     store = StateStore(tmp_path / "old.db")
+    assert store.stages("j")[0].model == "requested-model"  # opening is schema-only
+    store.reconcile_model_identity("j")
     row = store.stages("j")[0]
     assert row.configured_model == "requested-model" and row.model is None
     assert store.contributing_models("j", "review") == [None]
@@ -520,8 +522,9 @@ def test_resume_revalidates_legacy_required_reviews(tmp_path, all_completed):
         pytest.fail("Unverified cached reviews must block before new agent work")
 
     rows = Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")
-    review = next(r for r in rows if r.stage == "plan_reviewer")
-    assert review.status == "blocked" and review.error_code == "ModelIdentityMissing"
+    author = next(r for r in rows if r.stage == "planner")
+    assert author.status == "blocked" and author.error_code == "ModelIdentityMissing"
+    assert None in store.contributing_models("j", "plan_reviewer")
     assert store.db.execute("SELECT status FROM runs WHERE job_id='j'").fetchone()[0] == "blocked"
     store.close()
 

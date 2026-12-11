@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .auth import check_profile
 from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
-from .errors import ConfigError, StageBlocked
+from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
 from .environment import agent_environment
@@ -141,6 +141,7 @@ class Coordinator:
                 f"job {job_id!r} already exists with a different task; "
                 f"use a new job id or the original task text"
             )
+        self.store.reconcile_model_identity(job_id)
         rows = self.store.stages(job_id)
         if not rows or not all(r.status == "completed" for r in rows):
             self.store.begin_run(job_id, project_name)
@@ -155,9 +156,8 @@ class Coordinator:
                 peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
                 authors = self.store.contributing_models(job_id, peers[-1].stage) if peers else None
                 if row.status == "completed":
-                    if peer_role:
-                        self.execute_stage(project_name, job_id, stage.name, "", workspace,
-                                           independent_from=authors, require_independent=True)
+                    self.execute_stage(project_name, job_id, stage.name, "", workspace,
+                                       independent_from=authors, require_independent=bool(peer_role))
                     previous = row
                     continue
                 prompt = render(
@@ -168,7 +168,11 @@ class Coordinator:
                 self.execute_stage(project_name, job_id, stage.name, prompt, workspace,
                     independent_from=authors,
                     require_independent=bool(peer_role))
+            except StateReconciliationError:
+                raise
             except StageBlocked as exc:
+                if exc.code == "LeaseLost":
+                    raise
                 self.store.block(job_id, stage.name, exc.code, str(exc),
                                  no_retained_work=getattr(exc, "no_retained_work", False))
                 break
@@ -189,6 +193,9 @@ class Coordinator:
                       independent_from=None, require_independent=False, lease=None,
                       executor_factory=None, require_effective_model=False, discovery_retry=False,
                       independent_conversation=None, discovery_metadata=None):
+        # Reconciliation may fail before ownership is established (including a
+        # database lock timeout); such failures must never write terminal state.
+        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
         try:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease,
@@ -196,6 +203,8 @@ class Coordinator:
                                        independent_conversation, discovery_metadata)
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
+            if code == "LeaseLost":
+                raise
             error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
             # The lease check shares a transaction with the stage and run terminal writes.
             self.store.block_run(job_id, stage, code, error,
@@ -210,7 +219,13 @@ class Coordinator:
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
-        if require_independent and (not forbidden or None in forbidden or "" in forbidden):
+        if require_independent:
+            peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
+                         "review": "implement"}.get(row.role)
+            peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
+            if peers:
+                forbidden.update(self.store.contributing_models(job_id, peers[-1].stage))
+        if require_independent and (not forbidden or any(not isinstance(m, str) or not m.strip() for m in forbidden)):
             raise StageBlocked("author has missing effective-model evidence", "ModelIdentityMissing")
         if row.status == "completed":
             if require_effective_model:
@@ -224,6 +239,8 @@ class Coordinator:
                         or row.conversation_id == independent_conversation)):
                     raise StageBlocked("cached discovery lacks independent runtime provenance", "ModelConflict")
             models = self.store.contributing_models(job_id, stage)
+            if any(not isinstance(m, str) or not m.strip() for m in models):
+                raise StageBlocked("saved stage lacks verified effective-model evidence", "ModelIdentityMissing")
             if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
                 raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
             return row
@@ -252,7 +269,7 @@ class Coordinator:
             profile = self.config.profiles[name]
             model = requested[1] if name == assignment.profile else profile.model
             if (require_independent and not defer_assignment
-                    and conflicts(model, forbidden, api=isinstance(profile, ApiProfile))):
+                    and conflicts(model, forbidden, api=True)):
                 last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
                 self.store.fallback(job_id, stage, name, str(last_error))
                 continue
@@ -285,6 +302,7 @@ class Coordinator:
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
                     if isinstance(executor, AcpExecutor):
+                        executor.before_prompt = lease.check if lease else None
                         def checkpoint_metadata(data):
                             if lease:
                                 lease.check()
@@ -415,8 +433,7 @@ class Coordinator:
                     (job_id, stage, sha, models, current.attempts))
         elif restore:
             if (row["captured_attempt"] is None
-                    and None in self.store.contributing_models(job_id, stage)
-                    and None not in json.loads(row["models"])):
+                    and None in self.store.contributing_models(job_id, stage)):
                 raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
                                    "ModelIdentityMissing")
             self._reset_hazard(workspace, row[0])
@@ -426,7 +443,8 @@ class Coordinator:
                 raise StageBlocked("reset left work outside the saved baseline; contributors retained",
                                    "DirtyWorkspace")
             with self.store.db:
-                self.store.db.execute("UPDATE stages SET models=?, model=NULL WHERE job_id=? AND stage=?",
+                self.store.db.execute("UPDATE stages SET models=?, model=NULL, model_identity_source=NULL"
+                                      " WHERE job_id=? AND stage=?",
                                       (row[1], job_id, stage))
             return True
         return False

@@ -138,6 +138,8 @@ class StageRow:
     configured_model: str | None
     models: str | None
     fallback_reason: str | None
+    identity_version: int
+    model_identity_source: str | None
 
 
 class StateStore:
@@ -155,94 +157,17 @@ class StateStore:
         for name, kind in {"input_sha": "TEXT", "configured_model": "TEXT",
                            "configured_profile": "TEXT", "models": "TEXT", "fallback_reason": "TEXT",
                            "tokens": "TEXT", "cost": "REAL", "started_at": "REAL", "finished_at": "REAL",
-                           "log_path": "TEXT"}.items():
+                           "log_path": "TEXT", "identity_version": "INTEGER NOT NULL DEFAULT 0",
+                           "model_identity_source": "TEXT",
+                           "legacy_requested_model": "INTEGER NOT NULL DEFAULT " +
+                               ("1" if "configured_model" not in columns else "0")}.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE stages ADD COLUMN {name} {kind}")
-                if name in ("configured_model", "configured_profile"):
-                    self.db.execute(f"UPDATE stages SET {name}={name.removeprefix('configured_')}")
-        if "models" not in columns:
-            self.db.execute("UPDATE stages SET model=NULL")
-        # The previous runner used NULL for reviews discarded by an admitted repair.
-        for row in self.db.execute(
-            "SELECT s.job_id,s.attempts,s.input_sha,d.data FROM stages s JOIN deliveries d USING(job_id)"
-            " WHERE s.stage='diff_reviewer' AND s.role='diff_reviewer' AND s.status='pending'"
-            " AND s.models IS NULL AND s.model IS NULL AND s.attempts>0"
-            " AND s.conversation_id IS NULL"
-            " AND s.evidence_id IS NULL AND s.output IS NULL",
-        ).fetchall():
-            try:
-                data = json.loads(row["data"])
-                repair = data["repair"]
-                receipt = repair["receipt"]
-                if (not isinstance(receipt, str) or not receipt
-                        or data["feedback_receipts"][receipt]["status"] != "confirmed"
-                        or data["repairs"][-1]["receipt"] != receipt
-                        or repair["prior_review_evidence"] != f"{row['job_id']}:diff_reviewer:{row['attempts']}"):
-                    continue
-                if row["input_sha"] is not None and (
-                    data["checks"]["status"] != "passed" or data["checks"]["sha"] != row["input_sha"]
-                ):
-                    continue
-            except (ValueError, TypeError, KeyError, IndexError):
-                continue
-            self.db.execute("UPDATE stages SET models='[]' WHERE job_id=? AND stage='diff_reviewer'"
-                            " AND status='pending' AND models IS NULL", (row["job_id"],))
-        # Retained legacy work has unknown authorship, even after a prior schema upgrade.
-        self.db.execute("UPDATE stages SET models='[null]' WHERE models IS NULL"
-                        " AND (attempts>0 OR status IN ('running','completed'))")
         if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
         if "captured_attempt" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN captured_attempt INTEGER")
-        if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
-            self._reconcile_legacy_attempts()
-            self.db.execute("PRAGMA user_version=1")
-        self.db.execute(
-            "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
-            " SELECT job_id,project,created_at,created_at FROM jobs"
-        )
         self.db.commit()
-
-    def _reconcile_legacy_attempts(self):
-        """Restore unknown authors that the parent runner overwrote with a later attempt's ledger.
-
-        The parent runner started a retry with a NULL ledger and then replaced it with only the
-        retry's models. A started event with no ledger after the first attempt therefore marks
-        possible prior work, unless an admitted repair documents that the review was discarded.
-        Runs once: a later verified reset may legitimately drop the marker again.
-        """
-        discarded = {}
-        for job_id, data in self.db.execute("SELECT job_id,data FROM deliveries"):
-            try:
-                data = json.loads(data)
-                for repair in data.get("repairs", []):
-                    job, stage, attempt = repair["prior_review_evidence"].rsplit(":", 2)
-                    receipt = data["feedback_receipts"][repair["receipt"]]
-                    if (job == job_id and stage == "diff_reviewer"
-                            and receipt["status"] in ("confirmed", "repaired")):
-                        discarded[job_id] = max(discarded.get(job_id, 0), int(attempt))
-            except (ValueError, TypeError, KeyError, AttributeError):
-                continue
-        unknown = set()
-        for row in self.db.execute("SELECT job_id,stage,attempt,data FROM stage_events"
-                                   " WHERE event='started' AND attempt>1").fetchall():
-            try:
-                null_ledger = json.loads(row["data"])["models"] is None
-            except (ValueError, TypeError, KeyError):
-                null_ledger = True
-            if null_ledger and not (row["stage"] == "diff_reviewer"
-                                    and row["attempt"] - 1 <= discarded.get(row["job_id"], 0)):
-                unknown.add((row["job_id"], row["stage"]))
-        for job_id, stage in unknown:
-            for table in ("stages", "stage_baselines"):
-                # A baseline captured after the unknown attempt would otherwise restore its old ledger.
-                extra = " AND captured_attempt>=1" if table == "stage_baselines" else ""
-                for row in self.db.execute(f"SELECT models FROM {table} WHERE job_id=? AND stage=?{extra}",
-                                           (job_id, stage)).fetchall():
-                    models = json.loads(row[0] or "[]")
-                    if None not in models:
-                        self.db.execute(f"UPDATE {table} SET models=? WHERE job_id=? AND stage=?",
-                                        (json.dumps([*models, None]), job_id, stage))
 
     def circuit(self, profile):
         row = self.db.execute("SELECT * FROM profile_circuits WHERE profile=? AND unavailable_until>?",
@@ -273,21 +198,136 @@ class StateStore:
             models = json.loads(row[0] or "[]")
             if metadata.get("contributed", True):
                 for model in metadata.get("models", [metadata.get("model")]):
+                    model = model if isinstance(model, str) and model.strip() else None
                     if model not in models:
                         models.append(model)
             # A proven no-turn failure is settled with the state restart uses to interpret it.
             settle = "pending" if metadata.get("contributed", True) is False else None
             self.db.execute(
                 "UPDATE stages SET profile=coalesce(?,profile), model=?, models=?, tokens=?, cost=?,"
+                " model_identity_source=?,"
                 " status=CASE WHEN status='running' THEN coalesce(?,status) ELSE status END"
                 " WHERE job_id=? AND stage=?",
                 (metadata.get("profile"), metadata.get("model"), json.dumps(models), json.dumps(metadata.get("tokens")),
-                 metadata.get("cost"), settle, job_id, stage))
+                 metadata.get("cost"), metadata.get("model_identity_source"), settle, job_id, stage))
+
+    def reconcile_model_identity(self, job_id, *, lease=None):
+        """Reconcile only owned retained history; opening a database changes schema only."""
+        from .errors import StageBlocked, StateReconciliationError
+        try:
+            return self._reconcile_model_identity(job_id, lease=lease)
+        except StageBlocked:
+            raise
+        except Exception as exc:
+            raise StateReconciliationError(f"Identity reconciliation did not complete: {exc}") from exc
+
+    def _reconcile_model_identity(self, job_id, *, lease=None):
+        with self.db:
+            self._owned(lease)
+            if lease is None:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?",
+                                   (job_id, time.time())).fetchone():
+                    from .errors import StageBlocked
+                    raise StageBlocked("task lease ownership required for identity reconciliation", "LeaseLost")
+            self.db.execute(
+                "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
+                " SELECT job_id,project,created_at,created_at FROM jobs WHERE job_id=?", (job_id,))
+            for row in self.db.execute("SELECT * FROM stages WHERE job_id=? AND identity_version=0",
+                                       (job_id,)).fetchall():
+                proven = {}
+                for record in self.attempt_log(job_id, row["stage"]):
+                    if record["outcome"] != "completed":
+                        continue
+                    try:
+                        data = json.loads(record["detail"])
+                        usage = data["usage"]
+                        executor = data["executor"]
+                        raw = usage.get("model_identity_source") == "acp_config_option_response"
+                        if executor.startswith("api:") or (executor.startswith("acp:") and raw):
+                            ids = usage.get("models", [usage.get("model")])
+                            if ids and all(isinstance(model, str) and model.strip() for model in ids):
+                                proven[record["attempt"]] = ids
+                    except (TypeError, ValueError, KeyError, AttributeError):
+                        continue
+                # Parent receipts distinguish failures before inference from
+                # retained work. An empty ledger is explicit evidence, not NULL.
+                for event in self.db.execute(
+                    "SELECT attempt,data FROM stage_events WHERE job_id=? AND stage=? AND event='blocked'",
+                    (job_id, row["stage"]),
+                ):
+                    try:
+                        data = json.loads(event["data"])
+                        models = json.loads(data["models"])
+                        if ((data["error_code"] == "ApiAuthRequired" and data.get("model") is None
+                             and isinstance(models, list))
+                                or (data["error_code"] in {"ACPAuthRequired", "ModelMismatch", "ModelConflict"}
+                                    and models == [])):
+                            proven.setdefault(event["attempt"], [])
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                def reconcile(models, through):
+                    discarded = self._discarded_review_attempt(job_id, row, through)
+                    ids = json.loads(models or ("[null]" if through else "[]"))
+                    ids = list(dict.fromkeys(m if isinstance(m, str) and m.strip() else None for m in ids))
+                    if discarded and through == discarded and models is None:
+                        ids = []
+                    verified = (through is not None
+                                and all(n in proven for n in range(discarded + 1, through + 1))
+                                and set(ids).issubset({m for n, values in proven.items()
+                                                       if discarded < n <= through for m in values}))
+                    if not verified and None not in ids:
+                        ids.append(None)
+                    return json.dumps(ids)
+
+                through = row["attempts"] or (None if row["status"] in ("running", "completed") else 0)
+                models = reconcile(row["models"], through)
+                self.db.execute(
+                    "UPDATE stages SET models=?, identity_version=1,"
+                    " configured_profile=coalesce(configured_profile,profile),"
+                    " configured_model=CASE WHEN legacy_requested_model=1 THEN coalesce(configured_model,model)"
+                    " ELSE configured_model END, legacy_requested_model=0,"
+                    " model=CASE WHEN models IS NULL THEN NULL ELSE model END WHERE job_id=? AND stage=?",
+                    (models, job_id, row["stage"]))
+                for baseline in self.db.execute(
+                    "SELECT models,captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
+                    (job_id, row["stage"]),
+                ).fetchall():
+                    self.db.execute("UPDATE stage_baselines SET models=? WHERE job_id=? AND stage=?",
+                                    (reconcile(baseline["models"], baseline["captured_attempt"]),
+                                     job_id, row["stage"]))
+
+    def _discarded_review_attempt(self, job_id, row, through):
+        """Recognize the old runner's explicit review-discard receipt, never author work."""
+        if through is None or row["stage"] != "diff_reviewer" or row["role"] != "diff_reviewer":
+            return 0
+        try:
+            data = self.delivery(job_id) or {}
+            discarded = 0
+            for repair in [*data.get("repairs", []), data.get("repair", {})]:
+                if not isinstance(repair, dict) or "prior_review_evidence" not in repair:
+                    continue
+                receipt = data["feedback_receipts"][repair["receipt"]]
+                job, stage, attempt = repair["prior_review_evidence"].rsplit(":", 2)
+                if (job == job_id and stage == row["stage"] and receipt["status"] in ("confirmed", "repaired")
+                        and 0 < int(attempt) <= min(through, row["attempts"])):
+                    discarded = max(discarded, int(attempt))
+            if discarded == row["attempts"] and row["models"] is None:
+                repair = data["repair"]
+                if (row["status"] != "pending" or row["model"] is not None
+                        or row["conversation_id"] is not None or row["evidence_id"] is not None
+                        or row["output"] is not None or data["repairs"][-1]["receipt"] != repair["receipt"]
+                        or (row["input_sha"] is not None and (data["checks"]["status"] != "passed"
+                                                            or data["checks"]["sha"] != row["input_sha"]))):
+                    return 0
+            return discarded
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            return 0
 
     def contributing_models(self, job_id, stage):
         row = next(r for r in self.stages(job_id) if r.stage == stage)
         # Historical requested IDs cannot establish model identity.
-        return json.loads(row.models or "[null]")
+        return [m if isinstance(m, str) and m.strip() else None for m in json.loads(row.models or "[null]")]
 
     def log_attempt(self, job_id, stage, outcome, detail):
         with self.db:
@@ -368,7 +408,8 @@ class StateStore:
                                    (job_id, stage)).fetchone())
         data = {k: row[k] for k in ("role", "profile", "model", "configured_profile", "configured_model",
                                     "models", "fallback_reason", "conversation_id", "evidence_id",
-                                    "started_at", "finished_at", "tokens", "cost", "error_code", "error")}
+                                    "started_at", "finished_at", "tokens", "cost", "error_code", "error",
+                                    "model_identity_source", "identity_version")}
         self.db.execute("INSERT INTO stage_events VALUES (?,?,?,?,?,?)",
                         (job_id, stage, row["attempts"], event, time.time(), json.dumps(data)))
 
@@ -391,7 +432,8 @@ class StateStore:
             for seq, s in enumerate(stages):
                 self.db.execute(
                     "INSERT OR IGNORE INTO stages (job_id, stage, seq, role, profile,"
-                    " model, configured_profile, configured_model, status, updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?)",
+                    " model, configured_profile, configured_model, status, updated_at, identity_version,"
+                    " legacy_requested_model) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, 1, 0)",
                     (job_id, s["stage"], seq, s["role"], s["profile"], None, s["profile"], s.get("model"),
                      time.time()),
                 )
@@ -444,7 +486,7 @@ class StateStore:
                 "UPDATE stages SET status='running', profile=coalesce(?,profile), attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
                 " models=CASE WHEN attempts=0 AND models IS NULL THEN '[]' ELSE models END,"
-                " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
+                " model=NULL, model_identity_source=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
                 " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
                 (profile, time.time(), time.time(), job_id, stage),
@@ -596,7 +638,8 @@ class StateStore:
             data["repairs"][-1]["prior_review_approval"] = review.output
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
-                " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
+                " output=NULL, input_sha=NULL, model=NULL, model_identity_source=NULL,"
+                " models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
                 " fallback_reason=NULL, error=NULL, error_code=NULL, updated_at=?"
                 " WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (time.time(), job_id),
             )
