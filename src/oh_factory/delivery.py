@@ -488,6 +488,10 @@ class Delivery:
         # A former owner must not overwrite a new owner's state or evidence.
         lease.check()
         code = getattr(exc, "code", type(exc).__name__)
+        running = [r for r in self.store.stages(job_id) if r.status == "running"]
+        policy = data.get("initial_repair")
+        if policy and (running or code == "WorkspaceDrainRequired"):
+            policy["drain_required"] = True
         data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
                     error=str(exc), error_code=code)
         data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
@@ -495,8 +499,7 @@ class Delivery:
             data["repairs"][-1].update(status=data["status"], error_code=code,
                                       error=data["error"])
         self.store.save_delivery(job_id, data, owner=lease.owner)
-        running = [r for r in self.store.stages(job_id) if r.status == "running"]
-        if running and code != "WorkspaceDrainRequired":
+        if running and not (policy and policy.get("drain_required")):
             self.store.block(job_id, running[0].stage, data["error_code"], str(exc),
                              no_retained_work=getattr(exc, "no_retained_work", False))
         lease.check()
@@ -553,7 +556,7 @@ class Delivery:
             if policy.get("version") != 2 or policy.get("commands") != self.project.checks:
                 raise StageBlocked("initial repair policy or check commands changed", "InitialRepairConflict")
             rows = {r.stage: r for r in self.store.stages(job_id)}
-            if (data.get("error_code") == "WorkspaceDrainRequired"
+            if (policy.get("drain_required") or data.get("error_code") == "WorkspaceDrainRequired"
                     or any(r.status == "running" for r in rows.values())
                     or data.get("checks", {}).get("status") == "running"
                     or data.get("checks", {}).get("timed_out")):
@@ -741,8 +744,11 @@ class Delivery:
                     self._admit(self.scm.get_issue(issue.number))
             policy = data.get("initial_repair") if not data.get("draft_url") else None
             row = next(r for r in self.store.stages(job_id) if r.stage == stage)
-            if policy and row.status == "pending":
+            if policy and row.status != "completed":
                 self._initial_workspace(data)
+                if row.status == "blocked" and policy.get("clean_retry") != {"stage": stage, "attempt": row.attempts}:
+                    raise StageBlocked("blocked stage lacks a no-contribution retry checkpoint",
+                                       "WorkspaceDrainRequired")
             if data.get("initial_repair"):
                 prompt = self._initial_prompt_evidence(prompt)
             prompt += self._initial_history(data)
@@ -757,11 +763,19 @@ class Delivery:
                     self.name, job_id, stage, prompt, workspace,
                     independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
                 )
-            except Exception:
+            except Exception as exc:
                 if policy:
+                    current = next(r for r in self.store.stages(job_id) if r.stage == stage)
+                    if (getattr(exc, "stage_metadata", {}).get("contributed") is False
+                            or current.attempts == row.attempts):
+                        policy["clean_retry"] = {"stage": stage, "attempt": current.attempts}
+                    else:
+                        policy.pop("clean_retry", None)
                     policy.pop("dispatch", None)
                     self.store.save_delivery(job_id, data, owner=lease.owner)
                 raise
+            if policy and policy.get("clean_retry", {}).get("stage") == stage:
+                policy.pop("clean_retry", None)
             if policy and stage != "implementer":
                 policy.pop("dispatch", None)
                 self.store.save_delivery(job_id, data, owner=lease.owner)

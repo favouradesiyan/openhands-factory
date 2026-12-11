@@ -1,6 +1,9 @@
 """Regression cases from independent initial-repair boundary review."""
 
 from pathlib import Path
+from dataclasses import replace
+import sqlite3
+import threading
 import time
 
 import pytest
@@ -173,3 +176,124 @@ def test_new_autofix_source_between_validation_and_claim_preserves_evidence(auto
     assert result['error_code'] == 'StaleVerification'
     assert result['initial_repair']['receipts'] == []
     assert all(r.status == 'completed' for r in f.store.stages(result['job_id'])[:2])
+
+
+@pytest.mark.parametrize('change', ['checks', 'requirements'])
+@pytest.mark.parametrize('record_drain_first', [False, True])
+def test_drain_requirement_survives_intervening_errors(initial, change, record_drain_first):
+    d = initial[0]
+    def crash(_):
+        raise KeyboardInterrupt
+    d[3].hooks['plan_reviewer'] = crash
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    d = reopen(initial)
+    del d[3].hooks['plan_reviewer']
+    calls = list(d[3].calls)
+    if record_drain_first:
+        assert submit(d)['error_code'] == 'WorkspaceDrainRequired'
+    project, issue = d[0].projects['demo'], d[2].issues[3]
+    checks = project.checks
+    if change == 'checks':
+        project.checks = ['true']
+    else:
+        d[2].issues[3] = replace(issue, body='Changed requirements')
+    stopped = submit(d)
+    assert stopped['initial_repair']['drain_required']
+    assert next(r for r in d[1].stages('demo:issue-3') if r.stage == 'plan_reviewer').status == 'running'
+    project.checks, d[2].issues[3] = checks, issue
+    assert submit(d)['error_code'] == 'WorkspaceDrainRequired'
+    assert d[3].calls == calls
+
+
+@pytest.mark.parametrize('work', ['clean', 'external', 'retained'])
+def test_failed_author_requires_clean_attributed_retry(initial, work):
+    d = initial[0]
+    agents = d[3]
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    def fail(workspace):
+        if agents.calls.count('implementer') == 2:
+            if work == 'retained':
+                (workspace / 'partial.txt').write_text('uncertain writer output')
+            raise RuntimeError('executor outcome has no drain contract')
+    agents.hooks.update(implementer=fail, diff_reviewer=review)
+    stopped = submit(d)
+    assert stopped['error_code'] == 'RuntimeError'
+    assert 'clean_retry' not in stopped['initial_repair']
+    workspace = Path(stopped['workspace'])
+    if work == 'external':
+        (workspace / 'unattributed.txt').write_text('outside author')
+    calls = list(agents.calls)
+    result = submit(reopen(initial))
+    assert result['error_code'] == ('WorkspaceDrainRequired' if work == 'clean' else 'DirtyWorkspace')
+    assert agents.calls == calls
+    assert result['initial_repair']['receipts'] == stopped['initial_repair']['receipts']
+    assert git(workspace, 'rev-parse', 'HEAD') == stopped['initial_repair']['owned_head']
+
+
+@pytest.mark.parametrize('external_edit', [False, True])
+def test_proven_no_contribution_can_retry_only_clean_owned_checkout(initial, external_edit):
+    d, prompts, original_factory = initial
+    agents = d[3]
+    def factory(*args):
+        agent = original_factory(*args)
+        original_run = agent.run_stage
+        def run(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except StageBlocked as exc:
+                if exc.code == 'ApiAuthRequired':
+                    exc.stage_metadata = {'contributed': False, 'model': None, 'models': []}
+                raise
+        agent.run_stage = run
+        return agent
+    d[4].executor_factory = factory
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    def implement(workspace):
+        if agents.calls.count('implementer') == 2:
+            error = StageBlocked('no provider response', 'ApiAuthRequired')
+            raise error
+        if agents.calls.count('implementer') > 2:
+            (workspace / 'fixed.txt').write_text('repair')
+    agents.hooks.update(implementer=implement, diff_reviewer=review)
+    stopped = submit(d)
+    assert stopped['initial_repair']['clean_retry'] == {'stage': 'implementer', 'attempt': 2}
+    if external_edit:
+        (Path(stopped['workspace']) / 'unattributed.txt').write_text('external')
+    calls = list(agents.calls)
+    result = submit(reopen(initial))
+    assert result['initial_repair']['receipts'] == stopped['initial_repair']['receipts']
+    if external_edit:
+        assert result['error_code'] == 'DirtyWorkspace'
+        assert agents.calls == calls
+    else:
+        assert result['status'] == 'dry-run'
+        assert agents.calls.count('implementer') == 3
+        assert 'clean_retry' not in result['initial_repair']
+
+
+def test_reader_wait_happens_before_reservation_lease_check(initial, monkeypatch):
+    expected = saved_rejection(initial, monkeypatch)
+    store = initial[0][1]
+    job = 'demo:issue-3'
+    before = store.stages(job)
+    assert store.db.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+    assert store.claim(job, 'worker', .35)
+    reader = sqlite3.connect(store.path, check_same_thread=False)
+    reader.execute('BEGIN')
+    reader.execute('SELECT * FROM stages').fetchall()
+    release = threading.Timer(.65, reader.close)
+    release.start()
+    try:
+        with pytest.raises(StageBlocked) as error:
+            StateStore.start_initial_repair(store, job, 'worker', 'plan_reviewer', expected,
+                                           source_snapshot=store.delivery(job)['issue_snapshot'])
+        assert error.value.code == 'LeaseLost'
+    finally:
+        release.join()
+    assert store.delivery(job)['initial_repair']['receipts'] == []
+    assert store.stages(job) == before

@@ -673,7 +673,8 @@ class StateStore:
         from .delivery import approved
         key = hashlib.sha256(json.dumps([stage, expected], sort_keys=True).encode()).hexdigest()
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
+            # Reader contention must settle before the lease decision, not at COMMIT.
+            self.db.execute("BEGIN EXCLUSIVE")
             self._check_owner((job_id, owner))
             data = self.delivery(job_id)
             policy = data.get("initial_repair")
@@ -729,6 +730,7 @@ class StateStore:
                 "checks": data.get("checks"),
                 "snapshots": {s: rows[s] for s in affected}, "at": time.time()})
             policy["active"] = key
+            policy.pop("clean_retry", None)
             if source_sha and not malformed:
                 policy["owned_head"] = source_sha
                 policy["revise_from"] = source_sha
