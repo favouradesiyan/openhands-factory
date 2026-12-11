@@ -140,6 +140,14 @@ def _cmd_serve(args) -> int:
     return 0
 
 
+def _cmd_archive(args) -> int:
+    from .run_archive import archive_run
+    cfg = load_config(args.config)
+    archive_run(args.state_db or cfg.state_db, args.job_id, args.resolved_by, args.reason)
+    print(f"Archived {args.job_id} in dashboard history; execution evidence is unchanged.")
+    return 0
+
+
 def _cmd_feature(args) -> int:
     from .feature import FeatureFactory
     cfg = load_config(args.config)
@@ -251,6 +259,12 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--allow-remote", action="store_true")
     sp.add_argument("--stale-after", type=float, default=900, metavar="SECONDS")
     sp.add_argument("--no-notifications", action="store_true")
+
+    sp = add("archive-run", _cmd_archive, "move an idle run to dashboard history without changing its result")
+    sp.add_argument("--state-db")
+    sp.add_argument("--job-id", required=True)
+    sp.add_argument("--resolved-by", required=True, help="HTTPS link to the replacement work")
+    sp.add_argument("--reason", required=True)
 
     for name in ("tick", "submit"):
         sp = add(name, _cmd_delivery, "deliver one admitted SCM issue")

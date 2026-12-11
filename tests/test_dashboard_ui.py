@@ -8,6 +8,36 @@ import pytest
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='Node is unavailable')
+def test_archived_runs_have_a_separate_view_and_resolution_link():
+    script = Path(__file__).parents[1] / 'src/oh_factory/static/app.js'
+    subprocess.run(['node', '-e', r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1], 'utf8').split("window.addEventListener('hashchange'")[0];
+function node(tag) { return {tag, children: [], dataset: {}, append(n) {this.children.push(n);}, addEventListener() {}}; }
+const context = vm.createContext({URL, document: {querySelector: () => node('div'), createElement: node}});
+vm.runInContext(source, context);
+const current = {run_key: 'current', job_id: 'current', project: 'demo', status: 'blocked', source: {}};
+const old = {...current, run_key: 'old', job_id: 'old', archived: true,
+  archive: {reason: 'Superseded by reviewed work', resolved_by: 'https://github.com/a/b/pull/36'}};
+context.runs = [current, old];
+context.root = node('section');
+vm.runInContext('renderRuns(root, runs)', context);
+const flatten = n => [n, ...n.children.flatMap(flatten)];
+assert.equal(flatten(context.root).filter(n => n.tag === 'li').length, 1);
+assert.ok(flatten(context.root).some(n => n.href === '#run=current'));
+assert.ok(!flatten(context.root).some(n => n.href === '#run=old'));
+context.root = node('section');
+vm.runInContext('renderRuns(root, runs, true)', context);
+assert.equal(flatten(context.root).filter(n => n.tag === 'li').length, 1);
+assert.ok(flatten(context.root).some(n => n.href === '#run=old'));
+assert.ok(flatten(context.root).some(n => n.href === old.archive.resolved_by));
+assert.ok(flatten(context.root).some(n => n.textContent === 'blocked'));
+''', str(script)], check=True, timeout=15, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node is unavailable')
 def test_log_partial_failure_and_return_navigation():
     script = Path(__file__).parents[1] / 'src/oh_factory/static/app.js'
     subprocess.run(['node', '-e', r'''

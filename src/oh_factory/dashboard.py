@@ -365,6 +365,9 @@ class Dashboard:
             redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
             jobs = {r['job_id']: r for _, r in rows('jobs', exclude=('task',))}
             records = {r['job_id']: r for _, r in rows('runs', text_fields=('error',))}
+            archives = {r['job_id']: r for _, r in rows('run_archives', text_fields=('resolved_by', 'reason'))}
+            leased = {r['job_id'] for _, r in rows('leases')
+                      if (expiry := timestamp(r.get('expires'))) is not None and expiry > now}
             deliveries = {}
             for _, row in rows('deliveries', text_fields=('data',)):
                 value = row['data']
@@ -406,6 +409,11 @@ class Dashboard:
             activity = [record.get('updated_at'), delivery.get('updated_at'), job.get('created_at')]
             activity.extend(self._activity(r) for r in parts)
             updated = max((t for v in activity if (t := timestamp(v)) is not None), default=None)
+            archive = archives.get(jid)
+            archived_at = timestamp(archive.get('archived_at')) if archive else None
+            archived = bool(archived_at is not None and updated is not None and updated <= archived_at
+                            and jid not in leased and status != 'running'
+                            and not any(r['status'] == 'running' for r in parts))
             started = next((r['created_at'] for r in (record, job, delivery)
                             if r.get('created_at') is not None), None)
             end = record.get('finished_at')
@@ -433,6 +441,8 @@ class Dashboard:
                 'job_id': jid, 'project': record.get('project') or job.get('project') or jid.split(':')[0],
                 'source': {'parent': record.get('parent')},
                 'status': status,
+                'archived': archived,
+                'archive': archive if archived else None,
                 'current_stage': (record.get('current_stage') or delivery.get('phase') if delivery_running
                                   and all(r['status'] == 'completed' for r in parts) else
                                   active['stage'] if active else record.get('current_stage')),
@@ -511,6 +521,9 @@ class Dashboard:
         for original, cleaned in zip(runs, result):
             if not isinstance(cleaned, dict):
                 continue
+            if isinstance(cleaned.get('archive'), dict):
+                resolution = original['archive']['resolved_by']
+                cleaned['archive']['resolved_by'] = clean_link(redactor, resolution) if scm_url(resolution) else None
             # Opaque navigation handles keep redacted display identifiers usable.
             cleaned['run_key'] = run_key(original['job_id'])
             clean_times(cleaned, 'started_at', 'updated_at', 'last_activity')
