@@ -330,17 +330,24 @@ class Coordinator:
 
     def _baseline(self, job_id, stage, workspace, *, restore):
         from .scm import git
-        row = self.store.db.execute("SELECT sha, models FROM stage_baselines WHERE job_id=? AND stage=?",
+        row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
                                     (job_id, stage)).fetchone()
         if row is None:
             if git(workspace, "status", "--porcelain", "--untracked-files=all", env=self.agent_env):
                 raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
             sha = git(workspace, "rev-parse", "HEAD", env=self.agent_env)
             with self.store.db:
-                models = next(r for r in self.store.stages(job_id) if r.stage == stage).models or "[]"
-                self.store.db.execute("INSERT INTO stage_baselines (job_id,stage,sha,models) VALUES (?,?,?,?)",
-                                      (job_id, stage, sha, models))
+                current = next(r for r in self.store.stages(job_id) if r.stage == stage)
+                models = current.models or ("[null]" if current.attempts else "[]")
+                self.store.db.execute(
+                    "INSERT INTO stage_baselines (job_id,stage,sha,models,captured_attempt) VALUES (?,?,?,?,?)",
+                    (job_id, stage, sha, models, current.attempts))
         elif restore:
+            if (row["captured_attempt"] is None
+                    and None in self.store.contributing_models(job_id, stage)
+                    and None not in json.loads(row["models"])):
+                raise StageBlocked("legacy baseline cannot prove unknown work was discarded",
+                                   "ModelIdentityMissing")
             git(workspace, "reset", "--hard", row[0], env=self.agent_env)
             git(workspace, "clean", "-fd", env=self.agent_env)
             with self.store.db:

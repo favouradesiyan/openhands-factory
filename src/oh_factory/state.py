@@ -128,8 +128,13 @@ class StateStore:
                     self.db.execute(f"UPDATE stages SET {name}={name.removeprefix('configured_')}")
         if "models" not in columns:
             self.db.execute("UPDATE stages SET model=NULL")
+        # NULL on attempted legacy work means unknown authorship, not no authors.
+        self.db.execute("UPDATE stages SET models='[null]' WHERE models IS NULL"
+                        " AND (attempts>0 OR status IN ('running','completed'))")
         if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
+        if "captured_attempt" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
+            self.db.execute("ALTER TABLE stage_baselines ADD COLUMN captured_attempt INTEGER")
         self.db.execute(
             "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
             " SELECT job_id,project,created_at,created_at FROM jobs"
@@ -291,6 +296,7 @@ class StateStore:
             self.db.execute(
                 "UPDATE stages SET status='running', attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
+                " models=CASE WHEN attempts=0 AND models IS NULL THEN '[]' ELSE models END,"
                 " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
                 " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
@@ -403,7 +409,7 @@ class StateStore:
                 raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
-                " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE NULL END,"
+                " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
                 " fallback_reason=NULL, error=NULL, error_code=NULL, updated_at=?"
                 " WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (time.time(), job_id),
             )

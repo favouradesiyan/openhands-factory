@@ -376,7 +376,7 @@ def test_expired_lease_cannot_checkpoint_acp_identity(tmp_path, monkeypatch, acp
             "demo", "j", "implement", "task", tmp_path, lease=lease)
     assert failure.value.code == "LeaseLost"
     assert store.stages("j")[0].model is None
-    assert store.stages("j")[0].models is None
+    assert store.contributing_models("j", "implement") == []  # No prompt ran before lease loss.
     assert not any(e.get("method") == "session/prompt" for e in acp_log())
     store.close()
 
