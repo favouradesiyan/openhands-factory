@@ -15,3 +15,7 @@ class StageBlocked(FactoryError):
     def __init__(self, message: str, code: str = "Blocked"):
         super().__init__(message)
         self.code = code
+
+
+class StateReconciliationError(FactoryError):
+    """State could not be adopted; callers must not write a stage/run outcome."""

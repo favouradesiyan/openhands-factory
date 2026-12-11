@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .auth import check_profile
 from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
-from .errors import ConfigError, StageBlocked
+from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
 from .environment import agent_environment, gitlab_environment
@@ -176,6 +176,8 @@ class Coordinator:
                 self.execute_stage(project_name, job_id, stage.name, prompt, workspace,
                     independent_from=authors,
                     require_independent=bool(peer_role))
+            except StateReconciliationError:
+                raise
             except StageBlocked as exc:
                 if exc.code == "LeaseLost":
                     raise
