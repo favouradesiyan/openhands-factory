@@ -1,0 +1,340 @@
+# Delivery contracts
+
+[Documentation index](README.md) · [Operator guide](usage.md) · [Configuration](configuration.md)
+
+This reference describes admission, review, publication and recovery in detail.
+Start with the operator guide for a first dry-run.
+
+## GitHub issue to draft
+
+See the [pinned OpenHands Automation recipes](automation.md) for polling and GitHub
+issue events against the same coordinator in dry-run mode.
+
+See [OpenHands station interoperability](interop.md) for triage, review and
+watchdog integration, current handoff limits and revision ownership.
+
+Start with [examples/github.toml](../examples/github.toml). Set the allowlisted `repo`,
+explicit model IDs and check commands for your sandbox. Install `git` and `gh` and
+export the configured publisher token and agent API keys on the trusted runner.
+The publisher needs issue/PR read access, contents write, and pull-request write.
+`workspace` is the parent of isolated task checkouts, not a checkout to modify.
+Keep both the SQLite database and workspaces on persistent disk.
+
+```bash
+oh-factory validate -c examples/github.toml
+oh-factory tick -c examples/github.toml --project sandbox
+oh-factory submit -c examples/github.toml --project sandbox --issue 3
+oh-factory status -c examples/github.toml --job-id sandbox:issue-3
+```
+
+`tick` selects one open issue carrying the exact configured `ready_label` (default
+`factory:ready`). `submit` explicitly selects an issue and enforces the same label
+requirement. Unlabeled issues never enter a checkout. Both commands acquire an
+owned SQLite lease and renew it during agent turns, checks, and provider calls.
+A checkout lock also prevents an expired worker and its replacement from editing
+the same files. Losing ownership stops the worker before it can publish. Blocked
+issues remain for operator attention while `tick` can select other admitted issues;
+`submit` can retry a transient check or authentication failure.
+
+### Functional defect discovery
+
+Run `discover` as a one-shot OpenHands Automation or scheduled command. Add
+`hunter` and `verifier` role assignments to the delivery project's roles,
+using separate model IDs supported by your configured providers. Discovery
+supports API profiles and ACP profiles with API-key authentication and the
+provider command available inside the OpenHands Agent Server image.
+
+```toml
+[projects.sandbox.autofix]
+enabled = true
+allowed_paths = ["src", "tests"]
+max_candidates = 5
+max_verifications = 3
+max_outstanding = 10
+min_interval = 3600
+deadline_seconds = 600
+```
+
+```bash
+oh-factory discover -c examples/github.toml --project sandbox
+oh-factory finding-status -c examples/github.toml --project sandbox
+oh-factory finding-promote -c examples/github.toml --project sandbox --finding FINDING_ID --issue 3
+oh-factory tick -c examples/github.toml --project sandbox
+```
+
+Discovery needs a running Docker daemon and uses fresh Agent Server workspaces
+with read-only source and disposable scratch. Use `server_image` to select
+a compatible image when the default image lacks the project's runtime or ACP
+adapter. The hunter reports a Python function call with literal arguments,
+such as `from calculator import add; print(add(2, 2))`, and its expected and
+observed output. The independent verifier must reproduce that call and agree
+with the expected result. The factory executes the call in a fresh workspace
+without provider keys. SQLite stores findings by call and expected output, as
+well as scan budgets.
+
+Promotion attaches verified evidence to an existing issue. With
+`tracker_writes = true`, omitting `--issue` creates an unlabeled issue if the
+base still matches the verified source and the outstanding limit permits it.
+The issue needs the configured ready label for delivery. If the base advances
+before draft publication, discovery can reverify an open linked issue in its
+existing slot. Delivery then runs the stages, checks, and review on the new
+base before publishing. Changes, including feedback repairs, must satisfy both
+the allowed paths recorded at promotion and the current project policy.
+
+### Delivery stages
+
+Delivery projects default to `planner`, `plan_reviewer`, `implementer`, and
+`diff_reviewer` stages. The spec, conversation IDs, model IDs, check output, and
+review evidence are persisted. Each reviewer must use a known, different model
+from its author; different profile names alone do not count. This comparison uses
+completed assignments from the database when resuming. Reviews must end with
+exactly `VERDICT: APPROVE` or `VERDICT: REJECT` on the final nonblank line. Missing,
+malformed, or multiple verdicts reject. Rejections block this slice for operator
+review on legacy deliveries. New deliveries automatically repair rejected plans,
+failed local checks, and rejected implementations. A plan rejection reruns the
+planner and its reviewer; check or diff rejection reruns implementation, checks,
+and diff review against a new commit. A malformed verdict retries only the
+reviewer against the same input. Both author and reviewer receive the complete,
+chronological feedback history, with its original input and model attribution.
+Feedback masks configured credentials and secret-like environment values, including
+previous values after rotation, while preserving ordinary settings such as worker
+counts. The dashboard retains its broader presentation redaction policy.
+Before reserving a repair, the coordinator rereads the issue and rechecks its
+saved requirements and admission. Changed requirements, withdrawn admission, or
+an unavailable source leave the existing evidence and repair budget untouched.
+
+`initial_max_repairs` defaults to five total repair reservations per delivery:
+three normal rounds plus two buffer rounds, shared across all initial stages.
+The initial execution is separate. The policy is saved before execution, so
+restarts and configuration edits cannot replenish it. Set it to `0` before
+creating a delivery to opt out; existing deliveries are not silently enrolled.
+This budget is separate from post-publication `feedback.max_repairs` and from
+provider availability retries. Exhaustion records `InitialRepairBudgetExhausted`;
+changing models or restarting does not bypass it.
+
+Completed failures resume their existing reservation after a restart. A stopped
+writer, timed-out check, or check with an uncertain outcome requires explicit workspace
+drain/reconciliation (`WorkspaceDrainRequired`); this loop does not prove an
+abandoned remote process has stopped. Changed source/HEAD/check inputs and
+feedback too large to include safely also stop rather than reuse stale evidence.
+
+The coordinator commits the implementer’s working-tree changes. Required checks run with a timeout, and both
+check evidence and diff approval bind to immutable input SHAs persisted before
+execution. A clean tree and an unchanged reviewed HEAD are required at publication
+and on resume. Changing the checked commit or check commands blocks reuse of
+cached evidence. Retain the database and checkout together; do not edit a completed
+implementation and expect its approval to carry over.
+
+Publication defaults to `dry-run`: no remote branch or draft is written. After
+inspecting the evidence, set `publication = "enabled"` and run `tick` or `submit`
+again. Reserve the configured bot prefix (`factory/` by default); the stable branch
+is `factory/issue-N`. The publisher first finds any existing PR and remote head.
+It adopts only an open draft matching the repository, source issue, base and head
+branch, refuses unexpected remote commits, and uses an explicit remote SHA lease
+when pushing. Credentials are used only from a temporary trusted Git repository,
+not the agent-controlled Git config. The draft links the issue and includes the
+spec, exact reviewed SHA and evidence. A restart after pushing or creating the
+draft reconciles against that same branch and issue marker before updating it.
+Maintainers control readiness and merging; a PR marked ready for review blocks
+further publication.
+
+Publisher-token variables from **all configured projects**, standard GitHub token
+variables, and aliases containing those token values are removed from agent and
+check environments. The SDK's ambient environment is scrubbed for each complete
+conversation lifetime, and API terminals use a fresh subprocess rather than a
+shared tmux environment. Publisher variables cannot double as agent API-key
+variables. This is environment isolation on a trusted host, not an OS sandbox;
+use a dedicated account and scoped credentials. Provider authentication remains
+available to the configured agents. No live publication is part of the automated
+suite: tests use fake SCM, local Git repositories and the fixture ACP subprocess.
+
+## GitLab issue to draft MR
+
+Use [examples/gitlab.toml](../examples/gitlab.toml) with approved internal API model
+roles. The existing delivery stages, admission label, checks, independent review,
+leases and restart gate apply to GitLab as well:
+
+```bash
+oh-factory validate -c examples/gitlab.toml
+oh-factory tick -c examples/gitlab.toml --project sandbox
+oh-factory submit -c examples/gitlab.toml --project sandbox --issue 3
+oh-factory status -c examples/gitlab.toml --job-id sandbox:issue-3
+```
+
+Set `scm = "gitlab"`, `repo` to a `group/subgroup/project` path or a quoted numeric
+project ID, and `token_env` to the publisher variable's name. `gitlab_api_url`
+defaults to `https://gitlab.com/api/v4`; configure the full HTTPS API root for a
+self-managed instance, including any path prefix. URLs must contain no credentials,
+query or fragment. Install `git`; `gh` is unnecessary for GitLab. The publisher
+uses `api` scope for project REST operations. Branch publication additionally
+requires a verified **project access token**, Maintainer access, `write_repository`
+scope and permission to push the bot branch. Personal/group tokens cannot authorize
+Git pushes. On GitLab.com, project tokens require a supported paid tier; self-managed
+GitLab supports them on all license tiers.
+All configured publisher variables, standard `GITLAB_TOKEN`/`GL_TOKEN` variables,
+and aliases of publisher values are stripped from agents and checks.
+GitLab issue identities use the normalized instance API root and resolved project
+ID, so switching between a numeric ID and path preserves feature membership.
+Multiple configured aliases resolving to the same project are rejected before
+delivery; each configured mapping on that instance must be readable.
+Dependency references are normalized before cycle and merge checks. Legacy saved
+GitLab memberships without an instance identifier block with
+`FeatureReconciliationRequired`; reconcile that state before delivery.
+Manifest tasks accept numeric, path and canonical repository aliases. Older failed
+imports without child membership also block ordinary admission until reconciled.
+
+The project API's HTTPS clone URL must use the configured instance origin
+(scheme, host and port). Other clone hosts and credential-bearing URLs block
+before Git runs. API redirects cannot change origin or downgrade HTTPS; Git
+redirects are disabled. GitLab checkout and trusted push staging ignore inherited
+Git overrides and global/system configuration; authenticated Git permits HTTPS
+only, so URL rewrites cannot switch publication to ambient SSH credentials.
+Publisher credentials remain transient and origin-scoped.
+
+Before checkout, the adapter captures the base branch SHA through the bound numeric
+project API. The fetched HEAD must match before delivery records the base or starts
+agents. Delivery saves a `checkout_source` receipt containing the destination,
+base branch and SHA; resumes compare that receipt to the saved base, not today's
+moving branch. Existing records without matching checkout evidence stop with
+`CheckoutSourceUnverified` and require explicit reconciliation. Workspace files,
+attempts and review evidence are retained. Feature completion and dependency release
+validate the same receipt before accepting saved delivery merge evidence. GitLab
+roles, checks and delivery Git reads use the same isolated Git environment.
+
+Publication defaults to `dry-run`. Enabled GitLab deliveries verify the actual
+publisher token through `GET /personal_access_tokens/self`, then match its token
+and user IDs against `GET /projects/<bound-id>/access_tokens/<token-id>`. Both
+records must be active, unrevoked, unexpired and contain `api` + `write_repository`;
+the project record must have Maintainer or Owner access. Missing metadata, denied
+introspection or any mismatch blocks before checkout/agent work. This is checked
+again before every push, using the same captured secret for introspection and Git;
+a changed environment does not silently replace credentials in a running process.
+
+The numeric project API refreshes the current HTTPS clone URL before a trusted
+bundle push. This does not make the URL immutable: GitLab's project-token write
+authority prevents a reused URL from granting a push to another project. Such a
+push fails rather than retrying with a broader token. Project tokens may still
+read other Internal projects; the guarantee is scoped repository **writes**.
+Personal/group tokens can still perform permitted numeric-bound REST recovery of
+an already-pushed draft, but cannot authorize a new Git push. GitHub behavior is
+unchanged. Live path-reassignment acceptance remains required before deploying
+this publication path; see [the sandbox procedure](smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
+
+Every delivery records its normalized instance API root and numeric project ID.
+Restarted deliveries with a different destination, or legacy records without that
+binding, require explicit reconciliation before project issue reads. Do not backfill
+a legacy binding from the current occupant of an old namespace path. After a rename,
+update the configured path; the numeric binding must still match. Project REST redirects, including same-origin
+redirects, are rejected before credentials or request bodies can be forwarded.
+
+GitLab drafts pushed before this change have no trusted destination binding. Polling
+skips these records without updating their saved `published` status, so that status
+does not mean CI or feedback is still being polled. Explicit submission reports
+`SourceMismatch`. Their local work and evidence are preserved. The
+[explicit reconciliation procedure](gitlab-plan.md#explicit-legacy-delivery-reconciliation)
+requires historical numeric ownership evidence; never infer identity from the current
+namespace owner. Existing MRs can be inspected directly on GitLab or through the adapter's read methods.
+
+The numeric REST reconciliation path requires a trusted saved binding and an already
+pushed reviewed SHA; this change supplies no migration that makes legacy records
+eligible for that path. A response without an MR head SHA is re-read up to three times before returning
+`MRNotReady`. Delivery waits and retries on a later tick once GitLab has prepared
+the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
+before publication; older interrupted deliveries require matching passed checks
+and exact-head review evidence before a merged MR can complete a feature.
+Feature scheduling treats this preparation delay as waiting and reads the MR again
+on the next tick, including recovery of older graphs blocked with `MRNotReady`.
+An existing ready, closed, merged, foreign-source or mismatched MR blocks publication.
+Maintainers control readiness and merging.
+
+The adapter also exposes `get_work_item(namespace, iid)` and `children(namespace,
+iid)` using GitLab's Work Item GraphQL hierarchy, including group Epics. Children
+retain their namespace and project; IDs are namespace-local. Supported items with
+no children return an empty list. Missing hierarchy widgets/schema return an
+actionable `UnsupportedWorkItems` error; inaccessible items report how to check
+namespace, IID and token access. Hierarchy reads do not enqueue child delivery.
+`pipelines(mr_iid)` reads CI IDs, SHAs, statuses and URLs; `discussions(iid,
+resource="merge_requests")` reads threads and notes with their provider metadata.
+`add_discussion` posts a thread or replies using `discussion_id`; `resource="issues"`
+also supports issue discussions. Published delivery uses the shared bounded
+feedback loop below. Merge decisions remain with the upstream watchdog/maintainer.
+
+See the [reuse survey and corrected plan](gitlab-plan.md) and the
+[GitLab sandbox smoke procedure](smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
+Live GitLab acceptance is separate from credential-free automated verification.
+
+## Feature factory
+
+Import an approved upstream spec or an existing parent's normalized children, then
+advance its persistent dependency graph with bounded parallel delivery workers:
+
+```bash
+oh-factory feature-import -c examples/github.toml --feature-id launch --spec examples/feature.json
+oh-factory feature-tick -c examples/github.toml --feature-id launch
+oh-factory feature-status -c examples/github.toml --feature-id launch
+```
+
+Edit the example references for your sandbox. Parent approval defaults to
+`factory:approved`; children still require their configured ready label. Tracker
+writes are opt-in. Dependencies wait for owned PRs merged into the configured base,
+including across restarts. Ordinary delivery shares approval and capacity gates.
+See [feature configuration, manifest format and recovery](features.md) and
+[the upstream reuse survey](feature-plan.md).
+
+Jira Cloud intake supports GitHub-mapped Stories and Epic children through the
+same scheduler. Use `jira-import` for one key or `jira-poll` for ready work.
+See [Jira configuration and live acceptance](features.md#jira-cloud-intake).
+
+## PR-Agent and CI feedback
+
+`tick`, `submit` and `feature-tick` poll feedback on owned published drafts.
+Both GitHub and GitLab use the same repair coordinator. Configure PR-Agent's
+provider account name **and immutable numeric user ID** in trusted local TOML:
+
+```toml
+[projects.sandbox.feedback]
+max_repairs = 2
+review_bots = { "qodo-code-review[bot]" = 12345 } # replace with your provider's ID/name
+```
+
+CI failures are read through native Actions/check-run or MR pipeline/job APIs.
+PR-Agent findings require provider-reported bot identity and native current-head
+commit correlation (GitHub reviews/inline comments or GitLab diff notes). General
+comments with only a SHA in their text cannot establish head ownership and are
+ignored. Missing permissions fail closed. Draft reviewer triggering remains
+external; see [station interoperability](interop.md).
+
+Verified CI findings include GitLab job trace tails, GitHub failed-job log tails
+from the current workflow attempt, and check annotations. Text diagnostics are
+limited to 16,384 characters, with at most ten failed jobs per workflow and the
+first 100 annotations per check. Truncation is marked and the publisher token
+is redacted. Diagnostic read errors block before receipt admission and can be
+retried; GitHub credentials need Actions and Checks read access.
+
+An independent diff-reviewer conversation verifies a concrete repairable finding
+before the coordinator consumes one attempt. Noise, resolved findings and CI
+infrastructure problems should be rejected by that verifier. A confirmed finding
+reuses the approved plan, reruns implementation on the same branch, then requires
+new local checks and an independent review of the replacement SHA. New heads
+record CI as pending until native results for that exact SHA arrive. This does
+not mark a draft ready or authorize merging.
+
+Receipts, previous check/review evidence, attempts, and publication intent are
+stored in the existing SQLite database. Duplicate/stale signals cannot reset role
+inputs or advance the head. A crash after push reconciles the saved replacement
+instead of repairing or pushing again. Unexpected remote heads, changed source
+requirements, revoked feature approval/readiness, and unmet dependencies block
+repairs through the existing admission gates.
+
+The default limit is two repair attempts per delivery, persisted when feedback
+is first admitted. `max_repairs = 0` blocks confirmed findings without repairs.
+Restarts and configuration increases do not replenish a saved limit. An exhausted
+budget records `RepairBudgetExhausted` and the confirmed finding; explicit
+reconciliation is required. A failed repair retains its consumed attempt and
+blocker. Ordinary polling skips blocked jobs; explicit submit can resume the same
+interrupted attempt but cannot bypass budget exhaustion.
+
+With `publication = "dry-run"`, feedback on an already published draft records a
+preview without verification turns, edits, consumed attempts or remote writes.
+Initial unpublished delivery still runs locally as before. See the
+[reuse survey and implementation boundary](feedback-plan.md).

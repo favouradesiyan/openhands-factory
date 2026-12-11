@@ -1,0 +1,93 @@
+# Architecture
+
+[Documentation index](README.md) · [Security](security.md) · [Contributing](contributing.md)
+
+The factory adds durable role coordination to OpenHands. It reuses upstream agent
+execution and provider adapters instead of implementing another agent framework.
+
+```mermaid
+flowchart LR
+  A[Admitted issue / approved feature child] --> B[Planner]
+  B --> C[Independent plan review]
+  C --> D[Implementer]
+  D --> E[Local checks at saved SHA]
+  E --> F[Independent diff review at saved SHA]
+  F --> G[Dry-run result or trusted draft publisher]
+  C -- rejection + saved feedback --> B
+  E -- failure + saved feedback --> D
+  F -- rejection + saved feedback --> D
+  G --> H[Maintainer review and merge]
+```
+
+## Components and reuse
+
+| Component | Responsibility | Reused foundation |
+| --- | --- | --- |
+| `config.py`, `auth.py` | Validated local policy and credential preflight | Pydantic, SDK ACP provider presets/credential helpers |
+| `executors.py`, `api_fallback.py` | Fresh conversation per stage; provider execution and identity evidence | SDK `Agent`, `ACPAgent`, `Conversation`, LLM fallback and tools |
+| `coordinator.py` | Role/model selection, independent-review exclusions, attempt history | SDK conversation lifecycle |
+| `delivery.py` | Admission, isolated checkout, bounded repair, checks and draft publication | Git, upstream SCM helpers and dependency parsing |
+| `state.py`, `lease.py` | SQLite receipts, budgets, lease ownership and restart reconciliation | SQLite transactions and OS checkout locking |
+| `feature.py`, `jira.py` | Approved dependency graph and bounded parallel child delivery | Upstream Jira/SCM adapters; existing delivery gates |
+| `autofix.py`, `discovery.py` | Independent reproduction, source-bound findings and promotion | Agent Server disposable Docker workspaces |
+| `dashboard.py` | Read-only local projection of persisted runs and evidence | HTTP server and existing run state |
+| `plugins/oh-factory` | Pinned dry-run scheduling entry point | Agent Canvas/OpenHands Automations |
+
+Start with the [OpenHands SDK](https://docs.openhands.dev/sdk),
+[SDK repository](https://github.com/OpenHands/software-agent-sdk) and
+[extensions skills](https://github.com/OpenHands/extensions/tree/main/skills) for
+upstream setup and APIs. [Interop](interop.md) identifies station responsibilities;
+[vendored notices](../src/oh_factory/_vendor/README.md) record pinned reused code.
+
+## Model and review evidence
+
+An API profile constructs an SDK `Agent`; an ACP profile runs a native provider
+adapter through `ACPAgent`. Each role has an ordered same-kind fallback chain.
+Reviewers exclude every retained author contributor, including partial attempts.
+A fresh profile name or new conversation does not make the same model independent.
+
+ACP selection is checked against the raw server `session/set_config_option`
+response before each turn. Unknown, conflicting or changed identity fails closed.
+API reviewers validate model identity from responses. Requested settings, effective
+identity and contributing attempts are distinct state. Legacy unknown provenance
+cannot become approved merely by rerunning a different model.
+
+## State, leases and repair
+
+SQLite stores runs/stages, conversations/evidence IDs, attempts, contributor
+history, provider cooldowns, delivery source and checkout receipts, repair claims,
+feature graphs and findings. Keep the DB, checkouts and conversation artifacts
+under one persistent operator-owned boundary. A dashboard read does not migrate or
+repair a delivery. Do not move or edit an active DB independently of its workspaces.
+
+Delivery obtains an owned renewable lease and checkout lock. Sensitive transitions
+recheck ownership. Initial repair reservations are atomically claimed and bounded
+by saved policy, not by today's config. Full chronological review/check feedback
+is supplied to subsequent author and reviewer turns. Oversize history blocks rather
+than silently dropping instructions. Three normal repair rounds plus two buffer
+rounds is a cap, not a guarantee that an invalid task will become correct.
+
+An expired lease is not proof that an agent process stopped. Uncertain writers or
+checks require `WorkspaceDrainRequired`; replacing them safely is the remaining
+[#26](https://github.com/favouradesiyan/openhands-factory/issues/26) runtime gate.
+Provider fallback handles availability only when the attempt's contribution and
+handoff state permit it. It cannot skip this boundary.
+
+## Publication and restart reconciliation
+
+The gate binds admission/requirements, checkout source, checked SHA, check commands,
+independent review and current clean HEAD. The publisher uses a trusted temporary
+Git repository and scoped credentials rather than agent-controlled Git settings.
+It reconciles a reserved branch, exact remote SHA and owned draft marker after an
+interrupted push/create. It never force-adopts an unexpected remote head or ready PR.
+GitLab additionally binds instance and numeric project identity, verified checkout
+receipts and project-token write authority.
+
+Restart reconciliation preserves history and repair counters. Completed work is
+reused only when its input evidence is still valid. Failed state adoption raises
+`StateReconciliationError`; outer handlers must not overwrite a successor owner's
+state. Published-draft feedback uses its own persisted budget and current-head
+provider evidence. Merges remain a maintainer/upstream delivery responsibility.
+
+The detailed contracts are in [delivery](delivery.md), [features](features.md),
+[feedback](feedback-plan.md) and [fallback integration](fallback-sdk-prerequisites.md).

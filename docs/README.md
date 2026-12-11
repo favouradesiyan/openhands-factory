@@ -1,0 +1,32 @@
+# Documentation
+
+[Project overview](../README.md)
+
+## Use and operate
+
+1. [Usage](usage.md): install, first dry-run, supervised publication, separate work/personal setups.
+2. [Configuration](configuration.md): all TOML fields and validated examples.
+3. [Models](model-matrix.md): role choices, independence, automatic fallback and identity.
+4. [Troubleshooting](troubleshooting.md): readiness, block codes and safe recovery.
+5. [Security](security.md): credentials, trusted host and remaining isolation boundary.
+
+## Workflows
+
+- [Delivery contracts](delivery.md): GitHub/GitLab issue admission, review and publication.
+- [Features and Jira](features.md): approved dependency graphs, parallel work and intake.
+- [Dashboard](dashboard.md): read-only run state, logs and navigation.
+- [OpenHands Automations](automation.md): pinned dry-run packaging and schedules.
+- [Station interoperability](interop.md): triage, reviewer and watchdog boundaries.
+- [Smoke procedure](smoke-procedure.md): live provider and disposable tracker acceptance.
+
+## Develop
+
+- [Architecture](architecture.md) and [contributing](contributing.md).
+- [Fallback SDK integration](fallback-sdk-prerequisites.md).
+- Design history: [delivery handoff](openhands-handoff.md), [GitLab](gitlab-plan.md),
+  [features](feature-plan.md), [Autofix](autofix-plan.md), [feedback](feedback-plan.md),
+  [Automation](automation-plan.md), [Jira](jira-intake-plan.md),
+  [dashboard navigation](dashboard-navigation-plan.md), [Autofix repair](issue-29-repair-plan.md).
+
+Design plans preserve decisions and deferred work; the operator guides and current
+schema describe what is available now.

@@ -25,3 +25,12 @@ Before designing or coding any issue:
 - Run tests with `python -m pytest`; tests must be credential-free.
 - Do not commit, push, or call real provider or GitHub APIs from an implementation stage.
 - Keep authentication out of config, prompts, and CI.
+
+## Documentation is part of done
+- Update affected usage, configuration, security and troubleshooting pages in the same PR
+  as behavior changes, including feature issues #3–#9 and #12.
+- Keep config examples schema-valid (`python -m pytest tests/test_docs.py`). Document each
+  new operator-facing error code and its recovery action.
+- Distinguish credential-free verification from live provider/SCM/runtime acceptance.
+- Use a separate virtual environment installed from each checkout; subprocess tests that
+  clear the environment must not import another checkout's editable package.
