@@ -398,7 +398,14 @@ class Delivery:
                     self._check_requirements(issue, data)
                     if Path(data["workspace"]) != root / key:
                         raise StageBlocked("saved workspace path changed", "SourceMismatch")
-                    self._install_checkout(root / key, data, lease)
+                    try:
+                        self._install_checkout(root / key, data, lease)
+                    except StageBlocked:
+                        raise
+                    except Exception as exc:
+                        lease.check()
+                        self.store.begin_run(job_id, self.name, "issue", issue.url)
+                        return self._record_failure(job_id, data, lease, exc)
                     installed = True
                 restart = (data is not None and (installed or self.can_refresh_finding(data))
                            and not data.get("checkout_install")
@@ -456,22 +463,28 @@ class Delivery:
                     self._check_requirements(issue, data)
                     self._deliver(job_id, issue, data, lease)
                 except Exception as exc:
-                    # A former owner must not overwrite a new owner's state or evidence.
-                    lease.check()
-                    code = getattr(exc, "code", type(exc).__name__)
-                    data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
-                                error=str(exc), error_code=code)
-                    data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
-                    if data.get("repair"):
-                        data["repairs"][-1].update(status=data["status"], error_code=code,
-                                                  error=data["error"])
-                    self.store.save_delivery(job_id, data, owner=owner)
-                    running = [r for r in self.store.stages(job_id) if r.status == "running"]
-                    if running:
-                        self.store.block(job_id, running[0].stage, data["error_code"], str(exc))
+                    return self._record_failure(job_id, data, lease, exc)
                 lease.check()
                 self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
                 return {"job_id": job_id, **data}
+
+    def _record_failure(self, job_id, data, lease, exc):
+        # A former owner must not overwrite a new owner's state or evidence.
+        lease.check()
+        code = getattr(exc, "code", type(exc).__name__)
+        data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
+                    error=str(exc), error_code=code)
+        data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
+        if data.get("repair"):
+            data["repairs"][-1].update(status=data["status"], error_code=code,
+                                      error=data["error"])
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        running = [r for r in self.store.stages(job_id) if r.status == "running"]
+        if running:
+            self.store.block(job_id, running[0].stage, data["error_code"], str(exc))
+        lease.check()
+        self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"))
+        return {"job_id": job_id, **data}
 
     def _install_checkout(self, workspace, data, lease):
         branch = data["branch"]

@@ -1579,7 +1579,8 @@ def test_reserved_verifier_can_resume_without_calling_a_general_hunter(autofix):
     assert sandbox.calls.count("hunter") == hunters
 
 
-def test_failed_checkout_install_refreshes_its_existing_slot_after_another_base_change(autofix, monkeypatch):
+@pytest.mark.parametrize("failures", [1, 2])
+def test_failed_checkout_install_refreshes_its_existing_slot_after_another_base_change(autofix, monkeypatch, failures):
     from pathlib import Path
 
     f, _, scm, _, base = autofix
@@ -1597,6 +1598,29 @@ def test_failed_checkout_install_refreshes_its_existing_slot_after_another_base_
     with monkeypatch.context() as patch:
         patch.setattr(Path, "rename", temporary_failure)
         failed = f.c.tick("demo")
+        if failures == 2:
+            job_id = failed["job_id"]
+            first_finish = f.store.db.execute(
+                "SELECT finished_at FROM runs WHERE job_id=?", (job_id,)
+            ).fetchone()[0]
+            issues = list(scm.eligible_issues(f.c.config.projects["demo"].ready_label))
+            continued = []
+
+            def remaining_issues(label):
+                yield from issues
+                continued.append(True)
+
+            patch.setattr(scm, "eligible_issues", remaining_issues)
+            assert f.c.tick("demo") is None
+            assert continued == [True]
+            saved = f.store.delivery(job_id)
+            assert saved["error_code"] == saved["interrupted_error"] == "OSError"
+            assert saved["checkout_install"] == failed["checkout_install"]
+            run = f.store.db.execute(
+                "SELECT status,error_code,finished_at FROM runs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            assert tuple(run[:2]) == ("blocked", "OSError")
+            assert run[2] > first_finish
     assert failed["error_code"] == "OSError" and failed["checkout_install"]
     intermediate = failed["checkout_install"]["sha"]
     (base / "README").write_text("upstream advanced again while installation was interrupted\n")
