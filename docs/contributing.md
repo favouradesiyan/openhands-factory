@@ -19,7 +19,12 @@ Use Conventional Commits for commits and squash merge titles, for example
 preserve unrelated working files. Implementation stages leave changes uncommitted
 and do not push or call real provider/tracker APIs.
 
+Source checkouts are for contributors; operators use the pinned install in
+[usage](usage.md).
+
 ```sh
+git clone https://github.com/favouradesiyan/openhands-factory.git
+cd openhands-factory
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[test]'

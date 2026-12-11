@@ -2,6 +2,14 @@
 
 [Documentation index](README.md) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
+## Intended OpenHands use
+
+The intended entry point is an [OpenHands Automation](automation.md) using the
+`plugins/oh-factory` plugin. Today that plugin is a **dry-run-only trigger** over the
+**separately installed persistent coordinator** that this guide installs; a complete
+managed install is **not shipped yet**. Polling is the supported path for a local or
+desktop backend, because a localhost-only desktop cannot receive public webhooks.
+
 ## 1. Install on a clean Mac
 
 Install Python 3.12 or later, Git and, for GitHub delivery, GitHub CLI (`gh`). Install
@@ -10,24 +18,58 @@ your organization's package manager; do not install tools inside the application
 bundle of Agent Canvas. Follow [OpenHands SDK setup](https://docs.openhands.dev/sdk)
 for its supported runtime requirements.
 
+Operators do not need to clone this repository. Install the runner from a pinned,
+reviewed commit:
+
 ```sh
-git clone https://github.com/favouradesiyan/openhands-factory.git
-cd openhands-factory
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e '.[test]'
-python -m pytest tests/test_config.py tests/test_docs.py
+# Operator-owned absolute paths outside every agent checkout; adjust as needed.
+RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
+CONFIG="$HOME/.config/oh-factory/factory.toml"
+PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
+PLUGIN_SHA=6682afc4c8f6cc85150c5abbb86d067deada2919   # reviewed pin
+
+python3.12 -m venv "$RUNNER_VENV"
+"$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
+"$RUNNER_VENV/bin/python" -c 'from importlib.metadata import distribution; import json,sys; assert json.loads(distribution("oh-factory").read_text("direct_url.json"))["vcs_info"]["commit_id"] == sys.argv[1]' "$PLUGIN_SHA"
 ```
 
-The tests above are credential-free. They verify the documented configuration
-contracts, not your provider account or target repository. A new machine still
-needs the sign-in and sandbox checks below; this guide is not evidence that a
+The last command proves the installed revision; re-running the block with the same
+SHA is safe. Use the same SHA as the Automation plugin `ref`. Source checkouts and
+the test suite are for contributors ([contributing](contributing.md)). A new machine
+still needs the sign-in and sandbox checks below; this guide is not evidence that a
 clean-Mac acceptance run has been performed.
 
 ## 2. Configure one sandbox
 
-Copy `examples/github.toml` (or `examples/gitlab.toml`) to an operator-owned location
-outside all agent checkouts. Edit it with a text editor. Replace every placeholder.
+Fetch the example configuration from the same commit, the first time only. Use
+`gitlab.toml` instead of `github.toml` in the URL for GitLab. An existing `$CONFIG`
+is never replaced:
+
+```sh
+if [ -e "$CONFIG" ]; then
+  echo "Keeping existing $CONFIG"
+else
+  mkdir -p "$(dirname "$CONFIG")"
+  curl -fsSL -o "$CONFIG.download" \
+    "https://raw.githubusercontent.com/favouradesiyan/openhands-factory/${PLUGIN_SHA}/examples/github.toml" \
+    && mv "$CONFIG.download" "$CONFIG"
+  chmod go-w "$CONFIG"
+fi
+# Edit "$CONFIG": sandbox repo, models, credential-variable names,
+# absolute state_db/workspace paths and the repo's real check commands.
+"$RUNNER_VENV/bin/oh-factory" validate -c "$CONFIG"
+```
+
+`validate` needs no credentials. It checks the documented configuration contract,
+not your provider account or target repository. Both downloads require the remote
+to be readable from the runner; private mirrors and authenticated fetches fall under
+[#26](https://github.com/favouradesiyan/openhands-factory/issues/26) and the
+private-checkout pilot. To compare against a newer pinned example, download it to a
+separate file and merge by hand; never replace a configured `$CONFIG` while the
+runner is active (pause intake and drain first).
+
+Edit `$CONFIG`, which must stay outside all agent checkouts, with a text editor.
+Replace every placeholder.
 
 - Set the actual repository and base branch. Use a disposable public sandbox for
   the first dry-run. GitLab accepts a quoted numeric project ID or namespace path.
@@ -48,6 +90,9 @@ working directory, not the config file's directory.
 
 ## 3. Supply credentials and check readiness
 
+In a new shell, re-set `RUNNER_VENV` and `CONFIG` to the same values as in §1
+before running the commands in this guide.
+
 Config stores **variable names**, never secrets. Load the publisher token and
 model API keys through your approved credential manager into the runner process.
 For native ACP authentication, sign in with `codex login` or `claude` as the same
@@ -63,8 +108,8 @@ For GitLab, read [the project-token requirements](delivery.md#gitlab-issue-to-dr
 enabled Git pushes require a verified project access token, not a broad PAT.
 
 ```sh
-oh-factory validate -c /absolute/path/factory.toml
-oh-factory doctor -c /absolute/path/factory.toml --project sandbox
+"$RUNNER_VENV/bin/oh-factory" validate -c "$CONFIG"
+"$RUNNER_VENV/bin/oh-factory" doctor -c "$CONFIG" --project sandbox
 ```
 
 Expected: `validate` prints `OK`; `doctor` prints each role's ordered chain and
@@ -84,14 +129,14 @@ acceptance checks. Apply the exact configured label (`factory:ready` by default)
 Do not label a whole backlog before completing the pilot.
 
 ```sh
-oh-factory tick -c /absolute/path/factory.toml --project sandbox
+"$RUNNER_VENV/bin/oh-factory" tick -c "$CONFIG" --project sandbox
 ```
 
 `tick` selects one eligible issue. To select a particular admitted issue:
 
 ```sh
-oh-factory submit -c /absolute/path/factory.toml --project sandbox --issue 3
-oh-factory status -c /absolute/path/factory.toml --job-id sandbox:issue-3
+"$RUNNER_VENV/bin/oh-factory" submit -c "$CONFIG" --project sandbox --issue 3
+"$RUNNER_VENV/bin/oh-factory" status -c "$CONFIG" --job-id sandbox:issue-3
 ```
 
 Replace `3` with your issue number. Unlabelled issues are refused. The stages are
@@ -103,7 +148,7 @@ runs code locally. Use [security guidance](security.md) before running untrusted
 ## 5. Inspect evidence and publish a draft under supervision
 
 ```sh
-oh-factory serve -c /absolute/path/factory.toml --port 8080
+"$RUNNER_VENV/bin/oh-factory" serve -c "$CONFIG" --port 8080
 ```
 
 Open <http://127.0.0.1:8080>. Select a run for stages, requested/effective models,
@@ -190,7 +235,8 @@ exec /absolute/runner/.venv/bin/oh-factory tick \
   -c /absolute/operator/dry-run.toml --project sandbox
 ```
 
-Use that wrapper from cron, for example `*/15 * * * * /absolute/operator/tick.sh`.
+Cron runs non-interactively, so the wrapper uses literal absolute paths; they must
+match your `RUNNER_VENV` and the scheduled dry-run config. Use that wrapper from cron, for example `*/15 * * * * /absolute/operator/tick.sh`.
 Keep the wrapper/config operator-owned and the scheduled config in dry-run.
 For macOS launchd, put the absolute wrapper path in `ProgramArguments`, set
 `WorkingDirectory` and `StartInterval`, and use dedicated stdout/stderr log paths.
