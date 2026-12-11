@@ -163,6 +163,14 @@ class Delivery:
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
         return issue, self._admit(issue)
 
+    def _check_checkout_source(self, data):
+        if (self.project.scm == "gitlab" and (not data.get("base_sha") or
+                data.get("checkout_source") != {"destination": self.scm.canonical_repo,
+                    "base": self.project.base_branch, "sha": data["base_sha"]})):
+            raise StageBlocked("saved GitLab checkout lacks matching numeric project/base/SHA evidence; "
+                               "reconcile explicitly without resetting work or review history",
+                               "CheckoutSourceUnverified")
+
     def reserve(self, number):
         """Reserve shared capacity before a feature worker is dispatched."""
         _, feature = self._intake(number)
@@ -253,15 +261,13 @@ class Delivery:
                 shutil.rmtree(workspace)
             source = self.scm.checkout(workspace, p.base_branch, data["branch"])
             lease.check()
-            data["base_sha"] = self._git(workspace, "rev-parse", "HEAD")
+            base = {"base_sha": self._git(workspace, "rev-parse", "HEAD")}
             if p.scm == "gitlab":
-                data["checkout_source"] = source
+                base["checkout_source"] = source
+            self._check_checkout_source(base)
+            data.update(base)
             self.store.save_delivery(job_id, data)
-        if (p.scm == "gitlab" and data.get("checkout_source") != {
-                "destination": self.scm.canonical_repo, "base": p.base_branch, "sha": data["base_sha"]}):
-            raise StageBlocked("saved GitLab checkout lacks matching numeric project/base/SHA evidence; "
-                               "reconcile explicitly without resetting work or review history",
-                               "CheckoutSourceUnverified")
+        self._check_checkout_source(data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
         self.store.run_phase(job_id, "stages")
@@ -347,7 +353,8 @@ class Delivery:
             for command in p.checks:
                 lease.check()
                 try:
-                    process = subprocess.Popen(command, shell=True, cwd=workspace, env=self.c.agent_env,
+                    process = subprocess.Popen(command, shell=True, cwd=workspace,
+                                               env=self.c.project_environment(self.name),
                                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                start_new_session=True)
                     stdout, stderr = process.communicate(timeout=p.check_timeout)
@@ -566,7 +573,7 @@ class Delivery:
         return False
 
     def _git(self, workspace, *args):
-        return git(workspace, *args, env=self.c.agent_env)
+        return git(workspace, *args, env=self.c.project_environment(self.name))
 
     def _commit_work(self, workspace, job_id, *, repair=False):
         """Commit the implementer's working-tree changes with the coordinator's identity.

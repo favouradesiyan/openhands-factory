@@ -8,6 +8,7 @@ import pytest
 from oh_factory.errors import StageBlocked
 from oh_factory.gitlab import GitLab
 from oh_factory.scm import git
+from test_delivery import delivery  # noqa: F401
 from test_gitlab import API, REPO, PROJECT, BRANCH
 
 
@@ -82,3 +83,74 @@ def test_checkout_compares_real_fetched_head_to_numeric_project_base(tmp_path, m
         assert adapter.checkout(workspace, "main", BRANCH) == {
             "destination": API + "/projects/42", "base": "main", "sha": expected}
     assert len(reads) == 1 and reads[0][1]["params"] == {"search": "main"}
+
+
+def test_delivery_uses_verified_git_environment_through_resume(delivery, tmp_path, monkeypatch):
+    from contextlib import closing
+    from oh_factory.coordinator import Coordinator
+    from oh_factory.state import StateStore
+    from test_gitlab import issue_json
+
+    cfg, store, _, agents, _ = delivery
+    project = cfg.projects["demo"]
+    project.scm, project.repo, project.gitlab_api_url = "gitlab", REPO, API
+    project.checks.append('test -z "$GIT_DIR" && test "$GIT_CONFIG_GLOBAL" = /dev/null')
+    original, runner = tmp_path / "source", tmp_path / "runner"
+    expected = repository(original, "source base")
+    runner_head = repository(runner, "runner repo")
+    assert runner_head != expected
+    monkeypatch.setenv("GIT_DIR", str(runner / ".git"))
+
+    def factory(name, profile, env):
+        assert "GIT_DIR" not in env and "GIT_DIR" not in os.environ
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        return agents.factory(name, profile, env)
+
+    coordinator = Coordinator(cfg, store, factory, env={"PUBLISHER_SECRET": "fixture"}, skip_preflight=True)
+    adapter = GitLab(REPO, "PUBLISHER_SECRET", API, coordinator.publisher_env, coordinator.agent_env)
+    adapter._project_data = PROJECT
+
+    def api(path, **kwargs):
+        if path == "/projects/42/repository/branches":
+            return [{"name": "main", "commit": {"id": expected}}]
+        assert path == "/projects/42/issues/3"
+        return issue_json()
+
+    monkeypatch.setattr(adapter, "_api", api)
+
+    def local_git(path, *args, env):
+        if args[0] == "fetch":
+            return git(path, "fetch", "--no-tags", str(original), "refs/heads/main", env=adapter.agent_env)
+        return git(path, *args, env=env)
+
+    monkeypatch.setattr("oh_factory.scm.git", local_git)
+    first = coordinator.submit("demo", 3, adapter)
+    assert first["base_sha"] == first["checkout_source"]["sha"] == expected
+    assert first["status"] == "dry-run", first
+    assert git(runner, "rev-parse", "HEAD", env=adapter.agent_env) == runner_head
+    previous_calls = list(agents.calls)
+    monkeypatch.delenv("GIT_DIR")
+    store.close()
+    with closing(StateStore(cfg.state_db)) as reopened:
+        restarted = Coordinator(cfg, reopened, factory, skip_preflight=True, scms={"demo": adapter})
+        result = restarted.submit("demo", 3)
+        assert result["status"] == "dry-run"
+        assert result["base_sha"] == expected and agents.calls == previous_calls
+
+
+def test_delivery_does_not_save_unverified_base(delivery, monkeypatch):
+    cfg, store, scm, agents, coordinator = delivery
+    cfg.projects["demo"].scm = "gitlab"
+    scm.canonical_repo = API + "/projects/42"
+    scm.repo_aliases = {cfg.projects["demo"].repo, scm.canonical_repo}
+    checkout = scm.checkout
+
+    def mismatched_receipt(*args):
+        receipt = checkout(*args)
+        return {**receipt, "sha": "0" * 40}
+
+    monkeypatch.setattr(scm, "checkout", mismatched_receipt)
+    result = coordinator.submit("demo", 3, scm)
+    assert result["error_code"] == "CheckoutSourceUnverified"
+    assert "base_sha" not in result and "checkout_source" not in result
+    assert agents.calls == []

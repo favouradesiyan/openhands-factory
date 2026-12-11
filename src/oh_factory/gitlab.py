@@ -12,6 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
+from .environment import gitlab_environment
 from .config import validate_gitlab_api_url
 from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
@@ -38,11 +39,7 @@ class GitLab(GitRemote):
             if k not in (token_env, "GITLAB_TOKEN", "GL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
             and v != self.token and not k.startswith("GIT_CONFIG_")
         }
-        # Neither the workspace nor the temporary publisher may inherit URL rewrites or Git overrides.
-        self.agent_env = {k: v for k, v in self.agent_env.items()
-                          if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
-        self.agent_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull,
-                              GIT_CONFIG_GLOBAL=os.devnull)
+        self.agent_env = gitlab_environment(self.agent_env)
         self.transport = Transport(self.api_url, self.token)
         self._project_data = None
 

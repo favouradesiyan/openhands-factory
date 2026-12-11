@@ -12,7 +12,7 @@ from .config import ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
-from .environment import agent_environment
+from .environment import agent_environment, gitlab_environment
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
 
@@ -65,6 +65,10 @@ class Coordinator:
                               if k not in config.jira_credential_vars and v not in jira_values}
 
         self.scms = {} if scms is None else dict(scms)
+
+    def project_environment(self, project_name):
+        return (gitlab_environment(self.agent_env)
+                if self.config.projects[project_name].scm == "gitlab" else self.agent_env)
 
     def scm(self, project_name):
         from .scm import GitHub
@@ -200,8 +204,9 @@ class Coordinator:
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
         try:
-            with agent_environment(self.agent_env):
-                result = self.executor_factory(row.profile, profile, self.agent_env).run_stage(
+            env = self.project_environment(project_name)
+            with agent_environment(env):
+                result = self.executor_factory(row.profile, profile, env).run_stage(
                     prompt, workspace, assignment.model or profile.model,
                     lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
                 )

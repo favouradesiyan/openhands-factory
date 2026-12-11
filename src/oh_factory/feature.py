@@ -380,6 +380,8 @@ class FeatureFactory:
         if not merged_delivery(draft, p.repo, p.base_branch, branch, issue):
             return False
         saved = self.store.delivery(f"{name}:issue-{number}")
+        if saved:
+            Delivery(self.c, name)._check_checkout_source(saved)
         expected = saved.get("reviewed_sha") if saved else None
         if saved and not expected:
             # Older interrupted publications saved checks/review but not reviewed_sha.

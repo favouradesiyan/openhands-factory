@@ -167,7 +167,9 @@ agents. Delivery saves a `checkout_source` receipt containing the destination,
 base branch and SHA; resumes compare that receipt to the saved base, not today's
 moving branch. Existing records without matching checkout evidence stop with
 `CheckoutSourceUnverified` and require explicit reconciliation. Workspace files,
-attempts and review evidence are retained.
+attempts and review evidence are retained. Feature completion and dependency release
+validate the same receipt before accepting saved delivery merge evidence. GitLab
+roles, checks and delivery Git reads use the same isolated Git environment.
 
 Publication defaults to `dry-run`. Enabled GitLab deliveries verify the actual
 publisher token through `GET /personal_access_tokens/self`, then match its token

@@ -225,3 +225,40 @@ def test_saved_checkout_requires_original_numeric_receipt(unprepared_delivery, m
             assert [dict(a) for a in coordinator.store.attempt_log(job, stage)] == history
     finally:
         coordinator.store.close()
+
+
+@pytest.mark.parametrize("change", ["missing", "project", "branch", "sha", None])
+def test_feature_merge_requires_checkout_receipt_after_reopen(unprepared_delivery, change):
+    from oh_factory.coordinator import Coordinator
+    from oh_factory.feature import FeatureFactory
+    from oh_factory.state import StateStore
+
+    cfg, store, adapter, agents, coordinator, state = unprepared_delivery
+    factory = FeatureFactory(coordinator)
+    factory.import_spec("receipt", {"project": "demo", "approved": True,
+                                   "tasks": [{"key": "a", "repo": REPO, "issue": 3}]})
+    saved = store.delivery("demo:issue-3")
+    if change == "missing":
+        saved.pop("checkout_source")
+    elif change:
+        field, value = {"project": ("destination", API + "/projects/82"),
+                        "branch": ("base", "different"), "sha": ("sha", "0" * 40)}[change]
+        saved["checkout_source"][field] = value
+    store.save_delivery("demo:issue-3", saved)
+    state["record"].update(state="merged", draft=False)
+    state.update(ready=True, labels=[])
+    previous_calls = list(agents.calls)
+    store.close()
+    from contextlib import closing
+    with closing(StateStore(cfg.state_db)) as reopened:
+        restarted = Coordinator(cfg, reopened, agents.factory, skip_preflight=True, scms={"demo": adapter})
+        result = FeatureFactory(restarted).tick("receipt")
+        if change:
+            assert result.get("error_code") == "CheckoutSourceUnverified"
+            assert result["tasks"]["a"]["status"] != "merged"
+            with pytest.raises(StageBlocked, match="checkout"):
+                FeatureFactory(restarted)._merged(restarted.issue_identity("demo", 3))
+        else:
+            assert result["status"] == "completed"
+        assert agents.calls == previous_calls
+        assert reopened.delivery("demo:issue-3") == saved
