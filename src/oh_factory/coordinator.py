@@ -169,6 +169,8 @@ class Coordinator:
                     independent_from=authors,
                     require_independent=bool(peer_role))
             except StageBlocked as exc:
+                if exc.code == "LeaseLost":
+                    raise
                 self.store.block(job_id, stage.name, exc.code, str(exc),
                                  no_retained_work=getattr(exc, "no_retained_work", False))
                 break
@@ -193,6 +195,8 @@ class Coordinator:
                                        independent_from, require_independent, lease)
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
+            if code == "LeaseLost":
+                raise
             error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
             # The lease check shares a transaction with the stage and run terminal writes.
             self.store.block_run(job_id, stage, code, error,
@@ -211,11 +215,11 @@ class Coordinator:
             peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
             if peers:
                 forbidden.update(self.store.contributing_models(job_id, peers[-1].stage))
-        if require_independent and (not forbidden or None in forbidden or "" in forbidden):
+        if require_independent and (not forbidden or any(not isinstance(m, str) or not m.strip() for m in forbidden)):
             raise StageBlocked("author has missing effective-model evidence", "ModelIdentityMissing")
         if row.status == "completed":
             models = self.store.contributing_models(job_id, stage)
-            if None in models:
+            if any(not isinstance(m, str) or not m.strip() for m in models):
                 raise StageBlocked("saved stage lacks verified effective-model evidence", "ModelIdentityMissing")
             if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
                 raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
@@ -274,6 +278,7 @@ class Coordinator:
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
                     if isinstance(executor, AcpExecutor):
+                        executor.before_prompt = lease.check if lease else None
                         def checkpoint_metadata(data):
                             if lease:
                                 lease.check()

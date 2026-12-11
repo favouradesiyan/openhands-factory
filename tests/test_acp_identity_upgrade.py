@@ -152,3 +152,70 @@ def test_cached_legacy_review_refuses_approval_even_with_proven_author(tmp_path)
     assert failure.value.code == "ModelIdentityMissing"
     assert store.stages("j")[1].attempts == 1
     assert store.stages("j")[1].output == "saved output"
+
+
+
+def test_unleased_reconciliation_failure_never_changes_live_owner_state(tmp_path):
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    assert store.claim("j", "live-owner", 60)
+    before = {table: list(map(tuple, store.db.execute(f"SELECT * FROM {table}")))
+              for table in ("stages", "runs", "attempts", "stage_events", "leases")}
+    with pytest.raises(StageBlocked) as failure:
+        Coordinator(cfg, store, skip_preflight=True).execute_stage("demo", "j", "implement", "task", tmp_path)
+    assert failure.value.code == "LeaseLost"
+    assert before == {table: list(map(tuple, store.db.execute(f"SELECT * FROM {table}"))) for table in before}
+
+
+def test_oldest_schema_open_changes_no_existing_values_or_run_history(tmp_path):
+    import sqlite3
+    from test_legacy_contributors import legacy_database
+    path = tmp_path / "old.db"
+    legacy_database(path)
+    with sqlite3.connect(path) as db:
+        columns = [r[1] for r in db.execute("PRAGMA table_info(stages)")]
+        before = list(db.execute(f"SELECT {','.join(columns)} FROM stages"))
+        history = {name: list(db.execute(f"SELECT * FROM {name}"))
+                   for name in ("jobs", "runs", "attempts", "stage_events")}
+    StateStore(path).close()
+    with sqlite3.connect(path) as db:
+        assert list(db.execute(f"SELECT {','.join(columns)} FROM stages")) == before
+        assert history == {name: list(db.execute(f"SELECT * FROM {name}")) for name in history}
+    store = StateStore(path)
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == [None]
+
+
+def test_proven_api_auth_rejection_does_not_add_unknown_author(tmp_path, monkeypatch):
+    from litellm.exceptions import AuthenticationError
+    from test_api_fallback import setup, response, ApiConversation
+    cfg, store, coordinator = setup(tmp_path, monkeypatch, lambda **kw: response("first"))
+    with monkeypatch.context() as patch:
+        def reject(self):
+            raise AuthenticationError("fixture rejected", llm_provider="openai", model="first")
+        patch.setattr(ApiConversation, "run", reject)
+        first = coordinator.run_job("demo", "j", "task")[0]
+    assert first.error_code == "ApiAuthRequired" and json.loads(first.models) == []
+    assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    before = store.attempt_log("j", "implement")
+    assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
+    assert store.contributing_models("j", "implement") == ["first"]
+    assert store.attempt_log("j", "implement") == before
+
+
+def test_baseline_proof_uses_only_history_through_capture(tmp_path):
+    store = StateStore(tmp_path / "state.db")
+    seed(store)
+    legacy_attempt(store, executor="api:primary")
+    with store.db:
+        store.db.execute("INSERT INTO stage_baselines VALUES ('j','implement','saved-sha','[\"old-alias\"]',1)")
+    legacy_attempt(store, executor="acp:primary", status="blocked")
+    before = store.attempt_log("j", "implement")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == ["old-alias", None]
+    assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["old-alias"]
+    assert store.attempt_log("j", "implement") == before and store.stages("j")[0].attempts == 2

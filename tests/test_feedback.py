@@ -514,6 +514,8 @@ def test_parent_admitted_repair_restarts_with_discarded_review_only(
         m.setattr(store, "bind_input", parent_binding)
         result = submit(delivery)
     assert result["status"] == "blocked" and len(result["repairs"]) == 1
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0 WHERE job_id=? AND stage='diff_reviewer'", (job,))
     if not receipt_matches:
         result["repair"]["receipt"] = "not-the-admitted-receipt"
     if not proof_matches:
@@ -524,6 +526,7 @@ def test_parent_admitted_repair_restarts_with_discarded_review_only(
     if not receipt_matches or not proof_matches:
         store.save_delivery(job, result)
     resumed = restart(delivery)
+    resumed[1].reconcile_model_identity(job)
     contributors = resumed[1].contributing_models(job, "diff_reviewer")
     assert resumed[1].contributing_models(job, "implementer") == ["implementation-model"]
     if old_status != "pending" or not receipt_matches or not proof_matches:

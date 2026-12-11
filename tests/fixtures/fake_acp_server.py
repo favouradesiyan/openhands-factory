@@ -71,10 +71,22 @@ def main():
                         {"modelId": model, "name": "Fixture default"}]}}})
         elif method in ("session/set_model", "session/set_config_option"):
             selections += 1
+            if "--pre-prompt-model-update" in sys.argv and selections > 1:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": params["sessionId"], "update": {
+                        "sessionUpdate": "config_option_update", "configOptions": model_options("other-model")}}})
+            if "--verify-transient" in sys.argv and selections > 1:
+                send({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32603, "message": "Internal error",
+                    "data": {"codexErrorInfo": "serverOverloaded"}}})
+                continue
             if "--verify-usage-limit" in sys.argv and selections > 1:
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32603, "message": "You've hit your usage limit",
                     "data": {"codexErrorInfo": "usageLimitExceeded"}}})
+                continue
+            if "--malformed-selection" in sys.argv and selections > 1:
+                send({"jsonrpc": "2.0", "id": mid, "result": {}})
                 continue
             if "--ignore-model" in sys.argv:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})
@@ -86,10 +98,6 @@ def main():
             if "--accepted-alias" not in sys.argv:
                 model = params.get("modelId") or params.get("value") or model
             options = [] if "--missing-model" in sys.argv else model_options(model)
-            if "--pre-prompt-model-update" in sys.argv and selections > 1:
-                send({"jsonrpc": "2.0", "method": "session/update", "params": {
-                    "sessionId": params["sessionId"], "update": {
-                        "sessionUpdate": "config_option_update", "configOptions": model_options("other-model")}}})
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options}})
             if "--post-selection-model-update" in sys.argv and selections > 1:
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -101,12 +109,28 @@ def main():
             )
             log({"prompt": text, "model": model})
             prompts += 1
-            if any(flag in sys.argv for flag in ("--changed-model-update", "--unknown-model-update", "--removed-model-update")):
+            if any(flag in sys.argv for flag in ("--changed-model-update", "--unknown-model-update", "--removed-model-update", "--blank-model-update")):
                 model = "other-model" if "--changed-model-update" in sys.argv else ""
+                if "--blank-model-update" in sys.argv:
+                    model = "   "
                 options = [] if "--removed-model-update" in sys.argv else model_options(model)
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
                     "sessionId": params["sessionId"], "update": {
                         "sessionUpdate": "config_option_update", "configOptions": options}}})
+            if any(flag in sys.argv for flag in ("--malformed-model-update", "--malformed-model-value",
+                                                 "--malformed-session-id", "--snake-model-update")):
+                update = {"sessionUpdate": "config_option_update"}
+                if "--malformed-model-value" in sys.argv:
+                    options = model_options(model)
+                    del options[0]["currentValue"]
+                    update["configOptions"] = options
+                if "--snake-model-update" in sys.argv:
+                    update = {"session_update": "config_option_update", "config_options": []}
+                if "--malformed-session-id" in sys.argv:
+                    update["configOptions"] = model_options(model)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": None if "--malformed-session-id" in sys.argv else params["sessionId"],
+                    "update": update}})
             if "--partial-work" in sys.argv:
                 Path("partial.txt").write_text("retained partial work\n")
             if "--usage-limit" in sys.argv or "--claude-usage-limit" in sys.argv:

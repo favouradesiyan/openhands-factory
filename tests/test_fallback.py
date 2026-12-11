@@ -347,6 +347,8 @@ def test_legacy_requested_model_is_not_migrated_as_verified_evidence(tmp_path):
     db.commit()
     db.close()
     store = StateStore(tmp_path / "old.db")
+    assert store.stages("j")[0].model == "requested-model"  # opening is schema-only
+    store.reconcile_model_identity("j")
     row = store.stages("j")[0]
     assert row.configured_model == "requested-model" and row.model is None
     assert store.contributing_models("j", "review") == [None]
