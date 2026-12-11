@@ -1,4 +1,5 @@
 """Retained legacy edits cannot lose their unknown author during a retry."""
+import json
 import sqlite3
 
 import pytest
@@ -119,4 +120,61 @@ def test_explicit_repair_discards_only_previous_reviewer_contributions(tmp_path)
     store.start_attempt('j', 'diff_reviewer')
     store.stage_metadata('j', 'diff_reviewer', {'model': 'new-reviewer'})
     assert store.contributing_models('j', 'diff_reviewer') == ['new-reviewer']
+    store.close()
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_upgrade_recognizes_old_discarded_review_receipt(tmp_path, bound):
+    path = tmp_path / 'repair.db'
+    old_discarded_review(path, bound=bound)
+    store = StateStore(path)
+    assert store.contributing_models('j', 'implementer') == [None]
+    assert store.contributing_models('j', 'diff_reviewer') == []
+    store.start_attempt('j', 'diff_reviewer')
+    store.stage_metadata('j', 'diff_reviewer', {'model': 'new-reviewer'})
+    assert store.contributing_models('j', 'diff_reviewer') == ['new-reviewer']
+    store.close()
+
+
+def old_discarded_review(path, *, bound=False, change=None):
+    # Exact old repair state: the review output was invalidated, author work retained.
+    store = StateStore(path)
+    store.seed_job('j', 'demo', 'task', [dict(stage=name, role=name, profile='p', model='requested')
+                                        for name in ['implementer', 'diff_reviewer']])
+    data = {'repair': {'receipt': 'r', 'prior_review_evidence': 'j:diff_reviewer:1'},
+            'repairs': [{'receipt': 'r'}], 'feedback_receipts': {'r': {'status': 'confirmed'}},
+            'checks': {'status': 'passed', 'sha': 'a'*40}}
+    with store.db:
+        store.db.execute("UPDATE stages SET attempts=1, model=NULL, models=NULL")
+        store.db.execute("UPDATE stages SET input_sha=? WHERE stage='diff_reviewer'",
+                         ('a'*40 if bound else None,))
+        if change:
+            change(store.db, data)
+    store.save_delivery('j', data)
+    store.close()
+
+
+@pytest.mark.parametrize('case', ['unconfirmed', 'receipt', 'evidence', 'sha', 'running', 'output', 'invalid_json'])
+def test_upgrade_keeps_ambiguous_review_authorship_unknown(tmp_path, case):
+    path = tmp_path / 'ambiguous.db'
+    def change(db, data):
+        if case == 'unconfirmed':
+            data['feedback_receipts']['r']['status'] = 'pending'
+        elif case == 'receipt':
+            data['repairs'][-1]['receipt'] = 'different'
+        elif case == 'evidence':
+            data['repair']['prior_review_evidence'] = 'j:diff_reviewer:2'
+        elif case == 'sha':
+            data['checks']['sha'] = 'b'*40
+        elif case == 'running':
+            db.execute("UPDATE stages SET status='running' WHERE stage='diff_reviewer'")
+        elif case == 'output':
+            db.execute("UPDATE stages SET output='retained output' WHERE stage='diff_reviewer'")
+    old_discarded_review(path, bound=True, change=change)
+    if case == 'invalid_json':
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE deliveries SET data='{}'")
+    store = StateStore(path)
+    assert store.contributing_models('j', 'implementer') == [None]
+    assert store.contributing_models('j', 'diff_reviewer') == [None]
     store.close()
