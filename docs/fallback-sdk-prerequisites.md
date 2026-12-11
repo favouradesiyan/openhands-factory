@@ -135,3 +135,12 @@ restart circuits, verified model identity, retained contributors, opt-in reset,
 API per-call fallback/unknown failures/budgets, keyless profiles, status and PR
 provenance. `test_sdk_fallback_contract.py` retains a strict xfail documenting the
 raw SDK catch-all behavior; product tests verify the public adapter's guard.
+
+Legacy stages that were already attempted retain an explicit unknown contributor
+when their work is resumed. Learning the next agent's model does not identify the
+original author, so independent review remains blocked. Reset may clear authors
+only against an attributable baseline: an older baseline without evidence that it
+predated the retained work cannot erase that uncertainty. Preserve the old job and
+use a fresh isolated checkout and new job ID if a trustworthy baseline is absent;
+do not clear contributor metadata to unblock review. Brand-new attempts and
+explicitly discarded reviewer output use an empty ledger rather than unknown work.
