@@ -5,7 +5,7 @@ import pytest
 
 from oh_factory.config import FactoryConfig
 from oh_factory.coordinator import Coordinator
-from oh_factory.errors import StageBlocked
+from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.state import StateStore
 from test_fallback import config
 
@@ -256,10 +256,12 @@ def test_lock_timeout_before_ownership_does_not_write_terminal_state(tmp_path, m
     before = {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
     store.db.execute("PRAGMA busy_timeout=1")
     monkeypatch.setattr(store, "block_run", lambda *args, **kwargs: pytest.fail("unowned terminal write"))
+    coordinator = Coordinator(cfg, store, skip_preflight=True)
     with sqlite3.connect(cfg.state_db) as owner:
         owner.execute("BEGIN EXCLUSIVE")
-        with pytest.raises(sqlite3.OperationalError, match="locked"):
-            Coordinator(cfg, store, skip_preflight=True).execute_stage("demo", "j", "implement", "task", tmp_path)
+        with pytest.raises(StateReconciliationError, match="locked") as failure:
+            coordinator.execute_stage("demo", "j", "implement", "task", tmp_path)
+        assert isinstance(failure.value.__cause__, sqlite3.OperationalError)
     assert before == {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
 
 
@@ -299,3 +301,52 @@ def test_parent_server_default_is_not_backfilled_as_operator_request(tmp_path):
     store.reconcile_model_identity("j")
     assert store.stages("j")[0].configured_model is None
     assert store.contributing_models("j", "implement") == ["fake-default", None]
+
+
+@pytest.mark.parametrize("failure_kind", ["lock", "lease"])
+def test_run_job_propagates_reconciliation_failure_without_terminal_writes(tmp_path, monkeypatch, failure_kind):
+    import sqlite3
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.db.execute("PRAGMA busy_timeout=1")
+    reconcile = store.reconcile_model_identity
+    calls, snapshots = [], []
+    tables = ("stages", "runs", "attempts", "stage_events", "leases")
+    def second_owner(job, **kwargs):
+        calls.append(job)
+        if len(calls) == 1:
+            return reconcile(job, **kwargs)
+        other = StateStore(cfg.state_db)
+        assert other.claim("j", "owner", 60)
+        other.start_attempt("j", "implement")
+        snapshots.append({t: list(map(tuple, other.db.execute(f"SELECT * FROM {t}"))) for t in tables})
+        try:
+            with other.db:
+                if failure_kind == "lock":
+                    other.db.execute("BEGIN EXCLUSIVE")
+                return reconcile(job, **kwargs)
+        finally:
+            other.close()
+    monkeypatch.setattr(store, "reconcile_model_identity", second_owner)
+    for name in ("block", "block_run", "finish_run"):
+        monkeypatch.setattr(store, name, lambda *a, **k: pytest.fail("unowned terminal write"))
+    expected = StateReconciliationError if failure_kind == "lock" else StageBlocked
+    with pytest.raises(expected) as failure:
+        Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")
+    if failure_kind == "lock":
+        assert isinstance(failure.value.__cause__, sqlite3.OperationalError)
+    else:
+        assert failure.value.code == "LeaseLost"
+    assert snapshots[0] == {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
+
+
+def test_delivery_recorder_does_not_turn_reconciliation_failure_into_stage_failure():
+    from oh_factory.delivery import Delivery
+    from types import SimpleNamespace
+    delivery = object.__new__(Delivery)
+    lease = SimpleNamespace(check=lambda: pytest.fail("reconciliation must propagate before writes"))
+    error = StateReconciliationError("unadopted state")
+    with pytest.raises(StateReconciliationError) as failure:
+        delivery._record_failure("j", {}, lease, error)
+    assert failure.value is error

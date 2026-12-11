@@ -213,6 +213,15 @@ class StateStore:
 
     def reconcile_model_identity(self, job_id, *, lease=None):
         """Reconcile only owned retained history; opening a database changes schema only."""
+        from .errors import StageBlocked, StateReconciliationError
+        try:
+            return self._reconcile_model_identity(job_id, lease=lease)
+        except StageBlocked:
+            raise
+        except Exception as exc:
+            raise StateReconciliationError(f"Identity reconciliation did not complete: {exc}") from exc
+
+    def _reconcile_model_identity(self, job_id, *, lease=None):
         with self.db:
             self._owned(lease)
             if lease is None:

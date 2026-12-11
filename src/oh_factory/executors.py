@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from typing import Protocol
 
 from acp.exceptions import RequestError
-from acp.schema import SessionNotification
+from acp.schema import SessionNotification, SessionConfigOptionSelect
 from litellm.exceptions import AuthenticationError
 from openhands.sdk import LLM, Conversation
 from openhands.sdk.agent import ACPAgent
@@ -93,6 +93,25 @@ class VerifiedACPAgent(ACPAgent):
         actual = extract_session_models(response).current_model_id
         return actual if isinstance(actual, str) and actual.strip() else None
 
+    @staticmethod
+    def _raw_reported_model(message):
+        # ACP's collection parser drops invalid options. Count raw selectors
+        # first, then validate the sole selector without that lossy filtering.
+        if not isinstance(message, dict) or "config_options" in message or "models" in message:
+            return None
+        options = message.get("configOptions")
+        if not isinstance(options, list) or any(not isinstance(option, dict) for option in options):
+            return None
+        models = [option for option in options
+                  if option.get("id") == "model" or option.get("category") == "model"]
+        if len(models) != 1 or models[0].get("id") != "model" or "current_value" in models[0]:
+            return None
+        try:
+            actual = SessionConfigOptionSelect.model_validate(models[0]).current_value
+        except ValueError:
+            return None
+        return actual if isinstance(actual, str) and actual.strip() else None
+
     def _observe_identity_updates(self):
         # Observe raw messages before the ACP router can discard malformed updates.
         if self.turn.get("observing"):
@@ -103,7 +122,21 @@ class VerifiedACPAgent(ACPAgent):
 
         def observe(event):
             message = event.message
-            if event.direction != "incoming" or message.get("method") != "session/update":
+            if event.direction == "outgoing":
+                params = message.get("params", {})
+                if (message.get("method") == "session/set_config_option"
+                        and params.get("configId") == "model" and params.get("sessionId") == self._session_id):
+                    self.turn["selection_rpc"] = message.get("id")
+                return
+            if event.direction != "incoming":
+                return
+            if ("result" in message and message.get("id") is not None
+                    and message.get("id") == self.turn.get("selection_rpc")):
+                actual = self._raw_reported_model(message["result"])
+                self.turn["selection_response"] = actual
+                self._record_identity(actual)
+                return
+            if message.get("method") != "session/update":
                 return
             params = message.get("params")
             if not isinstance(params, dict):
@@ -124,22 +157,27 @@ class VerifiedACPAgent(ACPAgent):
                         or "session_update" in update or "config_options" in update
                         or (model_fields - {"configOptions"}).intersection(update)):
                     raise ValueError("ambiguous model update")
-                actual = self._reported_model(SessionNotification.model_validate(params).update)
+                actual = self._raw_reported_model(update)
+                if actual != self._reported_model(SessionNotification.model_validate(params).update):
+                    actual = None
             except ValueError:
                 actual = None
-            self.turn["model"] = actual
-            if self.turn_started:
-                self.turn.setdefault("models", []).append(actual)
-            if self.turn.get("selection_started"):
-                try:
-                    self._check_identity(actual)
-                    if actual != self.turn.get("selected_model", self.turn["selection_request"]):
-                        raise StageBlocked("ACP server changed model during the turn", "ModelMismatch")
-                except StageBlocked as exc:
-                    self.turn.setdefault("identity_error", exc)
+            self._record_identity(actual)
 
         connection.add_observer(observe)
         self.turn["observing"] = True
+
+    def _record_identity(self, actual):
+        self.turn["model"] = actual
+        if self.turn_started:
+            self.turn.setdefault("models", []).append(actual)
+        if self.turn.get("selection_started"):
+            try:
+                self._check_identity(actual)
+                if actual != self.turn.get("selected_model", self.turn["selection_request"]):
+                    raise StageBlocked("ACP server changed model during the turn", "ModelMismatch")
+            except StageBlocked as exc:
+                self.turn.setdefault("identity_error", exc)
 
     async def _do_acp_prompt(self, prompt_blocks):
         # This hook runs for every SDK retry, before any prompt reaches the server.
@@ -161,6 +199,7 @@ class VerifiedACPAgent(ACPAgent):
         self._observe_identity_updates()
         self.turn["selection_request"] = requested
         self.turn["selection_started"] = True
+        self.turn.pop("selection_response", None)
         try:
             response = self._executor.run_async(
                 self._conn.set_config_option(config_id="model", value=requested, session_id=self._session_id),
@@ -173,6 +212,8 @@ class VerifiedACPAgent(ACPAgent):
                 raise StageBlocked("ACP server cannot report its selected model", "ModelIdentityMissing") from exc
             raise
         actual = self._reported_model(response)
+        if actual != self.turn.get("selection_response"):
+            actual = None
         self.turn["model"] = actual if isinstance(actual, str) and actual.strip() else None
         self._check_identity(actual)
         if self.turn.get("identity_error"):

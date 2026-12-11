@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from .errors import AUTH_ERRORS, ConfigError, StageBlocked
+from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationError
 from .lease import Lease
 from .feedback import Finding
 from .scm import git, validate_draft
@@ -469,6 +469,9 @@ class Delivery:
                 return {"job_id": job_id, **data}
 
     def _record_failure(self, job_id, data, lease, exc):
+        # Failed reconciliation has no established state outcome to persist.
+        if isinstance(exc, StateReconciliationError):
+            raise exc
         # A former owner must not overwrite a new owner's state or evidence.
         lease.check()
         code = getattr(exc, "code", type(exc).__name__)

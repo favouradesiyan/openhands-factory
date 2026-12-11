@@ -98,8 +98,12 @@ def main():
             if "--accepted-alias" not in sys.argv:
                 model = params.get("modelId") or params.get("value") or model
             options = [] if "--missing-model" in sys.argv else model_options(model)
-            if "--duplicate-selection" in sys.argv and selections > 1:
+            if any(flag in sys.argv for flag in ("--duplicate-selection", "--malformed-duplicate-selection")) and selections > 1:
                 options += model_options("other-model")
+                if "--malformed-duplicate-selection" in sys.argv:
+                    del options[-1]["name"]
+            if "--conflicting-model-alias-selection" in sys.argv and selections > 1:
+                options[0]["current_value"] = "other-model"
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options}})
             if "--post-selection-model-update" in sys.argv and selections > 1:
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -111,12 +115,19 @@ def main():
             )
             log({"prompt": text, "model": model})
             prompts += 1
-            if any(flag in sys.argv for flag in ("--undiscriminated-update", "--duplicate-model-update")):
+            if any(flag in sys.argv for flag in ("--undiscriminated-update", "--duplicate-model-update", "--malformed-duplicate-update",
+                                                    "--conflicting-model-alias-update")):
                 old_model, model = model, "other-model"
                 update = {"configOptions": model_options(model)}
-                if "--duplicate-model-update" in sys.argv:
-                    update = {"sessionUpdate": "config_option_update",
-                              "configOptions": model_options(old_model) + model_options(model)}
+                if "--undiscriminated-update" not in sys.argv:
+                    options = model_options(old_model)
+                    if "--conflicting-model-alias-update" in sys.argv:
+                        options[0]["current_value"] = model
+                    else:
+                        options += model_options(model)
+                    if "--malformed-duplicate-update" in sys.argv:
+                        del options[-1]["name"]
+                    update = {"sessionUpdate": "config_option_update", "configOptions": options}
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
                     "sessionId": params["sessionId"], "update": update}})
             if any(flag in sys.argv for flag in ("--changed-model-update", "--unknown-model-update", "--removed-model-update", "--blank-model-update")):

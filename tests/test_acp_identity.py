@@ -17,6 +17,8 @@ from test_fallback import config
     ("--missing-model", "ModelIdentityMissing", None),
     ("--malformed-selection", "ModelIdentityMissing", None),
     ("--duplicate-selection", "ModelIdentityMissing", None),
+    ("--malformed-duplicate-selection", "ModelIdentityMissing", None),
+    ("--conflicting-model-alias-selection", "ModelIdentityMissing", None),
     ("--legacy-model", "ModelIdentityMissing", None),
     ("--pre-prompt-model-update", "ModelMismatch", "requested-alias"),
 ])
@@ -187,7 +189,8 @@ def test_provider_prefix_conflict_blocks_before_inference(tmp_path, acp_log):
     assert not [e for e in acp_log() if "prompt" in e]
 
 
-@pytest.mark.parametrize("flag", ["--undiscriminated-update", "--duplicate-model-update"])
+@pytest.mark.parametrize("flag", ["--undiscriminated-update", "--duplicate-model-update",
+                                  "--malformed-duplicate-update", "--conflicting-model-alias-update"])
 def test_ambiguous_update_cannot_retry_on_excluded_author(tmp_path, acp_log, monkeypatch, flag):
     monkeypatch.setattr("openhands.sdk.agent.acp_agent.time.sleep", lambda _: None)
     cfg = config(tmp_path, flag, "--transient")
