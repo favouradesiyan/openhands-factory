@@ -134,6 +134,9 @@ planner and its reviewer; check or diff rejection reruns implementation, checks,
 and diff review against a new commit. A malformed verdict retries only the
 reviewer against the same input. Both author and reviewer receive the complete,
 chronological feedback history, with its original input and model attribution.
+Before reserving a repair, the coordinator rereads the issue and rechecks its
+saved requirements and admission. Changed requirements, withdrawn admission, or
+an unavailable source leave the existing evidence and repair budget untouched.
 
 `initial_max_repairs` defaults to five total repair reservations per delivery:
 three normal rounds plus two buffer rounds, shared across all initial stages.

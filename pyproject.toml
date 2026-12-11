@@ -10,6 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
+    "openhands-agent-server>=1.67,<1.68",
     "openhands-sdk>=1.67,<1.68",
     "openhands-tools>=1.67,<1.68",
     "openhands-workspace>=1.67,<1.68",

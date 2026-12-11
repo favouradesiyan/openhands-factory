@@ -3,6 +3,7 @@
 import json
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -179,7 +180,8 @@ def test_two_connections_claim_same_failure_once(initial, monkeypatch):
         own = StateStore(store.path)
         try:
             barrier.wait()
-            results.append(own.start_initial_repair('demo:issue-3', 'worker', 'plan_reviewer', expected))
+            results.append(own.start_initial_repair('demo:issue-3', 'worker', 'plan_reviewer', expected,
+                source_snapshot=own.delivery('demo:issue-3')['issue_snapshot']))
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -201,7 +203,8 @@ def test_expired_owner_cannot_reserve_or_invalidate(initial, monkeypatch):
     with store.db:
         store.db.execute('UPDATE leases SET expires=0')
     with pytest.raises(StageBlocked) as failure:
-        StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected)
+        StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected,
+            source_snapshot=store.delivery('demo:issue-3')['issue_snapshot'])
     assert failure.value.code == 'LeaseLost'
     assert not store.delivery('demo:issue-3')['initial_repair']['receipts']
     assert next(r for r in store.stages('demo:issue-3') if r.stage == 'plan_reviewer').status == 'completed'
@@ -294,15 +297,20 @@ def test_unknown_author_and_original_reviewer_are_preserved(initial, monkeypatch
     store = initial[0][1]
     with store.db:
         store.db.execute("UPDATE stages SET models='[null,\"plan-model\"]' WHERE role='planner'")
+        store.db.execute("UPDATE stages SET model_identity_source='acp_config_option_response' WHERE role='plan_reviewer'")
     before = next(r for r in store.stages('demo:issue-3') if r.stage == 'plan_reviewer')
     assert store.claim('demo:issue-3', 'worker', 60)
-    result = StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected)
+    result = StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected,
+        source_snapshot=store.delivery('demo:issue-3')['issue_snapshot'])
     assert store.contributing_models('demo:issue-3', 'planner') == [None, 'plan-model']
     snapshot = result['initial_repair']['receipts'][0]['snapshots']['plan_reviewer']
     assert (snapshot['model'], snapshot['profile'], snapshot['conversation_id']) == (
         before.model, before.profile, before.conversation_id)
     assert snapshot['output'] == expected['output']
-    assert next(r.models for r in store.stages('demo:issue-3') if r.stage == 'plan_reviewer') == '[]'
+    assert snapshot['model_identity_source'] == 'acp_config_option_response'
+    reviewer = next(r for r in store.stages('demo:issue-3') if r.stage == 'plan_reviewer')
+    assert reviewer.models == '[]' and reviewer.model_identity_source is None
+    assert reviewer.identity_version == snapshot['identity_version'] == 1
 
 
 def test_provider_retry_allowance_is_per_initial_revision(initial):
@@ -370,7 +378,8 @@ def test_stale_failure_cannot_consume_reservation(initial, monkeypatch):
     assert store.claim('demo:issue-3', 'worker', 60)
     expected['attempts'] += 1
     with pytest.raises(StageBlocked) as failure:
-        StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected)
+        StateStore.start_initial_repair(store, 'demo:issue-3', 'worker', 'plan_reviewer', expected,
+            source_snapshot=store.delivery('demo:issue-3')['issue_snapshot'])
     assert failure.value.code == 'InitialRepairConflict'
     assert not store.delivery('demo:issue-3')['initial_repair']['receipts']
 
@@ -459,3 +468,73 @@ def test_fresh_discovery_cannot_reset_initial_source_or_budget(autofix):
     assert git(Path(result['workspace']), 'rev-parse', 'HEAD') == old_head
     assert scm.pushes == scm.creates == 0
     assert agents.calls == before
+
+
+@pytest.mark.parametrize('stage', ['plan_reviewer', 'diff_reviewer'])
+@pytest.mark.parametrize('change,code', [('requirements', 'RequirementsChanged'),
+    ('admission', 'IneligibleIssue'), ('read_failure', 'SCMAuthRequired')])
+def test_source_change_during_review_preserves_evidence_and_budget(initial, stage, change, code):
+    delivery = initial[0]
+    _, store, scm, agents, _ = delivery
+    def review(_):
+        agents.replies[stage] = 'finding\nVERDICT: REJECT'
+        if change == 'requirements':
+            scm.issues[3] = replace(scm.issues[3], body='Changed requirements')
+        elif change == 'admission':
+            scm.issues[3] = replace(scm.issues[3], labels=())
+        else:
+            def unavailable(_):
+                raise StageBlocked('fixture SCM read failure', 'SCMAuthRequired')
+            scm.get_issue = unavailable
+    agents.hooks[stage] = review
+    result = submit(delivery)
+    assert result['error_code'] == code
+    assert result['initial_repair']['receipts'] == []
+    author = 'planner' if stage == 'plan_reviewer' else 'implementer'
+    rows = {r.stage: r for r in store.stages(result['job_id'])}
+    assert rows[author].status == rows[stage].status == 'completed'
+    assert rows[stage].output == 'finding\nVERDICT: REJECT'
+    assert agents.calls.count(author) == agents.calls.count(stage) == 1
+    assert store.contributing_models(result['job_id'], author)
+    assert scm.pushes == scm.creates == 0
+
+
+def test_source_snapshot_cas_precedes_budget_and_invalidation(initial, monkeypatch):
+    delivery = initial[0]
+    store, agents = delivery[1], delivery[3]
+    agents.replies['plan_reviewer'] = 'finding\nVERDICT: REJECT'
+    original = store.start_initial_repair
+    def replace_snapshot(job_id, owner, *args, **kwargs):
+        current = store.delivery(job_id)
+        assert kwargs['source_snapshot'] == current['issue_snapshot']
+        current['issue_snapshot'] = 'changed-after-remote-read'
+        store.save_delivery(job_id, current, owner=owner)
+        return original(job_id, owner, *args, **kwargs)
+    monkeypatch.setattr(store, 'start_initial_repair', replace_snapshot)
+    result = submit(delivery)
+    assert result['error_code'] == 'RequirementsChanged'
+    assert result['issue_snapshot'] == 'changed-after-remote-read'
+    assert result['initial_repair']['receipts'] == []
+    assert agents.calls == ['planner', 'plan_reviewer']
+    rows = {r.stage: r for r in store.stages(result['job_id'])}
+    assert rows['planner'].status == rows['plan_reviewer'].status == 'completed'
+
+
+def test_legacy_acp_author_cannot_enter_initial_repair(initial, monkeypatch):
+    saved_rejection(initial, monkeypatch)
+    store = initial[0][1]
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0 WHERE job_id='demo:issue-3'")
+        record = store.db.execute("SELECT rowid,detail FROM attempts WHERE job_id='demo:issue-3'"
+            " AND stage='planner' AND outcome='completed'").fetchone()
+        evidence = json.loads(record['detail'])
+        evidence['executor'] = 'acp:planner'
+        evidence['usage'].pop('model_identity_source', None)
+        store.db.execute('UPDATE attempts SET detail=? WHERE rowid=?', (json.dumps(evidence), record['rowid']))
+    continued = reopen(initial)
+    before = list(continued[3].calls)
+    result = submit(continued)
+    assert result['error_code'] == 'ModelIdentityMissing'
+    assert result['initial_repair']['receipts'] == []
+    assert None in continued[1].contributing_models(result['job_id'], 'planner')
+    assert continued[3].calls == before

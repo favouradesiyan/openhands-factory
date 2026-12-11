@@ -565,13 +565,17 @@ class Delivery:
             except InitialRevision:
                 lease.check()
 
-    def _initial_failure(self, job_id, data, lease, stage, source):
+    def _initial_failure(self, job_id, issue_number, data, lease, stage, source):
         malformed = stage != "checks" and not approved(source.output or "", "REJECT")
         if not data.get("initial_repair") or data.get("draft_url") or data.get("repair"):
             raise StageBlocked("checks failed" if stage == "checks" else "review rejected or malformed",
                                "CheckFailed" if stage == "checks" else "ReviewRejected")
         if stage == "checks" and source.get("timed_out"):
             raise StageBlocked("timed-out checks need an explicit workspace drain", "WorkspaceDrainRequired")
+        fresh = self.scm.get_issue(issue_number)
+        self._check_requirements(fresh, data)
+        self._admit(fresh, check_source=True, delivery_base=data["base_sha"])
+        lease.check()
         expected = source if stage == "checks" else {
             k: getattr(source, k) for k in ("attempts", "input_sha", "evidence_id", "output")}
         if stage in ("checks", "diff_reviewer"):
@@ -580,7 +584,8 @@ class Delivery:
                 raise StageBlocked("failed stage changed the checked HEAD", "HeadMismatch")
             self._clean(workspace)
         try:
-            revised = self.store.start_initial_repair(job_id, lease.owner, stage, expected, malformed=malformed)
+            revised = self.store.start_initial_repair(
+                job_id, lease.owner, stage, expected, source_snapshot=data["issue_snapshot"], malformed=malformed)
         except BaseException:
             # A commit can succeed before the caller receives its result.
             saved = self.store.delivery(job_id)
@@ -747,7 +752,7 @@ class Delivery:
                    "End with exactly VERDICT: APPROVE or VERDICT: REJECT.\n\n"
                    + task + "\n\nSpec:\n" + (spec.output or ""), self.store.contributing_models(job_id, "planner"))
         if not approved(plan.output or ""):
-            self._initial_failure(job_id, data, lease, "plan_reviewer", plan)
+            self._initial_failure(job_id, issue.number, data, lease, "plan_reviewer", plan)
         repair_prompt = ""
         if repair:
             receipt = data["feedback_receipts"][repair["receipt"]]
@@ -782,7 +787,7 @@ class Delivery:
         if checks and (checks["sha"] != sha or checks["commands"] != p.checks):
             raise StageBlocked("HEAD or configured checks differ from saved check input", "HeadMismatch")
         if checks and checks["status"] == "failed" and data.get("initial_repair") and not data.get("draft_url"):
-            self._initial_failure(job_id, data, lease, "checks", checks)
+            self._initial_failure(job_id, issue.number, data, lease, "checks", checks)
         if not checks or checks["status"] != "passed":
             # Persist the input first. A crash can rerun checks only at this SHA.
             checks = {"sha": sha, "commands": list(p.checks), "status": "running", "results": []}
@@ -812,14 +817,14 @@ class Delivery:
                     checks["results"].append({"command": command, "exit_code": None,
                                               "stdout": stdout, "stderr": stderr + "\ncheck timed out"})
                     self.store.save_delivery(job_id, data, owner=lease.owner)
-                    self._initial_failure(job_id, data, lease, "checks", checks)
+                    self._initial_failure(job_id, issue.number, data, lease, "checks", checks)
                 lease.check()
                 checks["results"].append({"command": command, "exit_code": process.returncode,
                                           "stdout": stdout, "stderr": stderr})
                 if process.returncode:
                     checks["status"] = "failed"
                     self.store.save_delivery(job_id, data, owner=lease.owner)
-                    self._initial_failure(job_id, data, lease, "checks", checks)
+                    self._initial_failure(job_id, issue.number, data, lease, "checks", checks)
             if self._head(workspace) != sha:
                 raise StageBlocked("HEAD changed during checks", "HeadMismatch")
             self._clean(workspace)
@@ -831,7 +836,7 @@ class Delivery:
                      + task + "\n\nSpec:\n" + (spec.output or "") + f"\n\nCommit: {sha}\nDiff:\n{diff}"
                      + "\n\nChecks:\n" + json.dumps(checks), self.store.contributing_models(job_id, "implementer"))
         if not approved(review.output or ""):
-            self._initial_failure(job_id, data, lease, "diff_reviewer", review)
+            self._initial_failure(job_id, issue.number, data, lease, "diff_reviewer", review)
         self._gate(workspace, sha, review, checks, lease)
         # Preserve approval before post-review SCM reads can fail authentication.
         data["reviewed_sha"] = sha

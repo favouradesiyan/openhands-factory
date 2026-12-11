@@ -657,7 +657,7 @@ class StateStore:
             self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (job_id,))
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
-    def start_initial_repair(self, job_id, owner, stage, expected, *, malformed=False):
+    def start_initial_repair(self, job_id, owner, stage, expected, *, source_snapshot, malformed=False):
         """Claim one exact failure and retire its inputs under the owning lease."""
         from .errors import StageBlocked
         from .delivery import approved
@@ -669,6 +669,8 @@ class StateStore:
             policy = data.get("initial_repair")
             if not policy or policy.get("version") != 1 or data.get("draft_url") or data.get("repair"):
                 raise StageBlocked("initial repair requires an enrolled unpublished delivery", "InitialRepairConflict")
+            if not source_snapshot or data.get("issue_snapshot") != source_snapshot:
+                raise StageBlocked("validated source snapshot changed before repair admission", "RequirementsChanged")
             receipts = policy["receipts"]
             if any(r["key"] == key for r in receipts):
                 return data
@@ -721,7 +723,8 @@ class StateStore:
             for target in affected:
                 self.db.execute(
                     "UPDATE stages SET status='pending',conversation_id=NULL,evidence_id=NULL,output=NULL,"
-                    " input_sha=NULL,model=NULL,models=CASE WHEN role IN ('planner','implementer') THEN models ELSE '[]' END,"
+                    " input_sha=NULL,model=NULL,model_identity_source=NULL,"
+                    " models=CASE WHEN role IN ('planner','implementer') THEN models ELSE '[]' END,"
                     " tokens=NULL,cost=NULL,log_path=NULL,started_at=NULL,finished_at=NULL,"
                     " fallback_reason=NULL,error=NULL,error_code=NULL,updated_at=? WHERE job_id=? AND stage=?",
                     (time.time(), job_id, target))
