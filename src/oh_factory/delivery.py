@@ -343,6 +343,12 @@ class Delivery:
                                "reconcile explicitly without resetting work or review history",
                                "CheckoutSourceUnverified")
 
+    def _check_stage_publication(self, job_id, stage):
+        if (self.project.scm == "gitlab" and self.project.publication == "enabled"
+                and not any(row.stage == stage and row.status == "completed"
+                            for row in self.store.stages(job_id))):
+            self.scm.require_safe_publication()
+
     def reserve(self, number):
         """Reserve shared capacity before a feature worker is dispatched."""
         _, feature = self._intake(number)
@@ -634,6 +640,7 @@ class Delivery:
             self._owned_remote(issue, data, self._repair_heads(data))
 
         def run(stage, prompt, peer=None):
+            self._check_stage_publication(job_id, stage)
             member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
             if member:
                 from .feature import FeatureFactory
@@ -885,6 +892,7 @@ class Delivery:
             "model": assignment.model or self.c.config.profiles[assignment.profile].model,
         }])
         self.store.bind_input(verification_job, "diff_reviewer", sha)
+        self._check_stage_publication(verification_job, "diff_reviewer")
         self.store.begin_run(verification_job, self.name)
         verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer",
             "Independently verify this finding against the current code, issue and check evidence. "
