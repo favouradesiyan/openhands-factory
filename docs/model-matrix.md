@@ -1,36 +1,40 @@
 # Model matrix
 
-Which model fills which role when the factory builds this repository. It is policy, so it
-lives in config (`examples/factory.toml`), not code. Re-evaluate it when the provider model
-lists change.
+The standing configuration is [examples/factory.toml](../examples/factory.toml).
+It requests Claude primaries and ordered, all-Codex fallback chains. Role selection
+skips any reviewer candidate used by its author, including contributors whose
+partial work was retained. This often selects a Codex reviewer even when Claude
+is healthy. Independence requires different **verified effective model IDs**;
+using different families remains the preferred policy when capacity permits.
 
-Rules that drive the choices:
+| Role | Requested primary | Ordered fallback profiles |
+| --- | --- | --- |
+| Planner | `claude-opus` / `claude-opus-5-5` | `codex-sol`, `codex-astra` |
+| Plan reviewer | `claude-opus` / `claude-opus-5-5` | `codex-astra`, `codex-sol` |
+| Implementer, repair | `claude-opus` / `claude-opus-5-5` | `codex-sol`, `codex-astra` |
+| Diff reviewer | `claude-opus` / `claude-opus-5-5` | `codex-sol`, `codex-astra` |
 
-1. **The reviewer is never the implementer's model family.** Cross-model review finds
-   different bugs. On PR #11, Codex, a Claude reviewer and CodeRabbit each found distinct real defects.
-2. **Planning and plan review use different families too.**
-3. Spend the strongest model on planning and review, where one mistake is expensive. Use the
-   fast coding model for the implementation loop. Use cheap models for high-volume triage.
+The example Codex profiles request `gpt-6.1-sol` and `gpt-6-astra`, which were
+verified with the earlier native client. The newer `gpt-6.2-*` IDs require the
+updated native client described below. Cache membership is not evidence that
+a session honored its model selection.
+`ACPAgent.current_model_id` must match the requested ID before the first prompt;
+a missing or substituted ID blocks with `ModelMismatch`.
 
-| Role | Profile | Model | Why |
-| --- | --- | --- | --- |
-| Planner / spec writer | `claude-opus` | `claude-opus-5-5` | Decomposition and trade-offs from a loosely specified issue |
-| Plan reviewer | `codex-astra` | `gpt-6.2-astra` | Codex's most capable model; independent of the planner's family |
-| Implementer, repair | `codex-sol` | `gpt-6.2-sol` | Codex's fast go-to coding model for edit/test loops |
-| Hard-task implementer | `codex-astra` | `gpt-6.2-astra` | Escalation when `sol` exhausts its repair budget |
-| Diff reviewer | `claude-opus` | `claude-opus-5-5` | Different family from the implementer |
-| Hunter (Autofix) | `claude-sonnet` | `claude-sonnet-5-5` | Broad read-only scanning at moderate cost |
-| Verifier (Autofix) | `codex-sol` | `gpt-6.2-sol` | Reproduces a finding independently of the hunter's family |
-| Triage, dedupe | `claude-haiku` | `claude-haiku-5-5` | Cheap and fast; low stakes |
+For example, if Claude's allowance is exhausted, planning and implementation can
+use Sol while their reviewers skip Sol and use Astra. If an implementation
+retains partial work from both Sol and Astra, neither can review it: a third
+independent model is required. The factory blocks rather than weakening review.
 
-Sources: Codex IDs and descriptions come from the host's Codex model list
-(`~/.codex/models_cache.json`; `gpt-6.2-astra` "most capable for complex coding",
-`gpt-6.2-sol` "fast, go-to model for coding"). Claude IDs are the current Anthropic model ids.
-`claude-fable-5-1` is left out by default because it needs separate usage credits; add it as a
-profile if you want it for planning.
+`oh-factory doctor` displays each role's chain and preflight readiness. It does
+not spend provider usage or prove model availability/independence. `status`
+displays the requested and effective profile/model, fallback reasons, retries,
+and active circuit breakers. PR/MR disclosure includes effective models and all
+retained contributors. Older stage rows without verified provenance cannot
+satisfy independent review.
 
-The effective model is recorded on every stage row (`oh-factory status`). A provider rejects an
-unsupported override, which blocks that stage with the provider's error.
+See [fallback behavior and evidence](fallback-sdk-prerequisites.md) for policy,
+SDK integration, retry ownership, and the remaining live-response evidence gap.
 
 ## Native Codex client versions
 

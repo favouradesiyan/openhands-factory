@@ -7,6 +7,7 @@ import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Event, Lock
 
 import pytest
@@ -89,7 +90,7 @@ class ParallelAgents:
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
                 on_conversation(name + str(workspace))
-                return StageResult(name, "VERDICT: APPROVE", {})
+                return StageResult(name, "VERDICT: APPROVE", {}, {"model": model})
         return Agent()
 
 
@@ -384,14 +385,14 @@ def test_feature_and_expired_capacity_limits(feature):
 
 
 def _exit_during_planner(workspace):
-    # The first worker exits inside the delivery lease. The replacement can finish.
+    # The first worker exits before reporting its effective model.
     marker = workspace.parent / "interrupted-planner"
     if not marker.exists():
         marker.write_text(str(os.getpid()))
         os._exit(42)
 
 
-def test_feature_can_retry_after_spawned_delivery_worker_dies(feature):
+def test_feature_retries_dead_worker_but_preserves_unknown_author(feature):
     cfg, store, _, agents, _, factory = feature
     agents.hooks["planner"] = _exit_during_planner
     factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
@@ -405,9 +406,18 @@ def test_feature_can_retry_after_spawned_delivery_worker_dies(feature):
 
     restarted = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
                             skip_preflight=True, scms=factory.c.scms)
-    resumed = FeatureFactory(restarted).tick("f")
-    assert resumed["tasks"]["a"]["status"] == "dry-run", resumed
-    assert store.delivery(job_id)["status"] == "dry-run"
+    try:
+        resumed = FeatureFactory(restarted).tick("f")
+        assert resumed["tasks"]["a"]["status"] == "blocked", resumed
+        saved = store.delivery(job_id)
+        assert saved["error_code"] == "ModelIdentityMissing"
+        planner = store.stages(job_id)[0]
+        assert planner.status == "completed" and planner.attempts == 2
+        assert store.contributing_models(job_id, "planner") == [None, "plan-model"]
+        assert not saved.get("draft_number")
+        assert (Path(saved["workspace"]).parent / "interrupted-planner").exists()
+    finally:
+        restarted.store.close()
 
 
 def test_spawned_workers_run_independently_with_fixture_acp(feature, tmp_path):
