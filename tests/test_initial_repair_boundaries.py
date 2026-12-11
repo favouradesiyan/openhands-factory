@@ -11,6 +11,8 @@ import pytest
 from test_delivery import delivery, submit, new_head
 from test_initial_repair import initial, reopen, saved_rejection
 from test_autofix import autofix, ready, discover_one
+from oh_factory import coordinator
+from oh_factory.config import AcpProfile
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
 from oh_factory.scm import git
@@ -297,3 +299,105 @@ def test_reader_wait_happens_before_reservation_lease_check(initial, monkeypatch
         release.join()
     assert store.delivery(job)['initial_repair']['receipts'] == []
     assert store.stages(job) == before
+
+
+def _reject_once(agents):
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    agents.hooks['diff_reviewer'] = review
+
+@pytest.mark.parametrize('primary_contributed', [False, True])
+def test_fallback_retry_requires_every_attempt_to_be_noncontributing(initial, primary_contributed):
+    d, _, factory = initial
+    cfg, store, scm, agents, c = d
+    _reject_once(agents)
+    cfg.profiles['implementer'] = AcpProfile(kind='acp', provider='codex',
+        model='implementation-model', fallback=['alternate'], num_retries=0)
+    cfg.profiles['alternate'] = AcpProfile(kind='acp', provider='codex', model='alternate-model')
+    retry_entered, write_finished = threading.Event(), threading.Event()
+    def implement(ws):
+        n = agents.calls.count('implementer')
+        if n == 2:
+            def late_writer():
+                if retry_entered.wait(8):
+                    (ws / 'late.txt').write_text('from the earlier timed-out turn')
+                    write_finished.set()
+            if primary_contributed:
+                threading.Thread(target=late_writer, daemon=True).start()
+            raise StageBlocked('primary timed out during its turn', 'ACPTimeout')
+        if n == 3:
+            if primary_contributed:
+                retry_entered.set()
+                assert write_finished.wait(3)
+            else:
+                (ws / 'fix.txt').write_text('revision')
+    agents.hooks['implementer'] = implement
+    def with_fallback(name, profile, env):
+        agent = factory(name, profile, env)
+        if name == 'implementer' and not primary_contributed:
+            original_run = agent.run_stage
+            def primary(*args, **kwargs):
+                try:
+                    return original_run(*args, **kwargs)
+                except StageBlocked as exc:
+                    exc.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                    raise
+            agent.run_stage = primary
+        if name == 'alternate':
+            def no_turn(*args):
+                err = StageBlocked('fallback could not authenticate', 'ACPAuthRequired')
+                err.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                raise err
+            agent.run_stage = no_turn
+        return agent
+    c.executor_factory = with_fallback
+    stopped = submit(d)
+    p = stopped['initial_repair']
+    assert stopped['error_code'] == 'ACPAuthRequired'
+    ws = Path(stopped['workspace'])
+    assert git(ws, 'status', '--porcelain') == ''
+    assert len(p['receipts']) == 1
+    head = git(ws, 'rev-parse', 'HEAD')
+    d = reopen(initial)
+    result = submit(d)
+    assert result['initial_repair']['receipts'] == p['receipts']
+    if primary_contributed:
+        assert 'clean_retry' not in p
+        assert result['error_code'] == 'WorkspaceDrainRequired' and not retry_entered.is_set()
+        assert git(ws, 'rev-parse', 'HEAD') == head
+    else:
+        assert p['clean_retry'] == {'stage': 'implementer', 'attempt': 3}
+        assert result['status'] == 'dry-run'
+
+def test_restart_of_proven_blocked_retry_before_new_attempt(initial, monkeypatch):
+    d, _, _ = initial
+    cfg, store, scm, agents, c = d
+    _reject_once(agents)
+    c.skip_preflight = False
+    def preflight(name, *args):
+        if name == 'implementer' and agents.calls.count('implementer') == 1:
+            raise StageBlocked('preflight refused before the next attempt', 'ApiKeyMissing')
+    monkeypatch.setattr(coordinator, 'check_profile', preflight)
+    stopped = submit(d)
+    assert stopped['initial_repair']['clean_retry'] == {'stage':'implementer','attempt':1}
+    assert stopped['error_code'] == 'ApiKeyMissing'
+    c.skip_preflight = True
+    def implement(ws):
+        if agents.calls.count('implementer') > 1:
+            (ws / 'fix.txt').write_text('revision')
+    agents.hooks['implementer'] = implement
+    orig = store.save_delivery
+    def interrupt(job, data, **kw):
+        orig(job, data, **kw)
+        if data.get('initial_repair',{}).get('dispatch') == {'stage':'implementer','after_attempt':1}:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(store, 'save_delivery', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    before = store.delivery('demo:issue-3')
+    assert store.stages('demo:issue-3')[2].status == 'blocked' and store.stages('demo:issue-3')[2].attempts == 1
+    d = reopen(initial)
+    result = submit(d)
+    assert result['initial_repair']['receipts'] == before['initial_repair']['receipts']
+    assert result['status'] == 'dry-run'

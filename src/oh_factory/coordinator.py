@@ -263,6 +263,7 @@ class Coordinator:
         repair_epoch = len(delivery.get("repairs", []))
         initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
+        dispatch_no_contribution = True
         for name in chain:
             profile = self.config.profiles[name]
             model = requested[1] if name == assignment.profile else profile.model
@@ -292,10 +293,12 @@ class Coordinator:
                     lease.check()
                 executor = None
                 entered = False
+                attempt_started = False
                 try:
                     if not self.skip_preflight and executor_factory is None:
                         check_profile(name, profile, self.env)
                     self.store.start_attempt(job_id, stage, profile=name)
+                    attempt_started = True
                     no_retained_work = False
                     executor = (executor_factory or self.executor_factory)(name, profile, self.agent_env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
@@ -352,6 +355,9 @@ class Coordinator:
                          "requested_model": requested[1], "usage": result.metadata})
                     return next(r for r in self.store.stages(job_id) if r.stage == stage)
                 except BaseException as exc:
+                    if attempt_started and getattr(exc, "stage_metadata", {}).get("contributed") is not False:
+                        dispatch_no_contribution = False
+                    exc.dispatch_no_contribution = dispatch_no_contribution
                     if lease:
                         lease.check()
                     if hasattr(exc, "stage_metadata"):
@@ -398,6 +404,7 @@ class Coordinator:
                     break
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
         error.no_retained_work = no_retained_work
+        error.dispatch_no_contribution = dispatch_no_contribution
         raise error
 
     def _record_metadata(self, job_id, stage, name, metadata):
