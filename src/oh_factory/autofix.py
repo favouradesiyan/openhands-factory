@@ -121,6 +121,7 @@ class AutofixFactory:
         self.delivery = delivery or Delivery(coordinator, project)
         self.p, self.scm = self.delivery.project, self.delivery.scm
         self.policy, self.sandbox_factory = self.p.autofix, sandbox_factory
+        self.env = self.c.project_environment(project)
 
     def _repo(self):
         return self.c.issue_identity(self.name, 1).rsplit("#", 1)[0]
@@ -139,7 +140,7 @@ class AutofixFactory:
         self._check(lease, scan)
         self._seed(job, prompt, role)
         self.store.bind_input(job, role, scan["source_hash"])
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         metadata = {}
         try:
             row = self.c.execute_stage(self.name, job, role, prompt, Path(scan["source"]),
@@ -173,13 +174,13 @@ class AutofixFactory:
         pinned = scan.get("pinned")
         if pinned:
             checkout.mkdir(parents=True)
-            git(checkout, "init", env=self.c.agent_env)
-            git(checkout, "fetch", "--no-tags", pinned["workspace"], pinned["sha"], env=self.c.agent_env)
-            git(checkout, "switch", "--detach", "FETCH_HEAD", env=self.c.agent_env)
+            git(checkout, "init", env=self.env)
+            git(checkout, "fetch", "--no-tags", pinned["workspace"], pinned["sha"], env=self.env)
+            git(checkout, "switch", "--detach", "FETCH_HEAD", env=self.env)
         else:
             self.scm.checkout(checkout, self.p.base_branch, f"{self.p.branch_prefix}scan-{scan['id']}")
         self._check(lease, scan)
-        inputs = source_inputs(checkout, self.c.agent_env)
+        inputs = source_inputs(checkout, self.env)
         source.mkdir()
         for name in inputs:
             src, dst = checkout / name, source / name
@@ -188,7 +189,7 @@ class AutofixFactory:
                 dst.symlink_to(src.readlink())
             else:
                 shutil.copy2(src, dst)
-        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.c.agent_env),
+        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.env),
                     source_hash=exported_hash(source, inputs), inputs=inputs,
                     repo=self._repo(), base=self.p.base_branch)
         if pinned and (scan["source_sha"] != pinned["sha"] or scan["source_hash"] != pinned["hash"]
@@ -354,6 +355,9 @@ class AutofixFactory:
         for finding in self.store.findings(self.name):
             lease.check()
             if finding["fingerprint"] == exclude:
+                continue
+            if finding["repo"] != self._repo() or finding["base"] != self.p.base_branch:
+                outstanding += 1
                 continue
             number = finding.get("issue_number")
             if (not number and finding.get("promotion_intent") == "create"
@@ -711,7 +715,7 @@ class AutofixFactory:
         peers = [finding for finding in self.store.findings(self.name)
                  if finding["repo"] == scan["repo"] and finding["base"] == scan["base"]
                  and finding["candidate"]["expected"] == candidate["expected"]]
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         parameters = cache(partial(sandbox.parameters, script, candidate["paths"]))
         try:
             for finding in peers:
@@ -811,7 +815,7 @@ class AutofixFactory:
                 or verification.actual_stdout == verification.expected_stdout
                 or (not stale_actual and verification.actual_stdout != submitted["actual"])):
             raise StageBlocked("verifier did not reproduce a functional mismatch", "NotReproduced")
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         paths = self._matching_paths(finding, scan) if refresh else candidate["paths"]
         scripts = self._replay_scripts(candidate, submitted, verification.reproducer)
         for harness in scripts.values():
@@ -1093,7 +1097,7 @@ class AutofixFactory:
         command = ["diff", "--no-renames", "--name-only", "-z", base]
         if head:
             command.append(head)
-        env = self.c.agent_env
+        env = self.env
         names = git(workspace, *command, "--", env=env).split("\0")
         if not head:
             names += git(workspace, "ls-files", "--others", "--exclude-standard", "-z", env=env).split("\0")

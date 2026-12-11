@@ -140,7 +140,9 @@ an existing factory project. A component match takes precedence over a project
 default. Multiple distinct matching targets, a missing mapping, and a GitLab
 target block the entire graph. GitLab Jira destinations are deferred under
 [#27](https://github.com/favouradesiyan/openhands-factory/issues/27). Existing
-GitLab deliveries use the shared publication guards.
+GitLab deliveries use the shared publication guards; new enabled deliveries and direct
+Git pushes are currently restricted until a server-enforced destination is verified
+(see the [GitLab restriction](../README.md#gitlab-issue-to-draft-mr)).
 
 Add the following to the trusted config with your site's actual bindings.
 Keep the site disabled until its live acceptance is recorded.

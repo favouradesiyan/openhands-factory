@@ -14,7 +14,7 @@ from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
-from .environment import agent_environment
+from .environment import agent_environment, gitlab_environment
 from .fallback import ProviderFailure, FALLBACK_CODES, conflicts
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
@@ -72,6 +72,10 @@ class Coordinator:
                               if k not in config.jira_credential_vars and v not in jira_values}
 
         self.scms = {} if scms is None else dict(scms)
+
+    def project_environment(self, project_name):
+        return (gitlab_environment(self.agent_env)
+                if self.config.projects[project_name].scm == "gitlab" else self.agent_env)
 
     def scm(self, project_name):
         from .scm import GitHub
@@ -258,6 +262,7 @@ class Coordinator:
         primary = self.config.profiles[assignment.profile]
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
+        env = self.project_environment(project_name)
         reset = (executor_factory is None and isinstance(primary, AcpProfile)
                  and primary.partial_work == "reset")
         defer_assignment = (discovery_retry and stage == "verifier" and executor_factory
@@ -306,7 +311,8 @@ class Coordinator:
                     self.store.start_attempt(job_id, stage, profile=name)
                     attempt_started = True
                     no_retained_work = False
-                    executor = (executor_factory or self.executor_factory)(name, profile, self.agent_env)
+                    with agent_environment(env):
+                        executor = (executor_factory or self.executor_factory)(name, profile, env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
                     if isinstance(executor, AcpExecutor):
@@ -325,7 +331,7 @@ class Coordinator:
                         + ("Working tree was reset to the clean stage baseline." if reset else
                            "Partial working-tree changes are preserved. Inspect and continue the existing work.")
                         if handoff else "")
-                    with agent_environment(self.agent_env):
+                    with agent_environment(env):
                         entered = True
                         result = executor.run_stage(attempt_prompt, workspace, model,
                             lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir)
@@ -431,13 +437,14 @@ class Coordinator:
 
     def _baseline(self, job_id, stage, workspace, *, restore):
         from .scm import git
+        env = self.project_environment(self.store.job(job_id)["project"])
         row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
                                     (job_id, stage)).fetchone()
         if row is None:
-            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
                 raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
-            sha = git(workspace, "rev-parse", "HEAD", env=self.agent_env)
-            self._reset_hazard(workspace, sha)
+            sha = git(workspace, "rev-parse", "HEAD", env=env)
+            self._reset_hazard(workspace, sha, env=env)
             with self.store.db:
                 current = next(r for r in self.store.stages(job_id) if r.stage == stage)
                 models = current.models or ("[null]" if current.attempts else "[]")
@@ -449,10 +456,10 @@ class Coordinator:
                     and None in self.store.contributing_models(job_id, stage)):
                 raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
                                    "ModelIdentityMissing")
-            self._reset_hazard(workspace, row[0])
-            git(workspace, "reset", "--hard", row[0], env=self.agent_env)
-            git(workspace, "clean", "-fd", env=self.agent_env)
-            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
+            self._reset_hazard(workspace, row[0], env=env)
+            git(workspace, "reset", "--hard", row[0], env=env)
+            git(workspace, "clean", "-fd", env=env)
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
                 raise StageBlocked("reset left work outside the saved baseline; contributors retained",
                                    "DirtyWorkspace")
             with self.store.db:
@@ -462,14 +469,15 @@ class Coordinator:
             return True
         return False
 
-    def _reset_hazard(self, workspace, sha):
+    def _reset_hazard(self, workspace, sha, *, env=None):
         """Block before a hard reset could delete work that it cannot verify.
 
         Submodules and nested repositories hold state outside the parent's status, and a checkout
         replaces a directory (with its ignored files) when a baseline file occupies that path.
         """
         from .scm import git
-        listing = lambda *args: [e for e in git(workspace, *args, env=self.agent_env).split("\0") if e]
+        env = self.agent_env if env is None else env
+        listing = lambda *args: [e for e in git(workspace, *args, env=env).split("\0") if e]
         tree, index = listing("ls-tree", "-r", "-z", sha), listing("ls-files", "-s", "-z")
         if any(entry.startswith("160000 ") for entry in tree + index):
             raise StageBlocked("reset policy does not support submodules; contributors retained", "DirtyWorkspace")

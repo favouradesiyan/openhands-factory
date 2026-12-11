@@ -6,13 +6,15 @@ import base64
 import json
 import os
 import time
+from datetime import date, datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 
 from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
+from .environment import gitlab_environment
 from .config import validate_gitlab_api_url
-from .scm import Draft, GitRemote, Issue, WorkItem, validate_draft
+from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 
 
@@ -37,6 +39,7 @@ class GitLab(GitRemote):
             if k not in (token_env, "GITLAB_TOKEN", "GL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
             and v != self.token and not k.startswith("GIT_CONFIG_")
         }
+        self.agent_env = gitlab_environment(self.agent_env)
         self.transport = Transport(self.api_url, self.token)
         self._project_data = None
 
@@ -62,7 +65,7 @@ class GitLab(GitRemote):
         return self._call(self.transport.request, method, path, params=params, body=data)
 
     def _path(self, suffix=""):
-        return self.transport.path(self.repo, suffix).rstrip("/")
+        return self.transport.path(str(self._project()["id"]), suffix).rstrip("/")
 
     def _job_trace(self, job_id):
         raw = self._call(self.transport.request, "GET", self._path(f"jobs/{job_id}/trace"),
@@ -72,12 +75,73 @@ class GitLab(GitRemote):
 
     def _project(self):
         if self._project_data is None:
-            self._project_data = self._api(self._path())
+            data = self._api(self.transport.path(self.repo, "").rstrip("/"))
+            if (not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] < 1
+                    or (self.repo.isdecimal() and int(self.repo) != data["id"])):
+                raise StageBlocked("GitLab project resolution did not confirm the requested identity",
+                                   "SourceMismatch")
+            self._project_data = data
         return self._project_data
 
     @property
     def canonical_repo(self):
         return f"{self.api_url}/projects/{self._project()['id']}"
+
+    def require_safe_publication(self):
+        message = ("GitLab branch publication requires a verified active project access token for "
+                   "the bound project, with Maintainer access and api + write_repository scopes")
+        token = self._api("/personal_access_tokens/self")
+        if (not isinstance(token, dict) or type(token.get("id")) is not int or token["id"] < 1
+                or type(token.get("user_id")) is not int or token["user_id"] < 1):
+            raise StageBlocked(message, "GitLabPublicationUnverified")
+        # GitLab resolves this token ID only among the numeric project's resource bots.
+        project_token = self._api(self._path(f"access_tokens/{token['id']}"))
+        if (not isinstance(project_token, dict) or project_token.get("id") != token["id"]
+                or type(project_token.get("id")) is not int
+                or project_token.get("user_id") != token["user_id"]
+                or type(project_token.get("user_id")) is not int
+                or type(project_token.get("access_level")) is not int
+                or project_token["access_level"] not in (40, 50)):
+            raise StageBlocked(message, "GitLabPublicationUnverified")
+        for record in (token, project_token):
+            scopes = record.get("scopes")
+            expiry = record.get("expires_at")
+            try:
+                unexpired = ("expires_at" in record and (expiry is None or
+                             date.fromisoformat(expiry) > datetime.now(timezone.utc).date()))
+            except (ValueError, TypeError):
+                unexpired = False
+            if (record.get("active") is not True or record.get("revoked") is not False
+                    or not unexpired or not isinstance(scopes, list)
+                    or not all(isinstance(scope, str) for scope in scopes)
+                    or not {"api", "write_repository"}.issubset(scopes)):
+                raise StageBlocked(message, "GitLabPublicationUnverified")
+
+    def push(self, workspace, branch, sha, expected):
+        self.require_safe_publication()
+        # Refresh a renamed URL by numeric identity; the token prevents writes after path reuse.
+        project = self._api(self._path())
+        if not isinstance(project, dict):
+            raise StageBlocked("GitLab project identity response is invalid", "SourceMismatch")
+        self._require_owner(project, "id")
+        self._project_data = project
+        super().push(workspace, branch, sha, expected)
+
+    def checkout(self, workspace, base, branch):
+        expected = self.remote_head(base)
+        if not expected:
+            raise StageBlocked("bound GitLab project's base branch was not found", "SourceMismatch")
+        super().checkout(workspace, base, branch)
+        if git(workspace, "rev-parse", "HEAD", env=self.agent_env) != expected:
+            raise StageBlocked("fetched checkout differs from the bound GitLab project's base SHA",
+                               "SourceMismatch")
+        return {"destination": self.canonical_repo, "base": base, "sha": expected}
+
+    def _require_owner(self, data, *fields):
+        project_id = self._project()["id"]
+        if any(type(data.get(field)) is not int or data[field] != project_id for field in fields):
+            raise StageBlocked("GitLab response does not belong to the bound numeric project",
+                               "SourceMismatch")
 
     @property
     def repo_aliases(self):
@@ -108,7 +172,7 @@ class GitLab(GitRemote):
         env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0=f"http.{scope}.extraheader",
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}",
                    GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
-                   GIT_TERMINAL_PROMPT="0")
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
         return env
 
     @staticmethod
@@ -119,16 +183,23 @@ class GitLab(GitRemote):
     def eligible_issues(self, label):
         data = self._api(self._path("issues"), params={"state": "opened", "labels": label,
                          "scope": "all", "issue_type": "issue"}, pages=True)
-        return [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"]
+        issues = []
+        for item in data:
+            self._require_owner(item, "project_id")
+            if item.get("issue_type", "issue") == "issue":
+                issues.append(self._issue(item))
+        return issues
 
     def get_issue(self, number):
         data = self._api(self._path(f"issues/{number}"))
+        self._require_owner(data, "project_id")
         if data.get("issue_type", "issue") != "issue":
             raise StageBlocked("single-issue delivery requires an issue; inspect other types through the tracker",
                                "IneligibleIssue")
         return self._issue(data)
 
     def _draft(self, data):
+        self._require_owner(data, "source_project_id", "target_project_id")
         project_id = self._project()["id"]
         return Draft(data["iid"], data["web_url"],
                      self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
@@ -139,6 +210,8 @@ class GitLab(GitRemote):
 
     def find_issue(self, marker):
         data = self._api(self._path("issues"), params={"scope": "all", "issue_type": "issue"}, pages=True)
+        for item in data:
+            self._require_owner(item, "project_id")
         matches = [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"
                    and marker in (i.get("description") or "")]
         if len(matches) > 1:
@@ -146,9 +219,12 @@ class GitLab(GitRemote):
         return matches[0] if matches else None
 
     def create_issue(self, title, body):
-        return self._issue(self._api(self._path("issues"), "POST", {"title": title, "description": body}))
+        data = self._api(self._path("issues"), "POST", {"title": title, "description": body})
+        self._require_owner(data, "project_id")
+        return self._issue(data)
 
     def _prepared_draft(self, data):
+        self._require_owner(data, "source_project_id", "target_project_id")
         # GitLab can return a newly created MR before its head SHA is populated.
         for _ in range(3):
             if data.get("sha"):
