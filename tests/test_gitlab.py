@@ -163,8 +163,8 @@ def test_unsafe_clone_urls_block_before_git(gitlab, monkeypatch, tmp_path, url, 
     def forbidden(*a, **kw):
         pytest.fail("must reject clone URL before invoking Git")
     monkeypatch.setattr("oh_factory.scm.git", forbidden)
-    with pytest.raises(StageBlocked, match="configured instance origin" if operation == "checkout"
-                       else "branch publication is disabled"):
+    monkeypatch.setattr(gitlab, "require_safe_publication", lambda: None)
+    with pytest.raises(StageBlocked, match="configured instance origin"):
         if operation == "checkout":
             gitlab.checkout(tmp_path / "checkout", "main", BRANCH)
         else:
@@ -490,6 +490,7 @@ def test_gitlab_mixed_sdk_acp_and_internal_api_isolates_publisher(delivery, monk
 
 
 def test_gitlab_direct_push_blocks_before_bundle_or_git(gitlab, monkeypatch, tmp_path):
+    monkeypatch.setattr(gitlab, "_api", lambda *a, **kw: None)
     monkeypatch.setattr("oh_factory.scm.git", lambda *a, **kw: pytest.fail("Git must not execute"))
     with pytest.raises(StageBlocked) as exc:
         gitlab.push(tmp_path, BRANCH, "reviewed", None)

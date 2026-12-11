@@ -16,8 +16,8 @@ class _OriginRedirect(urllib.request.HTTPRedirectHandler):
         if origin(req.full_url) != origin(newurl) or urlsplit(newurl).username is not None:
             raise ValueError("GitLab redirect must remain on the configured HTTPS origin")
         path = unquote(urlsplit(req.full_url).path)
-        if "/projects/" in path:
-            raise ValueError("GitLab project requests must not follow endpoint-changing redirects")
+        if "/projects/" in path or path.endswith("/personal_access_tokens/self"):
+            raise ValueError("GitLab project and token identity requests must not follow endpoint-changing redirects")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

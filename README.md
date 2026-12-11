@@ -136,7 +136,11 @@ project ID, and `token_env` to the publisher variable's name. `gitlab_api_url`
 defaults to `https://gitlab.com/api/v4`; configure the full HTTPS API root for a
 self-managed instance, including any path prefix. URLs must contain no credentials,
 query or fragment. Install `git`; `gh` is unnecessary for GitLab. The publisher
-requires `api` scope and Developer access, with permission to push the bot branch.
+uses `api` scope for project REST operations. Branch publication additionally
+requires a verified **project access token**, Maintainer access, `write_repository`
+scope and permission to push the bot branch. Personal/group tokens cannot authorize
+Git pushes. On GitLab.com, project tokens require a supported paid tier; self-managed
+GitLab supports them on all license tiers.
 All configured publisher variables, standard `GITLAB_TOKEN`/`GL_TOKEN` variables,
 and aliases of publisher values are stripped from agents and checks.
 GitLab issue identities use the normalized instance API root and resolved project
@@ -154,16 +158,24 @@ The project API's HTTPS clone URL must use the configured instance origin
 before Git runs. API redirects cannot change origin or downgrade HTTPS; Git
 redirects are disabled. Publisher credentials remain transient and origin-scoped.
 
-Publication defaults to `dry-run`. **New enabled GitLab deliveries currently block
-with `GitLabPublicationUnverified` before checkout or agent work.** Numeric REST
-routes prevent project-path reassignment from retargeting issue and MR operations,
-but the supported HTTPS Git remote still uses a mutable namespace path. A REST
-preflight cannot guarantee that receive-pack writes to the same project. Direct
-`GitLab.push` therefore also stops before any Git or bundle operation. Local work,
-review evidence and prior drafts are retained; GitHub publication is unaffected.
-This is an interim safety restriction for [#27](https://github.com/favouradesiyan/openhands-factory/issues/27),
-not completion of normal GitLab publication support. A supported server-enforced
-project destination and live reassignment acceptance are still required.
+Publication defaults to `dry-run`. Enabled GitLab deliveries verify the actual
+publisher token through `GET /personal_access_tokens/self`, then match its token
+and user IDs against `GET /projects/<bound-id>/access_tokens/<token-id>`. Both
+records must be active, unrevoked, unexpired and contain `api` + `write_repository`;
+the project record must have Maintainer or Owner access. Missing metadata, denied
+introspection or any mismatch blocks before checkout/agent work. This is checked
+again before every push, using the same captured secret for introspection and Git;
+a changed environment does not silently replace credentials in a running process.
+
+The numeric project API refreshes the current HTTPS clone URL before a trusted
+bundle push. This does not make the URL immutable: GitLab's project-token write
+authority prevents a reused URL from granting a push to another project. Such a
+push fails rather than retrying with a broader token. Project tokens may still
+read other Internal projects; the guarantee is scoped repository **writes**.
+Personal/group tokens can still perform permitted numeric-bound REST recovery of
+an already-pushed draft, but cannot authorize a new Git push. GitHub behavior is
+unchanged. Live path-reassignment acceptance remains required before deploying
+this publication path; see [the sandbox procedure](docs/smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
 
 Every delivery records its normalized instance API root and numeric project ID.
 Restarted deliveries with a different destination, or legacy records without that
@@ -175,10 +187,10 @@ redirects, are rejected before credentials or request bodies can be forwarded.
 GitLab drafts pushed before this change have no trusted destination binding. Polling
 skips these records without updating their saved `published` status, so that status
 does not mean CI or feedback is still being polled. Explicit submission reports
-`SourceMismatch`. Their local work and evidence are preserved, but a supported
-reconciliation procedure is still pending under #27; do not edit the database to
-infer identity from the current namespace owner. Existing MRs can be inspected
-directly on GitLab or through the adapter's read methods.
+`SourceMismatch`. Their local work and evidence are preserved. The
+[explicit reconciliation procedure](docs/gitlab-plan.md#explicit-legacy-delivery-reconciliation)
+requires historical numeric ownership evidence; never infer identity from the current
+namespace owner. Existing MRs can be inspected directly on GitLab or through the adapter's read methods.
 
 The numeric REST reconciliation path requires a trusted saved binding and an already
 pushed reviewed SHA; this change supplies no migration that makes legacy records

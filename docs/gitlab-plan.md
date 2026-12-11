@@ -73,7 +73,7 @@ migrate automatically, so GitLab identity resolution blocks until an operator
 reconciles it. Normalize dependency references before local-task rewriting, graph
 cycle checks and merge evidence lookups, preserving prerequisite snapshots.
 
-## Issue #27 interim identity repair
+## Issue #27 identity and publication repair
 
 The pinned transport above already supplies project encoding, pagination and token
 isolation. The shared Delivery record and Feature membership already persist
@@ -84,25 +84,78 @@ issue and MR responses must confirm ownership. Project redirects are rejected
 before credentials or bodies can be resent. Legacy deliveries with no trusted
 binding require explicit reconciliation rather than adoption of today's path owner.
 
-Numeric REST identity does not make a mutable Git HTTPS path immutable. A path can
-be reassigned immediately after a preflight, even if both projects have the same
-branch SHA. The shared GitLab push adapter therefore refuses every push before
-bundle creation or Git execution. New enabled deliveries fail admission before
-checkout/agent work; dry-runs remain available. Previously pushed delivery records
-lack a trusted destination binding and cannot resume CI or feedback polling.
-Polling skips them without changing their saved `published` status; explicit
-submission reports `SourceMismatch`. Their local artifacts remain intact, and
-existing MRs can be inspected directly on GitLab or through adapter read methods.
-There is no supported legacy-binding reconciliation procedure yet; that remains
-part of #27. Numeric REST reconciliation requires both a trusted saved binding
-and an already pushed reviewed SHA, which this change does not establish for
-legacy deliveries. GitHub behavior is unchanged. These guards
-are the minimum custom behavior missing from the upstream transport, not a second
-publisher or scheduler.
+Numeric REST identity does not make a mutable Git HTTPS path immutable. The
+supported branch-publishing path now proves the actual secret is a project access
+token for the bound numeric project: read token self-information, then look up that
+exact token ID among that project's resource bots. Match its user ID and require
+active, unrevoked, unexpired metadata, `api` and `write_repository` scopes, and
+Maintainer or Owner access. This check runs at enabled delivery admission and
+again before push; it is not a cached authorization flag. The process uses the same
+captured secret for REST and Git. The existing trusted bare-repository push still
+uses the reviewed SHA, expected remote SHA and disabled redirects. A numeric
+project refresh supplies the current same-origin clone URL. If that URL is reused
+between refresh and receive-pack, GitLab must deny this project's token permission
+to write the replacement project. No broad credential fallback is permitted.
 
-This does **not** complete #27's normal-publication acceptance or unlock Jira's
-GitLab destinations. A later change needs authoritative proof that the presented
-credential can write only the bound project, with an actual receive-pack
-reassignment test on supported GitLab versions. A project-token label or a repeated
-REST preflight is insufficient. No numeric Git clone URL is assumed, no token is
-provisioned automatically, and no live GitLab rename/push test was performed here.
+This reuses the existing transport and Git publisher; no token provisioning, custom
+Git proxy or new publisher is introduced. The extra token checks supply the missing
+server-enforced destination capability. Broad PAT/group tokens remain usable for
+permitted numeric REST reads and already-pushed draft reconciliation, but do not
+pass the branch-publication gate. Project tokens can read other Internal projects
+in some configurations; this is a repository-write boundary, not a universal read
+restriction. Stock Developer tokens cannot introspect project tokens, so the
+self-verifying path requires Maintainer access. The live instance must support both
+introspection endpoints and enforce the documented project-bot membership boundary.
+
+Primary evidence: [project token guarantees and membership](https://docs.gitlab.com/user/project/settings/project_access_tokens/),
+[token metadata API](https://docs.gitlab.com/api/project_access_tokens/),
+[self-information API](https://docs.gitlab.com/api/personal_access_tokens/#get-details-on-a-personal-access-token),
+[resource-scoped token lookup](https://gitlab.com/gitlab-org/gitlab/-/raw/master/lib/api/helpers/resource_access_tokens_helpers.rb),
+[Maintainer permissions](https://gitlab.com/gitlab-org/gitlab/-/raw/master/config/authz/roles/maintainer.yml),
+and [token scopes](https://docs.gitlab.com/security/tokens/access_token_scopes/).
+The scope documentation distinguishes `api` from `write_repository` for project
+access tokens; do not assume a personal token's Git permission implications apply.
+
+Credential-free tests cover the positive trusted push, rejection before Git,
+revocation after admission, source-secret replacement, numeric refresh, same-origin
+self-information redirects and denial without credential fallback. They do not
+prove live receive-pack enforcement. Run the path-reassignment acceptance in
+`smoke-procedure.md` on the supported instance/version before deploying this path.
+No live GitLab writes or credential provisioning were performed for this change.
+
+## Explicit legacy delivery reconciliation
+
+An old `published` status is not proof of a trusted destination. Legacy records
+without `destination` are skipped by polling; explicit submission returns
+`SourceMismatch`. Their work, attempts and review evidence stay intact.
+
+A maintainer can reconcile one record only after all of the following checks:
+
+1. Stop every worker using that state database and back up the database and saved
+   checkout. Export the exact delivery JSON and its job/stage records for comparison.
+2. Establish the original normalized instance and numeric project ID from trusted
+   historical evidence: an original numeric feature binding tied to this delivery,
+   an independently retained project record, or an authoritative GitLab audit trail.
+   Today's resolution of the old namespace, a familiar branch, or a matching IID
+   is insufficient. If the historical destination cannot be established, leave the
+   record blocked and create a separately approved delivery instead.
+3. Using numeric project routes, verify the issue IID and `project_id`; for an
+   existing draft verify its MR IID, both source/target project IDs, source/base
+   branches, issue marker and exact remote head. Match the head to the saved
+   publication intent/reviewed SHA and the passed checks and independent review
+   evidence. Stop on ambiguous ownership, changed requirements or missing evidence.
+4. Record the approving maintainer, time, canonical destination, issue/MR IDs and
+   evidence references outside the agent workspace. With workers still stopped,
+   update **only** that delivery's `destination` in a single SQLite transaction,
+   conditional on the complete saved JSON still matching the exported record.
+   Require exactly one updated row; otherwise roll back and inspect the change.
+   Do not reset status, counters, contributor identities, receipts or review results.
+   This is an explicit reviewed state repair, not an automatic migration command.
+5. Reopen through the normal coordinator. It must match the saved destination before
+   project reads, then pass the existing issue, SHA, review and publication gates.
+   Reconciliation does not grant approval or guarantee resumption: other missing
+   provenance may still block. A new Git push also requires the verified project
+   token above. Rotating credentials does not establish historical ownership.
+
+This procedure introduces no broad database backfill or old-path adoption rule.
+No live legacy records were changed as part of the implementation.

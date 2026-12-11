@@ -108,7 +108,7 @@ def test_same_origin_project_redirect_is_rejected_before_second_request(monkeypa
 
     opener = urllib.request.build_opener(upstream._OriginRedirect(), HTTPS())
     monkeypatch.setattr(urllib.request, "build_opener", lambda *a: opener)
-    with pytest.raises(ValueError, match="project requests"):
+    with pytest.raises(ValueError, match="endpoint-changing redirects"):
         upstream._request(API + "/projects/42/issues", method, {"body": "private"},
                           {"PRIVATE-TOKEN": "fixture"})
     assert len(calls) == 1

@@ -58,20 +58,32 @@ model endpoint. Use an approved sandbox and a persistent trusted runner.
 
 1. Copy `examples/gitlab.toml`, set the API root, project path or quoted numeric ID,
    two distinct approved internal model IDs, endpoint, check commands and workspace.
-   Export the publisher token in `token_env` (API scope, Developer access) and the
+   Export a project access token in `token_env` (`api` + `write_repository`,
+   Maintainer access on that project) and the
    separate internal model API key. Keep token values out of TOML and logs.
    Verify the project advertises an HTTPS clone URL on the API instance origin.
 2. Create a small issue and apply the exact `ready_label`. Run `validate`, then
    `submit --project sandbox --issue IID` with the copied config. In default
    `dry-run`, inspect `status`: all four roles complete, checks pass, reviewed SHA
    and evidence persist, and no branch/MR is written.
-3. GitLab publication is currently restricted by the interim #27 identity guard.
-   With `publication = "enabled"`, submit a new sandbox issue/job and verify
-   `GitLabPublicationUnverified` before checkout or agent work, with no branch/MR
-   write. Direct GitLab pushes must also stop before Git execution. Retain any
-   existing dry-run/review artifacts. Do not treat this expected restriction as
-   normal GitLab delivery acceptance: enabling it requires a verified server-enforced
-   destination and an actual path-reassignment receive-pack test first.
+3. Before production deployment, verify the token self endpoint and the exact
+   numeric project's token-detail endpoint return the same active token/user IDs,
+   required scopes and role. Never print the secret or full auth headers. With
+   `publication = "enabled"`, submit a sandbox issue and confirm one draft MR at
+   the exact reviewed SHA. Repeat with broad PAT/group, another-project, expired,
+   revoked and Developer credentials: none may reach a Git push. Denied metadata
+   must not be treated as a successful token-type check.
+
+   On **disposable owned projects only**, record project A's numeric ID and token,
+   then pause a reviewed push immediately after its final numeric project read.
+   Rename A and create project B at the old URL with the same expected branch SHA.
+   Resume the push: A's token must be denied permission to write B, and B's refs
+   must remain unchanged. Restart against A's current URL with the original numeric
+   binding; normal reviewed publication must succeed. Also reject a redirect from
+   token self-information or a numeric project endpoint. Record instance/version,
+   token role/scopes (never its value), both numeric IDs and before/after refs.
+   These live checks are required acceptance evidence; credential-free tests only
+   establish the adapter contract, not the server's receive-pack permissions.
 4. On an existing sandbox MR, use the adapter's read methods to inspect CI SHA/status and
    discussion metadata. To read Epic children, use its **group namespace** and
    **Work Item IID**, rather than a REST Epic database ID. For example on the

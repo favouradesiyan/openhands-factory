@@ -6,6 +6,7 @@ import base64
 import json
 import os
 import time
+from datetime import date, datetime, timezone
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 
@@ -85,14 +86,44 @@ class GitLab(GitRemote):
         return f"{self.api_url}/projects/{self._project()['id']}"
 
     def require_safe_publication(self):
-        # A namespace URL can be reassigned between any REST check and receive-pack.
-        raise StageBlocked("GitLab branch publication is disabled: the current HTTPS transport cannot "
-                           "enforce the bound project identity across path reassignment. Local reviewed "
-                           "work is preserved; issue #27 requires a verified server-enforced destination.",
-                           "GitLabPublicationUnverified")
+        message = ("GitLab branch publication requires a verified active project access token for "
+                   "the bound project, with Maintainer access and api + write_repository scopes")
+        token = self._api("/personal_access_tokens/self")
+        if (not isinstance(token, dict) or type(token.get("id")) is not int or token["id"] < 1
+                or type(token.get("user_id")) is not int or token["user_id"] < 1):
+            raise StageBlocked(message, "GitLabPublicationUnverified")
+        # GitLab resolves this token ID only among the numeric project's resource bots.
+        project_token = self._api(self._path(f"access_tokens/{token['id']}"))
+        if (not isinstance(project_token, dict) or project_token.get("id") != token["id"]
+                or type(project_token.get("id")) is not int
+                or project_token.get("user_id") != token["user_id"]
+                or type(project_token.get("user_id")) is not int
+                or type(project_token.get("access_level")) is not int
+                or project_token["access_level"] not in (40, 50)):
+            raise StageBlocked(message, "GitLabPublicationUnverified")
+        for record in (token, project_token):
+            scopes = record.get("scopes")
+            expiry = record.get("expires_at")
+            try:
+                unexpired = ("expires_at" in record and (expiry is None or
+                             date.fromisoformat(expiry) > datetime.now(timezone.utc).date()))
+            except (ValueError, TypeError):
+                unexpired = False
+            if (record.get("active") is not True or record.get("revoked") is not False
+                    or not unexpired or not isinstance(scopes, list)
+                    or not all(isinstance(scope, str) for scope in scopes)
+                    or not {"api", "write_repository"}.issubset(scopes)):
+                raise StageBlocked(message, "GitLabPublicationUnverified")
 
     def push(self, workspace, branch, sha, expected):
         self.require_safe_publication()
+        # Refresh a renamed URL by numeric identity; the token prevents writes after path reuse.
+        project = self._api(self._path())
+        if not isinstance(project, dict):
+            raise StageBlocked("GitLab project identity response is invalid", "SourceMismatch")
+        self._require_owner(project, "id")
+        self._project_data = project
+        super().push(workspace, branch, sha, expected)
 
     def _require_owner(self, data, *fields):
         project_id = self._project()["id"]
