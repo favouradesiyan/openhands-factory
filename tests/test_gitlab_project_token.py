@@ -10,7 +10,7 @@ import pytest
 from oh_factory.errors import StageBlocked
 from oh_factory.gitlab import GitLab
 from test_delivery import delivery  # noqa: F401
-from test_gitlab import API, REPO, PROJECT, BRANCH, issue_json
+from test_gitlab import API, REPO, PROJECT, BRANCH, issue_json, verified_checkout, unprepared_delivery  # noqa: F401
 
 TOKEN = {"id": 91, "user_id": 72, "active": True, "revoked": False,
          "expires_at": "2999-01-01", "scopes": ["api", "write_repository"]}
@@ -146,7 +146,7 @@ def test_verified_token_admits_delivery_through_existing_gates(scoped_token, del
     project = cfg.projects["demo"]
     project.scm, project.repo, project.gitlab_api_url, project.publication = "gitlab", REPO, API, "enabled"
     records["/projects/42/issues/3"] = issue_json()
-    monkeypatch.setattr(adapter, "checkout", local.checkout)
+    monkeypatch.setattr(adapter, "checkout", verified_checkout(adapter, local.checkout))
     monkeypatch.setattr(adapter, "remote_head", local.remote_head)
     pushes = []
 
@@ -193,3 +193,35 @@ def test_token_self_redirect_cannot_substitute_identity(monkeypatch):
         adapter.require_safe_publication()
     assert len(calls) == 1
     assert error.value.code == "SCMFailed" and "fixture-project-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize("change", ["missing", "project", "branch", "sha"])
+def test_saved_checkout_requires_original_numeric_receipt(unprepared_delivery, monkeypatch, change):
+    cfg, store, adapter, agents, coordinator, state = unprepared_delivery
+    job = store.db.execute("SELECT job_id FROM deliveries").fetchone()[0]
+    saved = store.delivery(job)
+    original_sha = saved["base_sha"]
+    original_stages = store.stages(job)
+    original_history = {row.stage: [dict(a) for a in store.attempt_log(job, row.stage)]
+                        for row in original_stages}
+    if change == "missing":
+        saved.pop("checkout_source")
+    else:
+        field, value = {"project": ("destination", API + "/projects/82"),
+                        "branch": ("base", "different"), "sha": ("sha", "0" * 40)}[change]
+        saved["checkout_source"][field] = value
+    store.save_delivery(job, saved)
+    monkeypatch.setattr(adapter, "checkout", lambda *a: pytest.fail("legacy work must not be replaced"))
+    before = list(agents.calls)
+    coordinator.store.close()
+    from oh_factory.state import StateStore
+    coordinator.store = StateStore(cfg.state_db)
+    try:
+        result = coordinator.submit("demo", 3)
+        assert result["error_code"] == "CheckoutSourceUnverified"
+        assert result["base_sha"] == original_sha and agents.calls == before
+        assert coordinator.store.stages(job) == original_stages
+        for stage, history in original_history.items():
+            assert [dict(a) for a in coordinator.store.attempt_log(job, stage)] == history
+    finally:
+        coordinator.store.close()

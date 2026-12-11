@@ -77,6 +77,10 @@ model endpoint. Use an approved sandbox and a persistent trusted runner.
    On **disposable owned projects only**, record project A's numeric ID and token,
    then pause a reviewed push immediately after its final numeric project read.
    Rename A and create project B at the old URL with the same expected branch SHA.
+   Also test reassignment between the numeric base-SHA read and initial fetch:
+   checkout must reject B's differing HEAD before saving `base_sha` or starting
+   agents. Repeat with hostile global/system Git URL rewrites; authenticated Git
+   must remain HTTPS and redirects must remain disabled.
    Resume the push: A's token must be denied permission to write B, and B's refs
    must remain unchanged. Restart against A's current URL with the original numeric
    binding; normal reviewed publication must succeed. Also reject a redirect from

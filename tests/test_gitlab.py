@@ -43,6 +43,15 @@ def draft_json(**extra):
             "draft": True, "state": "opened", **extra}
 
 
+def verified_checkout(adapter, checkout):
+    """Trusted local fixture equivalent of the adapter's numeric base check."""
+    def run(workspace, base, branch):
+        checkout(workspace, base, branch)
+        return {"destination": adapter.canonical_repo, "base": base,
+                "sha": git(workspace, "rev-parse", "HEAD")}
+    return run
+
+
 @pytest.fixture
 def gitlab():
     adapter = GitLab(REPO, "PUBLISHER_SECRET", API,
@@ -164,6 +173,7 @@ def test_unsafe_clone_urls_block_before_git(gitlab, monkeypatch, tmp_path, url, 
         pytest.fail("must reject clone URL before invoking Git")
     monkeypatch.setattr("oh_factory.scm.git", forbidden)
     monkeypatch.setattr(gitlab, "require_safe_publication", lambda: None)
+    monkeypatch.setattr(gitlab, "remote_head", lambda _: "reviewed")
     with pytest.raises(StageBlocked, match="configured instance origin"):
         if operation == "checkout":
             gitlab.checkout(tmp_path / "checkout", "main", BRANCH)
@@ -172,6 +182,8 @@ def test_unsafe_clone_urls_block_before_git(gitlab, monkeypatch, tmp_path, url, 
 
 
 def test_checkout_scopes_credentials_and_disables_git_redirects(gitlab, monkeypatch, tmp_path):
+    monkeypatch.setattr(gitlab, "remote_head", lambda _: "reviewed")
+    monkeypatch.setattr("oh_factory.gitlab.git", lambda *a, **kw: "reviewed")
     monkeypatch.setattr(gitlab, "_api", lambda *a, **kw: PROJECT)
     calls = []
     monkeypatch.setattr("oh_factory.scm.git", lambda path, *args, env: calls.append((args, env)))
@@ -479,7 +491,7 @@ def test_gitlab_mixed_sdk_acp_and_internal_api_isolates_publisher(delivery, monk
     c = Coordinator(cfg, store, factory, skip_preflight=True)
     adapter = GitLab("owner/repo", "PUBLISHER_SECRET", API, c.publisher_env, c.agent_env)
     adapter._project_data = PROJECT
-    monkeypatch.setattr(adapter, "checkout", local.checkout)
+    monkeypatch.setattr(adapter, "checkout", verified_checkout(adapter, local.checkout))
     monkeypatch.setattr(adapter, "_api", lambda *a, **kw: issue_json())
     result = c.submit("demo", 3, adapter)
     assert result["status"] == "dry-run", result
@@ -670,7 +682,7 @@ def unprepared_delivery(delivery, monkeypatch):
     p.feature.approval = "approved-spec"
     adapter = GitLab(REPO, "TOKEN", API, env={"TOKEN": "sentinel"})
     adapter._project_data = PROJECT
-    monkeypatch.setattr(adapter, "checkout", local.checkout)
+    monkeypatch.setattr(adapter, "checkout", verified_checkout(adapter, local.checkout))
     monkeypatch.setattr(adapter, "push", local.push)
     monkeypatch.setattr(adapter, "remote_head", local.remote_head)
     monkeypatch.setattr("oh_factory.gitlab.time.sleep", lambda _: None)

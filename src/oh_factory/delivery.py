@@ -251,10 +251,17 @@ class Delivery:
             # An interrupted initial clone has no agent work to preserve.
             if workspace.exists():
                 shutil.rmtree(workspace)
-            self.scm.checkout(workspace, p.base_branch, data["branch"])
+            source = self.scm.checkout(workspace, p.base_branch, data["branch"])
             lease.check()
             data["base_sha"] = self._git(workspace, "rev-parse", "HEAD")
+            if p.scm == "gitlab":
+                data["checkout_source"] = source
             self.store.save_delivery(job_id, data)
+        if (p.scm == "gitlab" and data.get("checkout_source") != {
+                "destination": self.scm.canonical_repo, "base": p.base_branch, "sha": data["base_sha"]}):
+            raise StageBlocked("saved GitLab checkout lacks matching numeric project/base/SHA evidence; "
+                               "reconcile explicitly without resetting work or review history",
+                               "CheckoutSourceUnverified")
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
         self.store.run_phase(job_id, "stages")

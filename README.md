@@ -156,7 +156,18 @@ imports without child membership also block ordinary admission until reconciled.
 The project API's HTTPS clone URL must use the configured instance origin
 (scheme, host and port). Other clone hosts and credential-bearing URLs block
 before Git runs. API redirects cannot change origin or downgrade HTTPS; Git
-redirects are disabled. Publisher credentials remain transient and origin-scoped.
+redirects are disabled. GitLab checkout and trusted push staging ignore inherited
+Git overrides and global/system configuration; authenticated Git permits HTTPS
+only, so URL rewrites cannot switch publication to ambient SSH credentials.
+Publisher credentials remain transient and origin-scoped.
+
+Before checkout, the adapter captures the base branch SHA through the bound numeric
+project API. The fetched HEAD must match before delivery records the base or starts
+agents. Delivery saves a `checkout_source` receipt containing the destination,
+base branch and SHA; resumes compare that receipt to the saved base, not today's
+moving branch. Existing records without matching checkout evidence stop with
+`CheckoutSourceUnverified` and require explicit reconciliation. Workspace files,
+attempts and review evidence are retained.
 
 Publication defaults to `dry-run`. Enabled GitLab deliveries verify the actual
 publisher token through `GET /personal_access_tokens/self`, then match its token

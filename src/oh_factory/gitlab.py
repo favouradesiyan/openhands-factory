@@ -13,7 +13,7 @@ from urllib.parse import quote, urlsplit
 from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
 from .config import validate_gitlab_api_url
-from .scm import Draft, GitRemote, Issue, WorkItem, validate_draft
+from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 
 
@@ -38,6 +38,11 @@ class GitLab(GitRemote):
             if k not in (token_env, "GITLAB_TOKEN", "GL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
             and v != self.token and not k.startswith("GIT_CONFIG_")
         }
+        # Neither the workspace nor the temporary publisher may inherit URL rewrites or Git overrides.
+        self.agent_env = {k: v for k, v in self.agent_env.items()
+                          if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
+        self.agent_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull,
+                              GIT_CONFIG_GLOBAL=os.devnull)
         self.transport = Transport(self.api_url, self.token)
         self._project_data = None
 
@@ -125,6 +130,16 @@ class GitLab(GitRemote):
         self._project_data = project
         super().push(workspace, branch, sha, expected)
 
+    def checkout(self, workspace, base, branch):
+        expected = self.remote_head(base)
+        if not expected:
+            raise StageBlocked("bound GitLab project's base branch was not found", "SourceMismatch")
+        super().checkout(workspace, base, branch)
+        if git(workspace, "rev-parse", "HEAD", env=self.agent_env) != expected:
+            raise StageBlocked("fetched checkout differs from the bound GitLab project's base SHA",
+                               "SourceMismatch")
+        return {"destination": self.canonical_repo, "base": base, "sha": expected}
+
     def _require_owner(self, data, *fields):
         project_id = self._project()["id"]
         if any(type(data.get(field)) is not int or data[field] != project_id for field in fields):
@@ -160,7 +175,7 @@ class GitLab(GitRemote):
         env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0=f"http.{scope}.extraheader",
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}",
                    GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
-                   GIT_TERMINAL_PROMPT="0")
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
         return env
 
     @staticmethod

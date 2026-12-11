@@ -56,6 +56,9 @@ class FakeSCM:
         git(workspace, "add", ".")
         git(workspace, "commit", "-m", "Base")
         git(workspace, "switch", "-c", branch)
+        if getattr(self, "canonical_repo", None):
+            return {"destination": self.canonical_repo, "base": base,
+                    "sha": git(workspace, "rev-parse", "HEAD")}
 
     def find_draft(self, branch):
         return self.draft

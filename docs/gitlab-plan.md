@@ -97,6 +97,16 @@ project refresh supplies the current same-origin clone URL. If that URL is reuse
 between refresh and receive-pack, GitLab must deny this project's token permission
 to write the replacement project. No broad credential fallback is permitted.
 
+Checkout separately captures the base branch SHA through numeric REST and rejects
+a different fetched HEAD before returning to delivery. A persisted `checkout_source`
+receipt binds that SHA to the numeric destination and base branch. Every resume
+requires this receipt to match the saved checkout; it does not require the historical
+base to equal today's moving branch. Already-bound records missing this receipt
+fail closed with `CheckoutSourceUnverified` without restarting or erasing evidence.
+GitLab Git operations strip inherited Git overrides and askpass commands, ignore
+global/system configuration, and allow only HTTPS for authenticated fetch/push.
+The bundle import remains a credential-free local operation in trusted staging.
+
 This reuses the existing transport and Git publisher; no token provisioning, custom
 Git proxy or new publisher is introduced. The extra token checks supply the missing
 server-enforced destination capability. Broad PAT/group tokens remain usable for
@@ -137,7 +147,11 @@ A maintainer can reconcile one record only after all of the following checks:
    historical evidence: an original numeric feature binding tied to this delivery,
    an independently retained project record, or an authoritative GitLab audit trail.
    Today's resolution of the old namespace, a familiar branch, or a matching IID
-   is insufficient. If the historical destination cannot be established, leave the
+   is insufficient. Also establish that the recorded `base_sha` came from the
+   bound project's named base branch, using a trusted historical checkout/branch
+   record or independently verified GitLab evidence. A commit merely existing in
+   the project is not proof it was that branch's base. If either the historical
+   destination or checkout source cannot be established, leave the
    record blocked and create a separately approved delivery instead.
 3. Using numeric project routes, verify the issue IID and `project_id`; for an
    existing draft verify its MR IID, both source/target project IDs, source/base
@@ -146,7 +160,9 @@ A maintainer can reconcile one record only after all of the following checks:
    evidence. Stop on ambiguous ownership, changed requirements or missing evidence.
 4. Record the approving maintainer, time, canonical destination, issue/MR IDs and
    evidence references outside the agent workspace. With workers still stopped,
-   update **only** that delivery's `destination` in a single SQLite transaction,
+   update only that delivery's proven `destination` and, where missing, its
+   `checkout_source` object (`destination`, original `base`, original `base_sha`
+   under the `sha` key) in a single SQLite transaction,
    conditional on the complete saved JSON still matching the exported record.
    Require exactly one updated row; otherwise roll back and inspect the change.
    Do not reset status, counters, contributor identities, receipts or review results.
