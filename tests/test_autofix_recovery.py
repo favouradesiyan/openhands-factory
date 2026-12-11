@@ -1469,15 +1469,11 @@ def test_final_admission_read_cannot_outlive_the_publication_owner(autofix, monk
     f, _, scm, _, _ = autofix
     _, number = ready(autofix, discover_one(autofix))
     head = scm.remote_head
-    reads = 0
-
     def lose_after_admission(branch):
-        nonlocal reads
         sha = head(branch)
         run = f.store.db.execute("SELECT current_stage FROM runs WHERE job_id=?", (f"demo:issue-{number}",)).fetchone()
         if branch == "main" and run and run[0] == "publication":
-            reads += 1
-            if reads == (1 if write == "push" else 2):
+            if scm.pushes == (0 if write == "push" else 1):
                 with f.store.db:
                     f.store.db.execute("UPDATE leases SET expires=0 WHERE job_id=?", (f"demo:issue-{number}",))
         return sha

@@ -292,7 +292,7 @@ class Delivery:
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
-                self._admit(fresh)
+                self._admit(fresh, check_source=not data.get("repair"), delivery_base=data["base_sha"])
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
