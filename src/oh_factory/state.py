@@ -151,7 +151,9 @@ class StateStore:
                            "configured_profile": "TEXT", "models": "TEXT", "fallback_reason": "TEXT",
                            "tokens": "TEXT", "cost": "REAL", "started_at": "REAL", "finished_at": "REAL",
                            "log_path": "TEXT", "identity_version": "INTEGER NOT NULL DEFAULT 0",
-                           "model_identity_source": "TEXT"}.items():
+                           "model_identity_source": "TEXT",
+                           "legacy_requested_model": "INTEGER NOT NULL DEFAULT " +
+                               ("1" if "configured_model" not in columns else "0")}.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE stages ADD COLUMN {name} {kind}")
         if "models" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
@@ -232,16 +234,19 @@ class StateStore:
                                 proven[record["attempt"]] = ids
                     except (TypeError, ValueError, KeyError, AttributeError):
                         continue
-                # A recorded API credential rejection with no contributed work is a
-                # proven empty attempt, not an unidentified author.
+                # Parent receipts distinguish failures before inference from
+                # retained work. An empty ledger is explicit evidence, not NULL.
                 for event in self.db.execute(
                     "SELECT attempt,data FROM stage_events WHERE job_id=? AND stage=? AND event='blocked'",
                     (job_id, row["stage"]),
                 ):
                     try:
                         data = json.loads(event["data"])
-                        if (data["error_code"] == "ApiAuthRequired" and data.get("model") is None
-                                and isinstance(json.loads(data["models"]), list)):
+                        models = json.loads(data["models"])
+                        if ((data["error_code"] == "ApiAuthRequired" and data.get("model") is None
+                             and isinstance(models, list))
+                                or (data["error_code"] in {"ACPAuthRequired", "ModelMismatch", "ModelConflict"}
+                                    and models == [])):
                             proven.setdefault(event["attempt"], [])
                     except (TypeError, ValueError, KeyError):
                         continue
@@ -264,7 +269,8 @@ class StateStore:
                 self.db.execute(
                     "UPDATE stages SET models=?, identity_version=1,"
                     " configured_profile=coalesce(configured_profile,profile),"
-                    " configured_model=coalesce(configured_model,model),"
+                    " configured_model=CASE WHEN legacy_requested_model=1 THEN coalesce(configured_model,model)"
+                    " ELSE configured_model END, legacy_requested_model=0,"
                     " model=CASE WHEN models IS NULL THEN NULL ELSE model END WHERE job_id=? AND stage=?",
                     (models, job_id, row["stage"]))
                 for baseline in self.db.execute(
@@ -410,8 +416,8 @@ class StateStore:
             for seq, s in enumerate(stages):
                 self.db.execute(
                     "INSERT OR IGNORE INTO stages (job_id, stage, seq, role, profile,"
-                    " model, configured_profile, configured_model, status, updated_at, identity_version)"
-                    " VALUES (?,?,?,?,?,?,?,?, 'pending', ?, 1)",
+                    " model, configured_profile, configured_model, status, updated_at, identity_version,"
+                    " legacy_requested_model) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, 1, 0)",
                     (job_id, s["stage"], seq, s["role"], s["profile"], None, s["profile"], s.get("model"),
                      time.time()),
                 )

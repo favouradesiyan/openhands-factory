@@ -16,6 +16,7 @@ from test_fallback import config
     ("--accepted-alias", "ModelMismatch", "fake-default"),
     ("--missing-model", "ModelIdentityMissing", None),
     ("--malformed-selection", "ModelIdentityMissing", None),
+    ("--duplicate-selection", "ModelIdentityMissing", None),
     ("--legacy-model", "ModelIdentityMissing", None),
     ("--pre-prompt-model-update", "ModelMismatch", "requested-alias"),
 ])
@@ -184,3 +185,32 @@ def test_provider_prefix_conflict_blocks_before_inference(tmp_path, acp_log):
         executor.run_stage("review", tmp_path, profile.model, lambda cid: None)
     assert failure.value.code == "ModelConflict"
     assert not [e for e in acp_log() if "prompt" in e]
+
+
+@pytest.mark.parametrize("flag", ["--undiscriminated-update", "--duplicate-model-update"])
+def test_ambiguous_update_cannot_retry_on_excluded_author(tmp_path, acp_log, monkeypatch, flag):
+    monkeypatch.setattr("openhands.sdk.agent.acp_agent.time.sleep", lambda _: None)
+    cfg = config(tmp_path, flag, "--transient")
+    cfg.projects["demo"].roles["review"] = cfg.projects["demo"].roles["implement"]
+    store = StateStore(cfg.state_db)
+    store.seed_job("j", "demo", "task", [dict(stage="review", role="review", profile="primary")])
+    with pytest.raises(StageBlocked) as failure:
+        Coordinator(cfg, store, skip_preflight=True).execute_stage(
+            "demo", "j", "review", "review", tmp_path,
+            independent_from=["other-model"], require_independent=True)
+    assert failure.value.code == "ModelIdentityMissing"
+    row = store.stages("j")[0]
+    assert row.status == "blocked" and json.loads(row.models) == ["primary-model", None]
+    assert [e["model"] for e in acp_log() if "prompt" in e] == ["primary-model"]
+
+
+@pytest.mark.parametrize("author", ["primary-model", "openai/primary-model"])
+def test_candidate_selection_skips_same_author_with_or_without_provider_prefix(tmp_path, acp_log, author):
+    cfg = config(tmp_path)
+    cfg.projects["demo"].roles["review"] = cfg.projects["demo"].roles["implement"]
+    store = StateStore(cfg.state_db)
+    store.seed_job("j", "demo", "task", [dict(stage="review", role="review", profile="primary")])
+    row = Coordinator(cfg, store, skip_preflight=True).execute_stage(
+        "demo", "j", "review", "review", tmp_path, independent_from=[author], require_independent=True)
+    assert row.status == "completed" and row.profile == "fallback"
+    assert [e["model"] for e in acp_log() if "prompt" in e] == ["fallback-model"]

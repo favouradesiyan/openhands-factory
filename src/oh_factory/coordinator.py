@@ -189,8 +189,10 @@ class Coordinator:
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None):
+        # Reconciliation may fail before ownership is established (including a
+        # database lock timeout); such failures must never write terminal state.
+        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
         try:
-            self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease)
         except Exception as exc:
@@ -245,7 +247,7 @@ class Coordinator:
         for name in chain:
             profile = self.config.profiles[name]
             model = requested[1] if name == assignment.profile else profile.model
-            if require_independent and conflicts(model, forbidden, api=isinstance(profile, ApiProfile)):
+            if require_independent and conflicts(model, forbidden, api=True):
                 last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
                 self.store.fallback(job_id, stage, name, str(last_error))
                 continue

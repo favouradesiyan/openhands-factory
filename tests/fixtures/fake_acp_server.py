@@ -98,6 +98,8 @@ def main():
             if "--accepted-alias" not in sys.argv:
                 model = params.get("modelId") or params.get("value") or model
             options = [] if "--missing-model" in sys.argv else model_options(model)
+            if "--duplicate-selection" in sys.argv and selections > 1:
+                options += model_options("other-model")
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": options}})
             if "--post-selection-model-update" in sys.argv and selections > 1:
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
@@ -109,6 +111,14 @@ def main():
             )
             log({"prompt": text, "model": model})
             prompts += 1
+            if any(flag in sys.argv for flag in ("--undiscriminated-update", "--duplicate-model-update")):
+                old_model, model = model, "other-model"
+                update = {"configOptions": model_options(model)}
+                if "--duplicate-model-update" in sys.argv:
+                    update = {"sessionUpdate": "config_option_update",
+                              "configOptions": model_options(old_model) + model_options(model)}
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "sessionId": params["sessionId"], "update": update}})
             if any(flag in sys.argv for flag in ("--changed-model-update", "--unknown-model-update", "--removed-model-update", "--blank-model-update")):
                 model = "other-model" if "--changed-model-update" in sys.argv else ""
                 if "--blank-model-update" in sys.argv:

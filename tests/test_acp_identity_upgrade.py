@@ -186,6 +186,9 @@ def test_oldest_schema_open_changes_no_existing_values_or_run_history(tmp_path):
     store = StateStore(path)
     store.reconcile_model_identity("j")
     assert store.contributing_models("j", "implement") == [None]
+    assert store.stages("j")[0].configured_model == "primary-model"
+    store.seed_job("new", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
+    assert store.db.execute("SELECT legacy_requested_model FROM stages WHERE job_id='new'").fetchone()[0] == 0
 
 
 def test_proven_api_auth_rejection_does_not_add_unknown_author(tmp_path, monkeypatch):
@@ -240,3 +243,59 @@ def test_future_review_discard_cannot_contaminate_an_earlier_baseline(tmp_path):
     store.reconcile_model_identity("j")
     assert store.contributing_models("j", "diff_reviewer") == ["third"]
     assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["first"]
+
+
+def test_lock_timeout_before_ownership_does_not_write_terminal_state(tmp_path, monkeypatch):
+    import sqlite3
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    assert store.claim("j", "live-owner", 60)
+    tables = ("stages", "runs", "attempts", "stage_events", "leases")
+    before = {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
+    store.db.execute("PRAGMA busy_timeout=1")
+    monkeypatch.setattr(store, "block_run", lambda *args, **kwargs: pytest.fail("unowned terminal write"))
+    with sqlite3.connect(cfg.state_db) as owner:
+        owner.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Coordinator(cfg, store, skip_preflight=True).execute_stage("demo", "j", "implement", "task", tmp_path)
+    assert before == {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
+
+
+@pytest.mark.parametrize("code,model", [("ACPAuthRequired", None), ("ModelMismatch", "fake-default")])
+def test_parent_acp_pre_prompt_receipt_keeps_empty_contribution(tmp_path, code, model):
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    # Receipt shape produced by fbd797 before a prompt, including the mismatch's
+    # reported default model but explicitly empty contribution ledger.
+    store.stage_metadata("j", "implement", {"model": model, "models": [], "contributed": False})
+    store.block("j", "implement", code, "parent failure")
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    history = store.attempt_log("j", "implement")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == []
+    assert store.attempt_log("j", "implement") == history
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "completed" and json.loads(row.models) == ["primary-model"]
+
+
+def test_parent_server_default_is_not_backfilled_as_operator_request(tmp_path):
+    path = tmp_path / "state.db"
+    store = StateStore(path)
+    store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary", model=None)])
+    store.start_attempt("j", "implement")
+    store.stage_metadata("j", "implement", {"model": "fake-default"})
+    store.complete("j", "implement", "output", {"executor": "acp:primary", "requested_model": None,
+                   "usage": {"model": "fake-default", "models": ["fake-default"]}})
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    store.close()
+    StateStore(path).close()
+    store = StateStore(path)
+    store.reconcile_model_identity("j")
+    assert store.stages("j")[0].configured_model is None
+    assert store.contributing_models("j", "implement") == ["fake-default", None]

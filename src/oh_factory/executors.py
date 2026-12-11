@@ -79,6 +79,20 @@ class VerifiedACPAgent(ACPAgent):
         if conflicts(actual, self.forbidden_models, api=True):
             raise StageBlocked("independent review requires a verified different model", "ModelConflict")
 
+    @staticmethod
+    def _reported_model(response):
+        # The SDK helper selects the first model option; duplicate selectors are
+        # ambiguous evidence even when the protocol schema accepts them.
+        options = getattr(response, "config_options", None)
+        if not isinstance(options, list):
+            return None
+        models = [option for option in options
+                  if option.id == "model" or option.category == "model"]
+        if len(models) != 1 or models[0].id != "model":
+            return None
+        actual = extract_session_models(response).current_model_id
+        return actual if isinstance(actual, str) and actual.strip() else None
+
     def _observe_identity_updates(self):
         # Observe raw messages before the ACP router can discard malformed updates.
         if self.turn.get("observing"):
@@ -98,14 +112,21 @@ class VerifiedACPAgent(ACPAgent):
             if isinstance(session_id, str) and session_id != self._session_id:
                 return
             update = params.get("update")
-            if (not isinstance(update, dict)
-                    or update.get("sessionUpdate", update.get("session_update")) != "config_option_update"):
+            if not isinstance(update, dict):
+                return
+            tag = update.get("sessionUpdate", update.get("session_update"))
+            model_fields = {"configOptions", "config_options", "models", "model", "modelId", "model_id",
+                            "currentModelId", "current_model_id"}
+            if tag != "config_option_update" and not model_fields.intersection(update):
                 return
             try:
-                actual = extract_session_models(SessionNotification.model_validate(params).update).current_model_id
+                if (update.get("sessionUpdate") != "config_option_update"
+                        or "session_update" in update or "config_options" in update
+                        or (model_fields - {"configOptions"}).intersection(update)):
+                    raise ValueError("ambiguous model update")
+                actual = self._reported_model(SessionNotification.model_validate(params).update)
             except ValueError:
                 actual = None
-            actual = actual if isinstance(actual, str) and actual.strip() else None
             self.turn["model"] = actual
             if self.turn_started:
                 self.turn.setdefault("models", []).append(actual)
@@ -151,7 +172,7 @@ class VerifiedACPAgent(ACPAgent):
             if isinstance(exc, ValidationError) or (isinstance(exc, RequestError) and exc.code in (-32601, -32602)):
                 raise StageBlocked("ACP server cannot report its selected model", "ModelIdentityMissing") from exc
             raise
-        actual = extract_session_models(response).current_model_id
+        actual = self._reported_model(response)
         self.turn["model"] = actual if isinstance(actual, str) and actual.strip() else None
         self._check_identity(actual)
         if self.turn.get("identity_error"):
