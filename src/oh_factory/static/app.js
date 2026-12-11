@@ -109,8 +109,16 @@ function metadata(parent, entries) {
   }
 }
 
-function renderRuns(root, runs) {
-  el('h2', `${runs.length} runs`, root);
+function archiveNotice(root, run) {
+  if (!run.archived) return;
+  el('p', `Archived · ${run.archive?.reason ?? 'Historical run; original result retained.'}`, root);
+  link(root, 'Resolution / replacement work', run.archive?.resolved_by, `${run.run_key}-resolution`);
+}
+
+function renderRuns(root, runs, archived = false) {
+  runs = runs.filter(run => Boolean(run.archived) === archived);
+  el('h2', `${runs.length} ${archived ? 'archived runs' : 'runs'}`, root);
+  if (!runs.length) el('p', archived ? 'No archived runs.' : 'No runs to display. Previous runs remain in Archived runs.', root);
   const list = el('ul', undefined, root);
   list.className = 'runs';
   for (const run of runs) {
@@ -120,6 +128,7 @@ function renderRuns(root, runs) {
     a.dataset.focus = `${run.run_key}-run`;
     const status = run.current_stage ? `${run.status} · ${run.current_stage}` : run.status;
     el('p', status, row).className = statusClass(run.status);
+    archiveNotice(row, run);
     const navigation = el('div', undefined, row);
     navigation.className = 'navigation';
     source(el('div', undefined, navigation), run);
@@ -190,6 +199,7 @@ function renderStage(parent, stage, runKey) {
 
 function renderRun(root, run) {
   el('h2', `${run.project} / ${run.job_id}`, root);
+  archiveNotice(root, run);
   const stages = items(run.stages);
   const summary = el('div', undefined, root);
   summary.className = 'run-summary';
@@ -350,7 +360,7 @@ async function update() {
       const query = `id=${encodeURIComponent(decodeURIComponent(target.slice(5)))}`;
       renderRun(root, await json(`/api/run?${query}`));
     } else {
-      renderRuns(root, await json('/api/runs'));
+      renderRuns(root, await json('/api/runs'), target === '#history');
     }
     if (current === request && target === location.hash) show(root, target);
   } catch (failure) {
