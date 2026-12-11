@@ -14,10 +14,10 @@ using different families remains the preferred policy when capacity permits.
 | Implementer, repair | `claude-opus` / `claude-opus-5-5` | `codex-sol`, `codex-astra` |
 | Diff reviewer | `claude-opus` / `claude-opus-5-5` | `codex-sol`, `codex-astra` |
 
-The Codex profiles request `gpt-6.1-sol` and `gpt-6-astra`, as reported in the
-operator's local model cache on 2026-12-10. The previously requested `gpt-6.2-*`
-IDs were rejected by ACP and silently replaced by the server default. Cache
-membership is not evidence that a session honored its model selection.
+The example Codex profiles request `gpt-6.1-sol` and `gpt-6-astra`, which were
+verified with the earlier native client. The newer `gpt-6.2-*` IDs require the
+updated native client described below. Cache membership is not evidence that
+a session honored its model selection.
 `ACPAgent.current_model_id` must match the requested ID before the first prompt;
 a missing or substituted ID blocks with `ModelMismatch`.
 
@@ -35,3 +35,16 @@ satisfy independent review.
 
 See [fallback behavior and evidence](fallback-sdk-prerequisites.md) for policy,
 SDK integration, retry ownership, and the remaining live-response evidence gap.
+
+## Native Codex client versions
+
+In the operator installation, ACP adapter 2.2.2 bundles Codex CLI 0.160.1,
+whose registry omits the 6.2 IDs. The trusted native launcher sets `CODEX_PATH`
+in its command argv to the installed CLI 0.175.0. The operator verified ACP model
+selection for `gpt-6.2-sol` and `gpt-6.2-astra` with exact effective IDs and
+zero inference prompts. Subsequent explicit native repair and review handoffs
+used those 6.2 models for inference with effective-model checks. Earlier native
+tests covered `gpt-6.1-sol` and `gpt-6-astra`.
+
+These checks do not establish unattended delivery or automatic fallback acceptance;
+the runtime ownership and desktop pilot gates in `docs/automation.md` still apply.

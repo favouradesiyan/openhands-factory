@@ -712,3 +712,29 @@ def test_requirements_error_preserves_interrupted_unknown_author(delivery):
     assert "diff_reviewer" not in agents.calls
     assert scm.pushes == scm.creates == 0
     store.close()
+
+
+def test_first_targeted_submit_publishes_before_replay(delivery):
+    cfg, store, scm, agents, first_runner = delivery
+    enable(delivery)
+    assert store.delivery("demo:issue-3") is None
+    assert scm.draft is None
+
+    first = first_runner.submit("demo", 3, scm)
+    assert first["status"] == "published"
+    assert scm.creates == scm.pushes == 1
+    identity = (scm.draft.number, scm.draft.url, scm.draft.sha)
+    assert (first["draft_number"], first["draft_url"], first["reviewed_sha"]) == identity
+    calls = list(agents.calls)
+
+    reopened = StateStore(cfg.state_db)
+    try:
+        second_runner = Coordinator(cfg, reopened, agents.factory, skip_preflight=True)
+        second = second_runner.submit("demo", 3, scm)
+        assert second["status"] == "published"
+        assert (second["draft_number"], second["draft_url"], second["reviewed_sha"]) == identity
+        assert (scm.draft.number, scm.draft.url, scm.draft.sha) == identity
+        assert agents.calls == calls
+        assert scm.creates == scm.pushes == 1
+    finally:
+        reopened.close()

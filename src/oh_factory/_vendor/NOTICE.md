@@ -27,3 +27,9 @@ Class names are local containers; method bodies are unchanged. Callers inject
 transport and configuration. No merge actions, automation setup, agent runtimes,
 or upstream credential discovery are imported. Workflow candidates use the
 watchdog's workflow/event/branch grouping with the reviewer's generic selector.
+
+`jira.py` extracts `extract_adf_text`, the ready search request, the timestamp
+parser, and the ADF comment payload from `skills/jira-issue-to-pr/scripts/main.py`
+at the same pin (MIT; see LICENSE). The caller owns transport, pagination,
+durable baseline and processed IDs, dispatch, and write policy. No upstream
+credential discovery, response logging, or dispatch code is included.

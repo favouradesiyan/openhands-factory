@@ -173,6 +173,7 @@ class Project(_Model):
     max_active: int = Field(default=2, ge=1)
     feature: FeaturePolicy = Field(default_factory=FeaturePolicy)
     feedback: FeedbackPolicy = Field(default_factory=FeedbackPolicy)
+    jira_comments: bool = False
 
     roles: dict[str, RoleAssignment]
     stages: list[Stage] = Field(default_factory=lambda: list(DEFAULT_STAGES))
@@ -217,11 +218,76 @@ class Project(_Model):
         return self
 
 
+JIRA_PROJECT = r"^[A-Z][A-Z0-9_]{0,63}$"
+JIRA_ID = r"^[1-9][0-9]{0,19}$"
+ENV_NAME = r"^[A-Za-z_][A-Za-z0-9_]*$"
+JiraID = Annotated[str, Field(pattern=JIRA_ID)]
+
+
+class JiraRoute(_Model):
+    project_key: str = Field(pattern=JIRA_PROJECT)
+    component_id: JiraID | None = None
+    project: str = Field(min_length=1)
+
+
+class JiraSite(_Model):
+    origin: str
+    email_env: str = Field(pattern=ENV_NAME)
+    token_env: str = Field(pattern=ENV_NAME)
+    enabled: bool = False
+    live_acceptance: str = ""
+    reader_account_id: str = Field(min_length=1)
+    comment_author_account_id: str = Field(min_length=1)
+    ready_label: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,100}$")
+    epic_type_id: JiraID
+    story_type_id: JiraID
+    subtask_type_id: JiraID
+    hierarchy: Literal["expression-child-issues"]
+    closing_read: Literal["verified-updated-revision"]
+    acceptance_field: str = Field(pattern=r"^(description|customfield_[1-9][0-9]*)$")
+    dependency_links: dict[JiraID, Literal["inward", "outward"]]
+    routes: list[JiraRoute]
+    max_new_per_run: int = Field(default=5, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def _site(self):
+        message = "Jira origin must be a credential-free HTTPS origin"
+        try:
+            url = urlsplit(self.origin)
+            if (url.scheme != "https" or not url.hostname or url.username is not None
+                    or url.password is not None or url.query or url.fragment or url.path not in ("", "/")
+                    or not re.fullmatch(r"[A-Za-z0-9.-]+", url.hostname)
+                    or any(c.isspace() or ord(c) < 32 for c in self.origin)
+                    or url.port == 0 or "?" in self.origin or "#" in self.origin):
+                raise ValueError
+            self.origin = f"https://{url.hostname}" + (f":{url.port}" if url.port not in (443, None) else "")
+        except ValueError:
+            raise ValueError(message) from None
+        if self.enabled and not self.live_acceptance.strip():
+            raise ValueError("enabled Jira sites require a recorded live_acceptance reference")
+        if len({self.epic_type_id, self.story_type_id, self.subtask_type_id}) != 3:
+            raise ValueError("Jira issue type IDs must be distinct")
+        if self.email_env == self.token_env:
+            raise ValueError("Jira email and token must use distinct variables")
+        if len(self.route_map) != len(self.routes):
+            raise ValueError("duplicate Jira route for project and component")
+        return self
+
+    @property
+    def route_map(self):
+        return {(r.project_key, r.component_id): r.project for r in self.routes}
+
+
 class FactoryConfig(_Model):
     state_db: str = ".oh-factory/state.db"
     max_active: int = Field(default=4, ge=1)
     profiles: dict[str, Profile]
     projects: dict[str, Project]
+    jira: dict[str, JiraSite] = Field(default_factory=dict)
+
+    @property
+    def jira_credential_vars(self):
+        return {name for site in self.jira.values() for name in (site.email_env, site.token_env)}
 
     @model_validator(mode="after")
     def _cross_check(self) -> FactoryConfig:
@@ -244,12 +310,24 @@ class FactoryConfig(_Model):
                         f"profile {assignment.profile!r}"
                     )
                 self.profile_chain(assignment.profile, assignment.fallback)
+        if len({s.origin for s in self.jira.values()}) != len(self.jira):
+            raise ValueError("Jira site names must identify distinct origins")
+        for site in self.jira.values():
+            for project_name in site.route_map.values():
+                if project_name not in self.projects or not self.projects[project_name].scm:
+                    raise ValueError("Jira route must target a configured delivery project")
         publisher_vars = {p.token_env for p in self.projects.values() if p.scm}
         publisher_vars |= {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN"}
+        if publisher_vars & self.jira_credential_vars:
+            raise ValueError("Jira credentials must use dedicated variables")
         for profile in self.profiles.values():
-            key = profile.api_key_env
-            if isinstance(profile, AcpProfile) and profile.auth == "api_key":
-                key = profile.effective_api_key_env
+            keys = {profile.api_key_env}
+            if isinstance(profile, AcpProfile):
+                keys.add(profile.effective_api_key_env)
+            if keys & self.jira_credential_vars:
+                raise ValueError("Jira credential variables cannot be used as agent API keys")
+            key = (profile.effective_api_key_env if isinstance(profile, AcpProfile)
+                   and profile.auth == "api_key" else profile.api_key_env)
             if key and key in publisher_vars:
                 raise ValueError("publisher token variables cannot be used as agent API keys")
         return self

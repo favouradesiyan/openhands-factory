@@ -66,6 +66,10 @@ def main():
             if "--ignore-model" in sys.argv:
                 send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})
                 continue
+            if "--reject-model" in sys.argv:
+                send({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32602, "message": "Unknown fixture model"}})
+                continue
             model = params.get("modelId") or params.get("value") or model
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
         elif method == "session/prompt":

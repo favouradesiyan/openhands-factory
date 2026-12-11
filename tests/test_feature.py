@@ -1,10 +1,14 @@
 """Feature graph and shared delivery admission; no tracker or provider access."""
 
+import fcntl
 import json
 import os
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
+from threading import Event, Lock
 
 import pytest
 
@@ -15,7 +19,7 @@ from oh_factory.coordinator import Coordinator
 from oh_factory.dependencies import dependency_numbers
 from oh_factory.errors import ConfigError, StageBlocked
 from oh_factory.executors import AcpExecutor, StageResult
-from oh_factory.feature import FeatureFactory, identity
+from oh_factory.feature import FeatureFactory, FeatureSpec, identity
 from oh_factory.scm import Draft, Issue
 from oh_factory.state import StateStore
 
@@ -218,6 +222,60 @@ def test_bare_dependencies_resolve_in_source_repo(feature):
     assert c.submit("other", 43)["status"] == "dry-run"
 
 
+@pytest.mark.parametrize("existing_issue", [False, True])
+def test_scm_manifest_combines_explicit_and_body_dependencies(feature, existing_issue):
+    _, _, scm, _, _, factory = feature
+    body = "Depends on: #42"
+    child = {"key": "b", "repo": "owner/repo", "depends_on": ["a"]}
+    if existing_issue:
+        scm.add(43, body)
+        child["issue"] = 43
+    else:
+        child.update(title="Follow-up", body=body)
+    graph = factory.import_spec("scm", spec(
+        {"key": "a", "repo": "owner/repo", "title": "First", "body": "Acceptance criteria"},
+        child,
+    ))
+    assert graph["tasks"]["b"]["deps"] == ["a", "github:owner/repo#42"]
+
+
+def test_reimport_pre_jira_sqlite_feature(feature, tmp_path):
+    cfg, _, scm, agents, _, _ = feature
+    # Freeze f3ab934's stored shape independently of the current models and schema.
+    child = {"key": "a", "repo": "owner/repo", "issue": 42, "title": "", "body": "", "depends_on": []}
+    saved_spec = {"project": "demo", "parent": 1, "title": "", "body": "", "approved": False,
+                  "tasks": [child]}
+    identity = "github:owner/repo#42"
+    graph = {"feature_id": "legacy", "spec": saved_spec, "status": "waiting", "parent": 1,
+             "tasks": {"a": {**child, "deps": [], "status": "waiting", "identity": identity,
+                             "project": "demo", "base": "main", "error_code": "ApprovalRequired"}}}
+    path = tmp_path / "pre-jira.db"
+    db = sqlite3.connect(path)
+    with db:
+        db.execute("CREATE TABLE features (feature_id TEXT PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute("CREATE TABLE feature_members (identity TEXT PRIMARY KEY, "
+                   "feature_id TEXT NOT NULL, task_key TEXT NOT NULL)")
+        db.execute("INSERT INTO features VALUES (?, ?)", ("legacy", json.dumps(graph)))
+        db.execute("INSERT INTO feature_members VALUES (?, ?, ?)", (identity, "legacy", "a"))
+    db.close()
+
+    store = StateStore(path)
+    try:
+        factory = FeatureFactory(Coordinator(cfg, store, agents.factory, scms={"demo": scm}))
+        raw = spec({"key": "a", "repo": "owner/repo", "issue": 42})
+        restored = factory.import_spec("legacy", raw)
+        assert restored["status"] == "waiting"
+        assert restored["tasks"]["a"]["error_code"] == "ApprovalRequired"
+        current_spec = FeatureSpec.model_validate(raw).model_dump()
+        store.save_feature("legacy", {**restored, "spec": current_spec})
+        assert store.feature_member(identity) == ("legacy", "a")
+        with pytest.raises(ConfigError, match="immutable spec"):
+            factory.import_spec("legacy", {**raw, "approved": True})
+        assert not scm.writes and not agents.calls
+    finally:
+        store.close()
+
+
 def test_approval_revocation_blocks_publication(feature):
     cfg, store, scm, agents, c, f = feature
     f.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
@@ -324,6 +382,42 @@ def test_feature_and_expired_capacity_limits(feature):
     with store.db:
         store.db.execute("UPDATE leases SET expires=0 WHERE job_id='a'")
     assert store.claim("b", "other", 60, **options)
+
+
+def _exit_during_planner(workspace):
+    # The first worker exits before reporting its effective model.
+    marker = workspace.parent / "interrupted-planner"
+    if not marker.exists():
+        marker.write_text(str(os.getpid()))
+        os._exit(42)
+
+
+def test_feature_retries_dead_worker_but_preserves_unknown_author(feature):
+    cfg, store, _, agents, _, factory = feature
+    agents.hooks["planner"] = _exit_during_planner
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "issue": 42}))
+
+    interrupted = factory.tick("f")
+    assert interrupted["status"] == "waiting"
+    assert interrupted["tasks"]["a"]["error_code"] == "BrokenProcessPool"
+    job_id = "demo:issue-42"
+    assert store.stages(job_id)[0].status == "running"
+    assert store.delivery(job_id).get("draft_number") is None
+
+    restarted = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
+                            skip_preflight=True, scms=factory.c.scms)
+    try:
+        resumed = FeatureFactory(restarted).tick("f")
+        assert resumed["tasks"]["a"]["status"] == "blocked", resumed
+        saved = store.delivery(job_id)
+        assert saved["error_code"] == "ModelIdentityMissing"
+        planner = store.stages(job_id)[0]
+        assert planner.status == "completed" and planner.attempts == 2
+        assert store.contributing_models(job_id, "planner") == [None, "plan-model"]
+        assert not saved.get("draft_number")
+        assert (Path(saved["workspace"]).parent / "interrupted-planner").exists()
+    finally:
+        restarted.store.close()
 
 
 def test_spawned_workers_run_independently_with_fixture_acp(feature, tmp_path):
@@ -784,3 +878,293 @@ def test_feature_worker_reconciles_unprepared_publication_on_next_tick(feature, 
     assert resumed["tasks"]["a"]["status"] == "published"
     assert store.delivery("demo:issue-42")["status"] == "published"
     assert len(agents.calls) == 4 and scm.pushes == scm.creates == 1
+
+
+def commit_requirements_block(database, feature_id):
+    # An independent writer commits while the worker holds an older graph.
+    writer = StateStore(database)
+    try:
+        graph = writer.feature(feature_id)
+        graph.update(status="blocked", error_code="RequirementsChanged", error="Jira membership changed")
+        writer.save_feature(feature_id, graph)
+    finally:
+        writer.close()
+
+
+def test_drift_during_empty_marker_lookup_blocks_mirror(feature, monkeypatch):
+    cfg, store, scm, agents, _, factory = feature
+    cfg.projects["demo"].feature.tracker_writes = True
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "title": "Child", "body": "Checks"}))
+    find_issue = scm.find_issue
+
+    def find_then_block(marker):
+        found = find_issue(marker)
+        assert found is None
+        # Inject the durable read result directly. A real importer would wait
+        # for the feature lock held by this lookup once serialization is added.
+        with sqlite3.connect(store.path) as writer:
+            writer.execute(
+                "UPDATE features SET data=json_set(data, '$.status', 'blocked',"
+                " '$.error_code', 'RequirementsChanged', '$.error', 'Jira membership changed')"
+                " WHERE feature_id='f'"
+            )
+        return found
+
+    monkeypatch.setattr(scm, "find_issue", find_then_block)
+    result = factory.tick("f")
+    assert scm.writes == 0
+    assert not agents.calls
+    assert result["error_code"] == "RequirementsChanged"
+
+
+@pytest.mark.parametrize("block_owner", ["delivery", "prerequisite"])
+def test_drift_during_publication_intent_save_blocks_push(feature, monkeypatch, block_owner):
+    cfg, store, scm, _, coordinator, factory = feature
+    cfg.projects["demo"].publication = "enabled"
+    target = {"key": "a", "repo": "owner/repo", "issue": 42}
+    if block_owner == "prerequisite":
+        factory.import_spec("prerequisite", spec({"key": "b", "repo": "owner/repo", "issue": 43}))
+        scm.merge(43)
+        target["depends_on"] = ["github:owner/repo#43"]
+    factory.import_spec("delivery", spec(target))
+    save_delivery = store.save_delivery
+    blocked = False
+
+    def save_then_block(job_id, data):
+        nonlocal blocked
+        save_delivery(job_id, data)
+        if not blocked and data.get("publication_intent"):
+            commit_requirements_block(store.path, block_owner)
+            blocked = True
+
+    monkeypatch.setattr(store, "save_delivery", save_then_block)
+    result = coordinator.submit("demo", 42)
+    assert blocked
+    assert scm.pushes == 0
+    assert scm.creates == 0
+    assert result["error_code"] == "RequirementsChanged"
+
+    assert store.delivery("demo:issue-42")["publication_intent"]
+
+
+def test_scheduler_takeover_during_create_reconciles_one_mirror(feature, monkeypatch):
+    cfg, store, scm, agents, _, factory = feature
+    cfg.projects["demo"].feature.tracker_writes = True
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo", "title": "Child", "body": "Checks"}))
+    first_creating, takeover_at_write = Event(), Event()
+    provider_lock = Lock()
+    create, flock = scm.create_issue, fcntl.flock
+
+    def create_issue(title, body):
+        if first_creating.is_set():
+            takeover_at_write.set()
+        else:
+            first_creating.set()
+            assert takeover_at_write.wait(10), "replacement never reached the write boundary"
+        with provider_lock:
+            return create(title, body)
+
+    def observed_flock(fd, operation):
+        # Release the in-flight create when the replacement attempts the guard.
+        if first_creating.is_set() and operation & fcntl.LOCK_EX:
+            takeover_at_write.set()
+        return flock(fd, operation)
+
+    def tick():
+        worker_store = StateStore(store.path)
+        try:
+            coordinator = Coordinator(cfg, worker_store, agents.factory, scms={"demo": scm})
+            return FeatureFactory(coordinator).tick("f")
+        finally:
+            worker_store.close()
+
+    monkeypatch.setattr(scm, "create_issue", create_issue)
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        original = pool.submit(tick)
+        assert first_creating.wait(10)
+        with store.db:
+            assert store.db.execute(
+                "UPDATE leases SET expires=0 WHERE job_id='feature:f:scheduler'"
+            ).rowcount == 1
+        replacement = pool.submit(tick)
+        try:
+            original.result(timeout=15)
+        except StageBlocked as exc:
+            assert exc.code == "LeaseLost"
+        replacement.result(timeout=15)
+
+    assert scm.writes == 1
+    task = store.feature("f")["tasks"]["a"]
+    assert factory.tick("f")["tasks"]["a"]["issue"] == task["issue"]
+    assert task["issue"] in scm.issues
+    assert store.feature_member(task["identity"]) == ("f", "a")
+    assert scm.writes == 1
+    assert not agents.calls
+
+
+def test_first_prerequisite_membership_waits_for_push(feature, monkeypatch):
+    cfg, store, scm, agents, coordinator, factory = feature
+    cfg.projects["demo"].publication = "enabled"
+    ref = coordinator.issue_identity("demo", 43)
+    factory.import_spec("delivery", spec(
+        {"key": "a", "repo": "owner/repo", "issue": 42, "depends_on": [ref]}))
+    scm.merge(43)
+    assert store.feature_member(ref) is None
+
+    pushing, writer_at_boundary = Event(), Event()
+    committed_during_push = []
+    push = scm.push
+    flock = fcntl.flock
+
+    def observe_contention(fd, operation):
+        if pushing.is_set() and operation == fcntl.LOCK_EX:
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                writer_at_boundary.set()
+        return flock(fd, operation)
+
+    def push_with_enrollment(*args):
+        pushing.set()
+        assert writer_at_boundary.wait(10)
+        committed_during_push.append(store.feature_member(ref))
+        return push(*args)
+
+    def enroll():
+        assert pushing.wait(15)
+        writer = StateStore(store.path)
+        try:
+            other = Coordinator(cfg, writer, agents.factory, scms={"demo": scm})
+            graph = FeatureFactory(other).import_spec("late-owner", spec(
+                {"key": "b", "repo": "owner/repo", "issue": 43},
+                {"key": "invalid", "repo": "unmapped/repo", "issue": 1}))
+            assert graph["error_code"] == "RepoMappingMissing"
+        finally:
+            writer_at_boundary.set()
+            writer.close()
+
+    monkeypatch.setattr(fcntl, "flock", observe_contention)
+    monkeypatch.setattr(scm, "push", push_with_enrollment)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        registration = pool.submit(enroll)
+        coordinator.submit("demo", 42)
+        registration.result(timeout=15)
+    assert scm.pushes == 1
+    assert committed_during_push == [None]
+    assert store.feature_member(ref) == ("late-owner", "b")
+
+
+@pytest.fixture
+def unbound_mirror(feature):
+    cfg, store, scm, agents, _, factory = feature
+    cfg.projects["demo"].feature.tracker_writes = True
+    factory.import_spec("f", spec({"key": "a", "repo": "owner/repo",
+                                   "title": "Child", "body": "Acceptance checks"}))
+    return feature
+
+
+def test_confirmed_mirror_rejection_allows_one_fresh_attempt(unbound_mirror, monkeypatch):
+    _, _, scm, _, _, factory = unbound_mirror
+    with monkeypatch.context() as patch:
+        def reject(title, body):
+            raise StageBlocked("create was rejected (422)", "MirrorCreateRejected")
+        patch.setattr(scm, "create_issue", reject)
+        assert factory.tick("f")["error_code"] == "MirrorCreateRejected"
+    resumed = factory.tick("f")
+    assert scm.writes == 1
+    assert resumed["tasks"]["a"]["issue"] in scm.issues
+    factory.tick("f")
+    assert scm.writes == 1
+
+
+@pytest.mark.parametrize("accepted", [False, True], ids=["crash-before-send", "lost-response"])
+def test_restart_with_invisible_mirror_never_reposts(unbound_mirror, monkeypatch, accepted):
+    cfg, store, scm, agents, _, factory = unbound_mirror
+    create = scm.create_issue
+
+    def interrupted(title, body):
+        if accepted:
+            create(title, body)
+            raise StageBlocked("response lost", "MirrorCreateUncertain")
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scm, "create_issue", interrupted)
+        if accepted:
+            factory.tick("f")
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                factory.tick("f")
+
+    reopened = StateStore(store.path)
+    try:
+        resumed = FeatureFactory(Coordinator(cfg, reopened, agents.factory, scms={"demo": scm}))
+        with monkeypatch.context() as patch:
+            patch.setattr(scm, "find_issue", lambda marker: None)
+            waiting = resumed.tick("f")
+            assert scm.writes == int(accepted)
+            assert waiting["error_code"] == "MirrorCreateUncertain"
+        if not accepted:
+            # Trusted operator has independent evidence that the POST never left the host.
+            attempt = waiting["mirror_attempt"]["token"]
+            resumed.reconcile_mirror("f", "a", attempt, confirmed_unsent="incident-123")
+        bound = resumed.tick("f")["tasks"]["a"]
+        assert scm.writes == 1
+        assert reopened.feature_member(bound["identity"]) == ("f", "a")
+        assert bound["issue"] in scm.issues
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize(("boundary", "number", "reason"), [
+    ("push", 1, "ApprovalRequired"),
+    ("draft", 42, "IneligibleIssue"),
+])
+def test_label_revoked_during_publication_guard_wait(feature, monkeypatch, boundary, number, reason):
+    from contextlib import contextmanager
+
+    cfg, store, scm, _, coordinator, factory = feature
+    cfg.projects["demo"].publication = "enabled"
+    factory.import_spec("delivery", spec({"key": "a", "repo": scm.repo, "issue": 42}))
+    identity = coordinator.issue_identity("demo", 42)
+    acquire = store.identity_guard
+    holder_ready, contended = Event(), Event()
+    flock = fcntl.flock
+
+    def holder():
+        with acquire(identity):
+            holder_ready.set()
+            assert contended.wait(5)
+            scm.issues[number] = replace(scm.issues[number], labels=())
+
+    def observe_lock(fd, operation):
+        if holder_ready.is_set() and operation == fcntl.LOCK_EX and not contended.is_set():
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                contended.set()
+        return flock(fd, operation)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        @contextmanager
+        def contend_on_selected_gate(key):
+            expected_pushes = int(boundary == "draft")
+            intent = store.delivery("demo:issue-42") or {}
+            if (intent.get("publication_intent") and key == identity
+                    and scm.pushes == expected_pushes and not holder_ready.is_set()):
+                competing = pool.submit(holder)
+                assert holder_ready.wait(5)
+            else:
+                competing = None
+            with acquire(key):
+                if competing is not None:
+                    competing.result(timeout=5)
+                yield
+
+        monkeypatch.setattr(fcntl, "flock", observe_lock)
+        monkeypatch.setattr(store, "identity_guard", contend_on_selected_gate)
+        result = coordinator.submit("demo", 42)
+    assert contended.is_set() and result["error_code"] == reason
+    assert scm.pushes == int(boundary == "draft")
+    assert scm.creates == scm.updates == 0
