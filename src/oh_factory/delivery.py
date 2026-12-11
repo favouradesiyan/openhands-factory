@@ -415,6 +415,9 @@ class Delivery:
         receipts = data.setdefault("feedback_receipts", {})
         key = data.get("feedback_pending")
         if key and key not in candidates:
+            # Close an interrupted verifier with the lease check; completed evidence stays intact.
+            self.store.retire_run(f"{job_id}:feedback:{key}", "ObsoleteFinding",
+                                  "finding is no longer present", lease=(lease.job_id, lease.owner))
             receipts[key]["status"] = "obsolete"
             data.pop("feedback_pending")
             data.update(status="published", error=None, error_code=None)
@@ -448,7 +451,7 @@ class Delivery:
             + "\n\nLocal checks:\n" + json.dumps(data["checks"])
             + f"\n\nExact commit: {sha}\nFinding:\n" + json.dumps(asdict(finding)),
             workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease)
-        self.store.finish_run(verification_job, "completed")
+        self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
         self._gate(workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         # Verify provider truth again after the agent turn, before invalidating any role inputs.
         draft = self._owned_remote(issue, data, {sha})

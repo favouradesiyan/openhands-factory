@@ -80,6 +80,8 @@ on failure/restart it resets tracked changes and removes nonignored untracked
 files to that saved stage baseline. It never deletes ignored files or nested Git
 repositories. Reset requires a clean tracked baseline without ignored/untracked
 residue; if residue survives cleanup, it blocks and retains the contributor ledger.
+Reset rejects submodules and checks for directories a baseline file would overwrite
+before running Git, so ignored work or nested repositories cannot be removed first.
 Use `preserve` for manual roots containing ignored `.venv` or `.oh-factory` state.
 Only a verified complete reset discards failed attempts' identities while retaining
 the baseline's authors.
@@ -97,6 +99,11 @@ never substitute for response evidence. For API responses the transport prefix
 The configured and effective profile/model, retained contributors and fallback
 reasons appear in stage rows, status and PR/MR disclosure. Historical requested
 IDs are migrated to `configured_model`; they cannot prove independence.
+Upgrades also reconcile older retry events that lost an unknown contributor, including
+baselines captured afterward. Only documented review discards remove that history.
+A rejected API model substitution remains unverified across retries while its work is
+retained. Proven no-turn authentication/setup failures retain an empty contribution
+ledger through cleanup and restart; ambiguous failures still retain an unknown author.
 
 ## Source evidence and untested provider payloads
 

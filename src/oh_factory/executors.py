@@ -149,7 +149,7 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
     )
 
 
-def _metadata(conversation, models=None, contributed=True):
+def _metadata(conversation, models=None, contributed=True, rejected=False):
     agent = getattr(conversation, "agent", None)
     model = getattr(agent, "current_model_id", None)
     contributed = getattr(agent, "turn_started", contributed)
@@ -160,6 +160,8 @@ def _metadata(conversation, models=None, contributed=True):
         # Every successful SDK call records a response latency, including auxiliary calls.
         if metrics is not None and len(metrics.response_latencies) > len(models):
             models = [*models, None]
+        # A credential rejection before any response proves the provider never started a turn.
+        contributed = contributed and not (rejected and not models)
         model = models[-1] if models else None
         if not models and contributed:
             models = [None]
@@ -189,7 +191,8 @@ def _drive(conversation, prompt, on_conversation, label, persist, *, models=None
     try:
         result = _drive_turn(conversation, prompt, on_conversation, label, persist, before_run)
     except BaseException as exc:
-        exc.stage_metadata = _metadata(conversation, models, contributed)
+        exc.stage_metadata = _metadata(conversation, models, contributed,
+                                       rejected=getattr(exc, "code", None) == "ApiAuthRequired")
         raise
     result.metadata = _metadata(conversation, models, contributed)
     if label.startswith("acp:") and requested and result.metadata["model"] != requested:
@@ -218,6 +221,7 @@ class ApiExecutor:
         self.profile_store_dir = None
         self.identity_error = False
         self.api_fallbacks = []
+        self.conversation = self.outcome = None
 
     def record_response(self, filename, data, usage_id=None, configured_model=None):
         try:
@@ -286,18 +290,22 @@ class ApiExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
-        self.conversation = None
-        with TemporaryDirectory(prefix="oh-factory-api-") as directory, agent_environment(self.env):
-            self.profile_store_dir = directory
-            try:
+        self.conversation = self.outcome = None
+        self.response_models, self.api_fallbacks = [], []
+        self.effective_profile, self.fallback_reason = self.name, None
+        try:
+            with TemporaryDirectory(prefix="oh-factory-api-") as directory, agent_environment(self.env):
+                self.profile_store_dir = directory
                 return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
-            except BaseException as exc:
-                if not hasattr(exc, "stage_metadata"):
-                    exc.stage_metadata = _metadata(self.conversation, self.response_models,
-                                                   contributed=self.conversation is not None)
-                    exc.stage_metadata.update(profile=self.effective_profile,
-                        fallback_reason=self.fallback_reason, fallbacks=self.api_fallbacks)
-                raise
+        except BaseException as exc:
+            if not hasattr(exc, "stage_metadata"):
+                # Setup, cleanup or exit failures keep the attempt's established evidence; before
+                # a conversation exists no provider turn can have happened.
+                exc.stage_metadata = self.outcome or {
+                    **_metadata(self.conversation, self.response_models, contributed=self.conversation is not None),
+                    "profile": self.effective_profile, "fallback_reason": self.fallback_reason,
+                    "fallbacks": self.api_fallbacks}
+            raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
@@ -317,6 +325,7 @@ class ApiExecutor:
                             _persist(persistence_dir), models=self.response_models)
             result.metadata.update(profile=self.effective_profile, fallback_reason=self.fallback_reason,
                                    fallbacks=self.api_fallbacks)
+            self.outcome = result.metadata
             if self.identity_error and self.independent_models:
                 error = StageBlocked("API responses lack verified independent model identity", "ModelMismatch")
                 error.stage_metadata = result.metadata
@@ -326,7 +335,10 @@ class ApiExecutor:
             metadata = getattr(exc, "stage_metadata", {})
             metadata.update(profile=self.effective_profile, fallback_reason=self.fallback_reason,
                             fallbacks=self.api_fallbacks)
-            exc.stage_metadata = metadata
+            if self.identity_error and self.independent_models:
+                # The failed identity check stays with the retained review work, whatever a retry reports.
+                metadata["models"] = list(dict.fromkeys([*metadata.get("models", []), None]))
+            exc.stage_metadata = self.outcome = metadata
             raise
         finally:
             conversation.close()
@@ -338,6 +350,7 @@ class AcpExecutor:
         self.env = os.environ if env is None else env
         self.independent_models = set()
         self.on_metadata = None
+        self.conversation = self.outcome = None
 
     def build_agent(self, model: str | None) -> ACPAgent:
         p = self.profile
@@ -371,15 +384,15 @@ class AcpExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
-        self.conversation = None
-        with agent_environment(self.env):
-            try:
+        self.conversation = self.outcome = None
+        try:
+            with agent_environment(self.env):
                 return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
-            except BaseException as exc:
-                if not hasattr(exc, "stage_metadata"):
-                    exc.stage_metadata = _metadata(self.conversation,
-                                                   contributed=self.conversation is not None)
-                raise
+        except BaseException as exc:
+            if not hasattr(exc, "stage_metadata"):
+                exc.stage_metadata = self.outcome or _metadata(self.conversation,
+                                                               contributed=self.conversation is not None)
+            raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
@@ -390,11 +403,17 @@ class AcpExecutor:
                 agent=agent, workspace=str(workspace), secrets=self.secrets() or None,
                 persistence_dir=_persist(persistence_dir),
             )
-            return _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
-                          _persist(persistence_dir), requested=model or self.profile.model,
-                          forbidden=self.independent_models)
+            result = _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
+                            _persist(persistence_dir), requested=model or self.profile.model,
+                            forbidden=self.independent_models)
+            self.outcome = result.metadata
+            return result
         except Exception as exc:
-            raise _classify(exc, f"acp:{self.name}") from exc
+            classified = _classify(exc, f"acp:{self.name}")
+            if hasattr(exc, "stage_metadata") and not hasattr(classified, "stage_metadata"):
+                classified.stage_metadata = exc.stage_metadata
+            self.outcome = getattr(classified, "stage_metadata", self.outcome)
+            raise classified from exc
         finally:
             # Closing the conversation also unregisters its atexit hook.
             try:

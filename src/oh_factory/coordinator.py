@@ -184,13 +184,12 @@ class Coordinator:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease)
         except Exception as exc:
-            if lease:
-                lease.check()
             code = getattr(exc, "code", type(exc).__name__)
             error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
-            self.store.block(job_id, stage, code, error,
-                             no_retained_work=getattr(exc, "no_retained_work", False))
-            self.store.finish_run(job_id, "blocked", code, error)
+            # The lease check shares a transaction with the stage and run terminal writes.
+            self.store.block_run(job_id, stage, code, error,
+                                 no_retained_work=getattr(exc, "no_retained_work", False),
+                                 lease=(lease.job_id, lease.owner) if lease else None)
             raise
 
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
@@ -249,6 +248,7 @@ class Coordinator:
                 if lease:
                     lease.check()
                 executor = None
+                entered = False
                 try:
                     if not self.skip_preflight:
                         check_profile(name, profile, self.env)
@@ -273,8 +273,10 @@ class Coordinator:
                            "Partial working-tree changes are preserved. Inspect and continue the existing work.")
                         if handoff else "")
                     with agent_environment(self.agent_env):
+                        entered = True
                         result = executor.run_stage(attempt_prompt, workspace, model,
                             lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir)
+                    entered = False
                     if lease:
                         lease.check()
                     self._record_metadata(job_id, stage, name, result.metadata)
@@ -298,6 +300,10 @@ class Coordinator:
                         self._record_metadata(job_id, stage, name, exc.stage_metadata)
                         if exc.stage_metadata.get("contributed") is False:
                             no_retained_work = True
+                    elif entered:
+                        # An entered executor without evidence may have changed the tree: checkpoint
+                        # the unknown author before any retry or fallback can replace this attempt.
+                        self.store.stage_metadata(job_id, stage, {"model": None})
                     exc.no_retained_work = no_retained_work
                     if not isinstance(exc, Exception):
                         raise
@@ -358,6 +364,7 @@ class Coordinator:
             if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
                 raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
             sha = git(workspace, "rev-parse", "HEAD", env=self.agent_env)
+            self._reset_hazard(workspace, sha)
             with self.store.db:
                 current = next(r for r in self.store.stages(job_id) if r.stage == stage)
                 models = current.models or ("[null]" if current.attempts else "[]")
@@ -370,6 +377,7 @@ class Coordinator:
                     and None not in json.loads(row["models"])):
                 raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
                                    "ModelIdentityMissing")
+            self._reset_hazard(workspace, row[0])
             git(workspace, "reset", "--hard", row[0], env=self.agent_env)
             git(workspace, "clean", "-fd", env=self.agent_env)
             if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=self.agent_env):
@@ -380,6 +388,36 @@ class Coordinator:
                                       (row[1], job_id, stage))
             return True
         return False
+
+    def _reset_hazard(self, workspace, sha):
+        """Block before a hard reset could delete work that it cannot verify.
+
+        Submodules and nested repositories hold state outside the parent's status, and a checkout
+        replaces a directory (with its ignored files) when a baseline file occupies that path.
+        """
+        from .scm import git
+        listing = lambda *args: [e for e in git(workspace, *args, env=self.agent_env).split("\0") if e]
+        tree, index = listing("ls-tree", "-r", "-z", sha), listing("ls-files", "-s", "-z")
+        if any(entry.startswith("160000 ") for entry in tree + index):
+            raise StageBlocked("reset policy does not support submodules; contributors retained", "DirtyWorkspace")
+        tracked = {entry.split("\t", 1)[1] for entry in index}
+        checked = set()
+        for entry in tree:
+            path = Path(entry.split("\t", 1)[1])
+            target = workspace / path
+            unsafe = target.is_dir() and not target.is_symlink()
+            for parent in path.parents:
+                if parent in checked or str(parent) == ".":
+                    continue
+                checked.add(parent)
+                ancestor = workspace / parent
+                if ancestor.is_dir() and not ancestor.is_symlink():
+                    unsafe = unsafe or (ancestor / ".git").exists()
+                elif ancestor.exists() or ancestor.is_symlink():
+                    unsafe = unsafe or str(parent) not in tracked
+            if unsafe:
+                raise StageBlocked(f"reset would replace unverified work at {path}; contributors retained",
+                                   "DirtyWorkspace")
 
     def tick(self, project_name, scm=None):
         from .delivery import Delivery

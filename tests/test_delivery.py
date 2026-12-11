@@ -692,7 +692,8 @@ def test_requirements_error_preserves_interrupted_unknown_author(delivery):
 
     with pytest.raises(KeyboardInterrupt):
         Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
-    assert store.contributing_models("demo:issue-3", "implementer") == []
+    # The entered executor gave no evidence, so the unknown author is checkpointed immediately.
+    assert store.contributing_models("demo:issue-3", "implementer") == [None]
     store.close()
     store = StateStore(cfg.state_db)
     coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
