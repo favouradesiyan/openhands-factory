@@ -828,6 +828,8 @@ class Delivery:
                     independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
                 )
             except Exception as exc:
+                if isinstance(exc, StateReconciliationError):
+                    raise
                 if policy:
                     current = next(r for r in self.store.stages(job_id) if r.stage == stage)
                     if (getattr(exc, "dispatch_no_contribution", False)

@@ -479,3 +479,27 @@ def test_legacy_clean_retry_receipt_cannot_authorize_dispatch(initial, saved_int
     resumed = submit(reopen(initial))
     assert resumed['error_code'] == 'WorkspaceDrainRequired'
     assert d[3].calls == before
+
+
+def test_initial_dispatch_reconciliation_error_has_no_terminal_writes(initial, monkeypatch):
+    from oh_factory.errors import StateReconciliationError
+    d = initial[0]
+    store = d[1]
+    original = store.reconcile_model_identity
+    snapshots = {}
+    tables = ('runs', 'deliveries', 'stages', 'attempts', 'stage_events')
+    calls = 0
+    def reconcile(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            snapshots.update({name: [tuple(r) for r in store.db.execute(f'SELECT * FROM {name}')]
+                              for name in tables})
+            raise StateReconciliationError('fixture database busy before adoption')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'reconcile_model_identity', reconcile)
+    with pytest.raises(StateReconciliationError):
+        submit(d)
+    assert calls == 2 and not d[3].calls
+    assert snapshots == {name: [tuple(r) for r in store.db.execute(f'SELECT * FROM {name}')]
+                         for name in tables}
