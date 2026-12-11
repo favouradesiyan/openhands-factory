@@ -324,6 +324,10 @@ def _remote_turn(connection, host, key, profile_name, profile, env, prompt, mode
             workspace = RemoteWorkspace(host=host, api_key=key, working_dir=SCRATCH)
             executor = (ApiExecutor if profile.kind == "api" else AcpExecutor)(profile_name, profile, env=env)
             agent = executor.build_agent(model)
+            if isinstance(executor, ApiExecutor):
+                # Local telemetry callbacks do not survive remote agent serialization.
+                for llm in agent.get_all_llms():
+                    llm.log_completions_to_file = False
             completion = _CompletionModel(agent.llm) if isinstance(executor, ApiExecutor) else None
             conversation = Conversation(agent=agent, workspace=workspace, visualizer=None,
                                         callbacks=[completion.observe] if completion else None,
@@ -342,6 +346,9 @@ def _remote_turn(connection, host, key, profile_name, profile, env, prompt, mode
                     proof = {"model": observed, "source": "acp-live",
                              "conversation_id": result.conversation_id} if observed else None
                 result.metadata["model_proof"] = proof
+                if proof:
+                    # The read-only discovery artifact is this response's submitted claim.
+                    result.metadata.update(model=proof["model"], models=[proof["model"]])
                 if len(result.output) > 65536:
                     raise StageBlocked("discovery output exceeds limit", "InvalidFinding")
                 connection.send(("result", result))
