@@ -658,13 +658,13 @@ def test_reacquisition_needs_a_matching_hunter_result(autofix, renewed, retained
     sandbox.candidates = []
 
     def interrupt_renewal(role):
-        if role == "hunter" and sandbox.calls.count("hunter") == 3:
+        if role == "hunter" and sandbox.calls.count("hunter") == 2:
             raise RuntimeError("targeted result was never returned")
 
     sandbox.hook = staticmethod(interrupt_renewal)
     with pytest.raises(RuntimeError, match="targeted result"):
         f.discover()
-    unrelated = f.store.autofix_scan("demo")["hunter_proof"]
+    unrelated = original["hunter_proof"]
     assert f.store.autofix_scan("demo")["candidates"] == []
     if retained:
         finding = f.store.finding(fingerprint)
@@ -678,7 +678,7 @@ def test_reacquisition_needs_a_matching_hunter_result(autofix, renewed, retained
 
     def renew_only_in_targeted_turn(role):
         if role == "hunter":
-            sandbox.candidates = [CANDIDATE] if sandbox.calls.count("hunter") == 5 and renewed else []
+            sandbox.candidates = [CANDIDATE] if sandbox.calls.count("hunter") == 3 and renewed else []
 
     sandbox.hook = staticmethod(renew_only_in_targeted_turn)
     autofix = reopen(autofix)
@@ -690,7 +690,7 @@ def test_reacquisition_needs_a_matching_hunter_result(autofix, renewed, retained
     assert attempts[0]["error_code"] == "VerificationInterrupted"
     assert not attempts[0].get("hunter_proof")
     if renewed:
-        assert sandbox.calls.count("hunter") == 5 and sandbox.calls.count("verifier") == 2
+        assert sandbox.calls.count("hunter") == 3 and sandbox.calls.count("verifier") == 2
         assert f._complete(finding) and finding["hunter_proof"] != unrelated
         assert attempts[1]["hunter_proof"] == finding["hunter_proof"]
         assert f.promote(fingerprint)["issue_number"] and scm.writes == 1
@@ -1418,3 +1418,298 @@ def test_retained_completed_pinned_evidence_requires_the_producers_agreement(
     assert row["source_sha"] == draft["base_sha"]
     assert row["evidence"]["stdout"] == "3\n" and "hunter_claim" not in row["evidence"]
     assert f._complete(row) == (producer_actual == "3\n")
+
+
+def erase_current_claims(f, fingerprint, *, producer_changes):
+    """Emulate persisted evidence before claims were bound to producing responses."""
+    row = f.store.finding(fingerprint)
+    row.pop("hunter_claim", None)
+    row["evidence"].pop("hunter_claim", None)
+    producer = f.store.completed_hunters("demo", row["hunter_proof"]["conversation_id"])[0]
+    claims = json.loads(producer["output"])
+    claims[0].update(producer_changes)
+    with f.store.db:
+        f.store.db.execute("UPDATE stages SET output=? WHERE job_id=? AND stage='hunter'",
+                           (json.dumps(claims), producer["job_id"]))
+        f.store.db.execute("UPDATE autofix_findings SET data=? WHERE fingerprint=?",
+                           (json.dumps(row), fingerprint))
+    return row
+
+
+def test_rejected_legacy_claim_cannot_be_invented_from_the_saved_candidate(autofix):
+    f, sandbox, scm, _, _ = autofix
+    finding = discover_one(autofix)
+    erase_current_claims(f, finding["fingerprint"], producer_changes={"actual": "9\n"})
+    assert not f._complete(f.store.finding(finding["fingerprint"]))
+    sandbox.candidates = []
+    f = reopen(autofix)[0]
+    f.discover()
+    row = f.store.finding(finding["fingerprint"])
+    assert not f._complete(row) and not row.get("evidence")
+    assert row["error_code"] == "NotReproduced" and scm.writes == 0
+    with pytest.raises(StageBlocked):
+        f.promote(row["fingerprint"])
+
+
+def test_same_snapshot_legacy_producer_must_name_the_observed_implementation(autofix):
+    f, _, scm, _, _ = autofix
+    finding, number = ready(autofix, discover_one(autofix))
+    old = f.c.submit("demo", number)
+    erase_current_claims(f, finding["fingerprint"], producer_changes={"paths": ["README"]})
+    f = reopen(autofix)[0]
+    assert not f._complete(f.store.finding(finding["fingerprint"]))
+    result = f.c.submit("demo", number)
+    assert result["error_code"] == "VerificationRequired"
+    assert scm.pushes == scm.creates == 1
+    assert f.store.delivery(old["job_id"])["autofix_evidence_id"] == old["autofix_evidence_id"]
+
+
+@pytest.mark.parametrize("write", ["push", "draft"])
+def test_final_admission_read_cannot_outlive_the_publication_owner(autofix, monkeypatch, write):
+    f, _, scm, _, _ = autofix
+    _, number = ready(autofix, discover_one(autofix))
+    head = scm.remote_head
+    reads = 0
+
+    def lose_after_admission(branch):
+        nonlocal reads
+        sha = head(branch)
+        run = f.store.db.execute("SELECT current_stage FROM runs WHERE job_id=?", (f"demo:issue-{number}",)).fetchone()
+        if branch == "main" and run and run[0] == "publication":
+            reads += 1
+            if reads == (1 if write == "push" else 2):
+                with f.store.db:
+                    f.store.db.execute("UPDATE leases SET expires=0 WHERE job_id=?", (f"demo:issue-{number}",))
+        return sha
+
+    monkeypatch.setattr(scm, "remote_head", lose_after_admission)
+    with pytest.raises(StageBlocked) as lost:
+        f.c.submit("demo", number)
+    assert lost.value.code == "LeaseLost"
+    assert scm.pushes == (0 if write == "push" else 1) and scm.creates == 0
+    if write == "push":
+        assert not f.store.delivery(f"demo:issue-{number}").get("publication_intent")
+
+
+def test_targeted_hunter_dispatches_count_toward_retained_allowance(autofix):
+    f, sandbox, scm, _, _ = autofix
+    row = discover_one(autofix)
+    sha = row["source_sha"]
+    first, = row["verification_budgets"][sha]["attempts"]
+    first.update(status="failed", error_code="ModelConflict")
+    row["verification_budgets"][sha]["limit"] = 2
+    row.update(status="rejected", error_code="ModelConflict")
+    row.pop("evidence")
+    row.pop("verification")
+    history = row.setdefault("verification_history", [])
+    for index in range(2):
+        reservation = {**first, "job": f"autofix:demo:old-{index}:verifier",
+                       "error_code": "IsolationUnavailable"}
+        hunter = reservation["job"] + ":hunter"
+        f._seed(hunter, "Retained targeted discovery", "hunter")
+        f.store.start_attempt(hunter, "hunter")
+        f.store.block(hunter, "hunter", "IsolationUnavailable", "sandbox unavailable")
+        history.append(reservation)
+    history.append(dict(history[-1]))  # A duplicate history row is one dispatch.
+    with f.store.db:
+        f.store.db.execute("UPDATE autofix_findings SET data=? WHERE fingerprint=?",
+                           (json.dumps(row), row["fingerprint"]))
+    calls = list(sandbox.calls)
+    f = reopen(autofix)[0]
+    f.discover()
+    after = f.store.finding(row["fingerprint"])
+    budget = after["verification_budgets"][sha]
+    assert budget["retained_charges"] == 2 and not f._can_attempt(after, sha)
+    assert after["verification_history"] == history and scm.writes == 0
+    assert sandbox.calls.count("verifier") == calls.count("verifier")
+
+
+def test_full_pool_yields_a_failed_pinned_draft_to_another_linked_refresh(autofix):
+    from test_autofix import SECOND_CANDIDATE, SECOND_VERIFICATION
+
+    f, sandbox, _, _, base = autofix
+    f.policy.max_outstanding = 3
+    first, number = ready(autofix, discover_one(autofix))
+    sandbox.candidates, sandbox.verification = [SECOND_CANDIDATE], SECOND_VERIFICATION
+    f.discover()
+    second, _ = ready(autofix, f.store.findings("demo")[1])
+    f.c.submit("demo", number)
+    legacy_proof(f, first["fingerprint"])
+    f.policy.max_outstanding = 2
+    advance_fixture_base(base)
+
+    def unavailable(role):
+        if role == "hunter":
+            raise StageBlocked("only saved-base hunter is unavailable", "IsolationUnavailable")
+
+    sandbox.hook = staticmethod(unavailable)
+    assert f.discover()["pinned"]["fingerprint"] == first["fingerprint"]
+    f = reopen(autofix)[0]
+    scan = f.discover()
+    assert not scan["pinned"] and scan["max_new"] == 0
+    assert scan["refresh"] == [second["fingerprint"]]
+    updated = f.store.finding(second["fingerprint"])
+    assert f._complete(updated) and updated["source_sha"] == git(base, "rev-parse", "HEAD")
+
+
+def test_reserved_verifier_can_resume_without_calling_a_general_hunter(autofix):
+    f, sandbox, _, _, _ = autofix
+    f.policy.max_verifications = f.policy.max_outstanding = 1
+
+    def disconnect(role):
+        if role == "verifier":
+            raise EOFError("verifier disconnected")
+
+    sandbox.hook = staticmethod(disconnect)
+    with pytest.raises(EOFError):
+        f.discover()
+    row, = f.store.findings("demo")
+    hunters = sandbox.calls.count("hunter")
+
+    def unavailable(role):
+        if role == "hunter":
+            raise StageBlocked("general hunter is down", "IsolationUnavailable")
+
+    sandbox.hook = staticmethod(unavailable)
+    f = reopen(autofix)[0]
+    f.discover()  # Settle the interrupted scan without another model dispatch.
+    scan = f.discover()
+    assert scan["status"] == "completed" and scan["saved_retries"] == [row["fingerprint"]]
+    assert f._complete(f.store.finding(row["fingerprint"]))
+    assert sandbox.calls.count("hunter") == hunters
+
+
+def test_failed_checkout_install_refreshes_its_existing_slot_after_another_base_change(autofix, monkeypatch):
+    from pathlib import Path
+
+    f, _, scm, _, base = autofix
+    _, blocked = reviewed_auth_failure(autofix, monkeypatch)
+    checkout = Path(blocked["workspace"])
+    advance_fixture_base(base)
+    f.discover()
+    rename = Path.rename
+
+    def temporary_failure(source, target):
+        if source.name.startswith(checkout.name + "-checkout-") and target == checkout:
+            raise OSError("temporary directory rename failure")
+        return rename(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", temporary_failure)
+        failed = f.c.tick("demo")
+    assert failed["error_code"] == "OSError" and failed["checkout_install"]
+    intermediate = failed["checkout_install"]["sha"]
+    (base / "README").write_text("upstream advanced again while installation was interrupted\n")
+    git(base, "commit", "-am", "docs: advance interrupted fixture")
+    f = reopen(autofix)[0]
+    scan = f.discover()
+    assert scan["attempts"] == 1 and scan["max_new"] == 0
+    result = f.c.tick("demo")
+    assert result["status"] == "published" and result["base_sha"] == git(base, "rev-parse", "HEAD")
+    assert result["base_sha"] != intermediate and scm.pushes == scm.creates == 1
+    assert not result.get("checkout_install")
+    assert all(Path(path).is_dir() for path in result["previous_checkouts"])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_upgrade_recognizes_an_installed_replacement_without_erasing_local_work(autofix, monkeypatch, changed):
+    from pathlib import Path
+
+    f, _, scm, _, base = autofix
+    _, blocked = reviewed_auth_failure(autofix, monkeypatch)
+    checkout = Path(blocked["workspace"])
+    advance_fixture_base(base)
+    f.discover()
+    rename = Path.rename
+
+    def stop_after_install(source, target):
+        result = rename(source, target)
+        if target == checkout:
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", stop_after_install)
+        with pytest.raises(KeyboardInterrupt):
+            f.c.tick("demo")
+    old = f.store.delivery(blocked["job_id"])
+    assert not old.get("base_sha") and old["restart_checkout_sha"] != git(checkout, "rev-parse", "HEAD")
+    old.pop("checkout_install")  # Old releases persisted only the pre-install transition.
+    f.store.save_delivery(blocked["job_id"], old)
+    note = checkout / "important-local-notes"
+    if changed:
+        note.write_text("Retain this work; it cannot be attributed to the saved replacement.\n")
+    head = git(checkout, "rev-parse", "HEAD")
+    f = reopen(autofix)[0]
+    if changed:
+        with pytest.raises(StageBlocked) as dirty:
+            f.c.submit("demo", int(blocked["issue"].rsplit("/", 1)[-1]))
+        assert dirty.value.code == "DirtyWorkspace" and note.read_text().startswith("Retain")
+        assert git(checkout, "rev-parse", "HEAD") == head and scm.pushes == scm.creates == 0
+    else:
+        result = f.c.tick("demo")
+        assert result["status"] == "published" and result["base_sha"] == git(base, "rev-parse", "HEAD")
+        assert scm.pushes == scm.creates == 1
+
+
+def test_legacy_oserror_repair_resumes_from_its_existing_receipt(autofix, monkeypatch):
+    f, sandbox, scm, _, _ = autofix
+    _, number = ready(autofix, discover_one(autofix))
+    original = f.c.submit("demo", number)
+    receipt = bot_receipt(f, scm, "pre-upgrade-worker-loss")
+    scm.findings = [receipt]
+    start = f.store.start_repair
+
+    def interrupted(*args):
+        start(*args)
+        raise OSError("old worker disappeared after reservation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f.store, "start_repair", interrupted)
+        blocked = f.c.tick("demo")
+    assert blocked["error_code"] == "OSError"
+    blocked.pop("interrupted_error")
+    blocked.pop("job_id")
+    f.store.save_delivery(original["job_id"], blocked)
+    sandbox.implementation = 'def add(left, right):\n    """Add the two inputs."""\n    return left + right\n'
+    f = reopen(autofix)[0]
+    result = f.c.tick("demo")
+    assert result["status"] == "published" and result["draft_number"] == original["draft_number"]
+    repair, = result["repairs"]
+    assert repair["receipt"] == receipt.key and repair["attempt"] == repair["resume_attempts"] == 1
+    assert scm.pushes == 2 and scm.creates == 1
+
+
+def test_unlinked_retained_claim_must_belong_to_the_same_export(autofix):
+    f, _, scm, _, _ = autofix
+    original = discover_one(autofix)
+    row = erase_current_claims(f, original["fingerprint"], producer_changes={})
+    producer = f.store.completed_hunters("demo", row["hunter_proof"]["conversation_id"])[0]
+    with f.store.db:
+        f.store.db.execute("UPDATE stages SET input_sha='different-export' WHERE job_id=? AND stage='hunter'",
+                           (producer["job_id"],))
+    f = reopen(autofix)[0]
+    assert not f._complete(f.store.finding(row["fingerprint"]))
+    with pytest.raises(StageBlocked) as rejected:
+        f.promote(row["fingerprint"])
+    assert rejected.value.code == "VerificationRequired" and scm.writes == 0
+
+
+
+@pytest.mark.parametrize("response", [json.dumps([{**CANDIDATE, "actual": "9\n"}]), "invalid JSON"])
+def test_previously_persisted_synthetic_claim_is_not_a_producing_response(autofix, response):
+    f, sandbox, scm, _, _ = autofix
+    original = discover_one(autofix)
+    row = f.store.finding(original["fingerprint"])
+    producer = f.store.completed_hunters("demo", row["hunter_proof"]["conversation_id"])[0]
+    with f.store.db:
+        f.store.db.execute("UPDATE stages SET output=? WHERE job_id=? AND stage='hunter'",
+                           (response, producer["job_id"]))
+    # Earlier code could have persisted this synthetic candidate with that response's identity.
+    assert row["hunter_claim"]["candidate"]["actual"] == "3\n"
+    sandbox.candidates = []
+    f = reopen(autofix)[0]
+    assert not f._complete(f.store.finding(row["fingerprint"]))
+    f.discover()
+    after = f.store.finding(row["fingerprint"])
+    assert not f._complete(after) and after["error_code"] == "NotReproduced" and scm.writes == 0

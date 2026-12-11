@@ -252,7 +252,7 @@ class AutofixFactory:
         candidate = dict(finding["candidate"])
         scope = finding["allowed_paths"]
         hunter = finding.get("hunter_proof")
-        claim = finding.get("hunter_claim", {"candidate": candidate.copy(), "source_sha": finding["source_sha"]})
+        claim = finding.get("hunter_claim") or self._retained_hunter_claim(finding, hunter)
         if isinstance(item, dict):
             try:
                 submitted = Candidate.model_validate(item).model_dump()
@@ -302,11 +302,12 @@ class AutofixFactory:
             job = record["job"]
             if record["source_sha"] != sha or job in jobs:
                 continue
-            sequence = self.store.job_sequence(job)
-            # Without an ordering anchor, conservatively count retained dispatches on this SHA.
-            if sequence and (not anchor or sequence > anchor):
-                if any(stage.attempts for stage in self.store.stages(job)):
-                    charged.add(job)
+            # A reservation can dispatch its targeted hunter without reaching the verifier.
+            for dispatched in (job, job + ":hunter"):
+                sequence = self.store.job_sequence(dispatched)
+                if sequence and (not anchor or sequence > anchor):
+                    if any(stage.attempts for stage in self.store.stages(dispatched)):
+                        charged.add(job)
         return len(charged)
 
     def _recover_verifications(self, lease):
@@ -458,7 +459,7 @@ class AutofixFactory:
                         outstanding, refresh = self._outstanding(self.scm.remote_head(self.p.base_branch), lease,
                                                                  pinned=pinned)
                         available = max(0, self.policy.max_outstanding - outstanding)
-                        if scan.get("yield_pinned") and available:
+                        if scan.get("yield_pinned") and (available or refresh):
                             pinned = {}
                         scan["max_new"] = 0 if pinned else available
                         scan["refresh"] = ([pinned["fingerprint"]] if pinned
@@ -476,7 +477,8 @@ class AutofixFactory:
                     if "saved_retries" not in scan:
                         scan["saved_retries"] = self._saved_retries(scan)
                         self.store.save_scan(self.name, scan, reservation)
-                    if scan.get("refresh") and scan["candidates"] is None:
+                    if (scan.get("refresh") or scan.get("saved_retries")) and scan["candidates"] is None:
+                        # Reserved work already owns this scan's capacity and its producing input.
                         scan["candidates"] = []
                     if scan["candidates"] is None:
                         job = f"autofix:{self.name}:{scan['id']}:hunter"
@@ -590,8 +592,11 @@ class AutofixFactory:
         provenance = retry_input or (finding if saved_work else scan)
         hunter = provenance.get("hunter_proof")
         claim = (provenance.get("hunter_claim") or
-                 {"candidate": candidate, "source_sha": finding["source_sha"] if saved_work else sha})
-        if hunter and not model_proof({"model_proof": hunter}, hunter.get("conversation_id")):
+                 (self._retained_hunter_claim(finding, hunter) if saved_work else
+                  {"candidate": candidate, "source_sha": sha}))
+        current_input = {**finding, "source_sha": sha, "source_hash": scan["source_hash"]}
+        if hunter and (not claim or not model_proof({"model_proof": hunter}, hunter.get("conversation_id"))
+                       or not self._claim_recorded(current_input, hunter, claim)):
             hunter = None
         attempt = {"job": job, "source_sha": sha, "input_hash": scan["source_hash"],
                    "phase": "verifier", "status": "reserved", "profile": assignment.profile,
@@ -944,6 +949,7 @@ class AutofixFactory:
         replays = evidence.get("replays", {})
         if (finding["status"] != "verified" or not hunter or not verifier
                 or hunter != finding.get("hunter_proof")
+                or (claim and not self._claim_recorded(finding, hunter, claim))
                 or (claim and (claim != finding.get("hunter_claim")
                                or submitted["expected"] != candidate["expected"]
                                or (claim["source_sha"] != finding["source_sha"] and not finding.get("issue_number"))
@@ -968,26 +974,54 @@ class AutofixFactory:
                 or (len(set(scripts.values())) > 1 and (
                     not replays["hunter"]["identity"]["supported"]
                     or any(replays[role]["identity"] != replays["hunter"]["identity"] for role in scripts)))
-                or (not claim and not self._retained_hunter_matches(finding, hunter))):
+                or (not claim and not self._retained_hunter_claim(finding, hunter))):
             detail = self._budget(finding, finding["source_sha"]).get("recovery_error")
             raise StageBlocked(detail or "finding lacks independent reproduction evidence", "VerificationRequired")
 
-    def _retained_hunter_matches(self, finding, hunter):
+    def _claim_recorded(self, finding, hunter, claim):
+        if claim["source_sha"] != finding["source_sha"] and not finding.get("issue_number"):
+            return False
+        for row in self.store.completed_hunters(self.name, hunter["conversation_id"]):
+            if (not row["input_sha"]
+                    or self._recorded_hunter_proof(row["job_id"], row["conversation_id"]) != hunter
+                    or ((claim["source_sha"] == finding["source_sha"])
+                        != (row["input_sha"] == finding["source_hash"]))):
+                continue
+            try:
+                claims = json.loads(row["output"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(claims, list) and claim["candidate"] in claims:
+                return True
+        return False
+
+    def _retained_hunter_claim(self, finding, hunter):
+        if not hunter:
+            return None
         candidate = finding["candidate"]
         for row in self.store.completed_hunters(self.name, hunter["conversation_id"]):
             if not row["input_sha"] or self._recorded_hunter_proof(row["job_id"], row["conversation_id"]) != hunter:
                 continue
-            stale = finding.get("issue_number") and row["input_sha"] != finding["source_hash"]
-            claims = json.loads(row["output"])
-            if isinstance(claims, list) and any(
-                isinstance(claim, dict)
-                and claim.get("reproducer") == candidate["reproducer"]
-                and claim.get("expected") == candidate["expected"]
-                and (stale or claim.get("actual") == candidate["actual"])
-                for claim in claims
-            ):
-                return True
-        return False
+            stale = row["input_sha"] != finding["source_hash"]
+            if stale and not finding.get("issue_number"):
+                continue
+            try:
+                claims = json.loads(row["output"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(claims, list):
+                for raw in claims:
+                    try:
+                        claim = Candidate.model_validate(raw).model_dump()
+                    except ValidationError:
+                        continue
+                    if (claim["reproducer"] == candidate["reproducer"]
+                            and claim["expected"] == candidate["expected"]
+                            and (stale or (claim["actual"] == candidate["actual"]
+                                 and finding.get("evidence", {}).get("observed_path") in claim["paths"]))):
+                        # A historical claim remains historical; never relabel it as a current submission.
+                        return {"candidate": claim, "source_sha": None if stale else finding["source_sha"]}
+        return None
 
     def _recorded_hunter_proof(self, job, conversation_id):
         log = self.store.attempt_log(job, "hunter")

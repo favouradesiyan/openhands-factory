@@ -76,6 +76,8 @@ class Delivery:
             return True
         if not data.get("autofix_fingerprint") or data.get("draft_url"):
             return False
+        if not data.get("base_sha") and data.get("checkout_install"):
+            return True
         if data.get("error_code") == "SCMAuthRequired":
             finding = self.store.finding(data["autofix_fingerprint"])
             job_id = job_id or (finding or {}).get("delivery_job")
@@ -130,7 +132,7 @@ class Delivery:
                         and finding["source_sha"] == data["base_sha"] and self._finding_changed(data, finding))
         return (code in ("LeaseLost", "SCMAuthRequired", "SCMFailed", "GitFailed", *AUTH_ERRORS)
                 or (data["interrupted_error"] == code if "interrupted_error" in data
-                    else code in ("RuntimeError", "TimeoutError", "ConnectionError")))
+                    else code in ("RuntimeError", "TimeoutError", "ConnectionError", "OSError", "EOFError")))
 
     def can_reacquire(self, issue, data, finding):
         if (not self._eligible(issue) or data.get("autofix_fingerprint") != finding["fingerprint"]
@@ -370,7 +372,35 @@ class Delivery:
                 issue_identity = self.c.issue_identity(self.name, issue.number)
                 finding = self.store.finding_for_issue(issue_identity)
                 evidence_id = finding.get("evidence", {}).get("evidence_id") if finding else None
-                restart = (data is not None and self.can_refresh_finding(data)
+                installed = False
+                if (data and finding and not data.get("base_sha") and data.get("restart_checkout_sha")
+                        and not data.get("checkout_install") and (root / key).exists()):
+                    # Older versions could install the replacement before saving its SHA.
+                    saved_evidence = [finding.get("evidence", {})] + [
+                        item.get("evidence", {}) for item in finding.get("evidence_history", [])]
+                    heads = {item.get("source_sha") for item in saved_evidence
+                             if item.get("evidence_id") == data.get("autofix_evidence_id")}
+                    heads.discard(None)
+                    if (len(heads) == 1 and self._head(root / key) in heads
+                            and self._head(root / key) != data["restart_checkout_sha"]):
+                        if (any(data[k] != value for k, value in identity.items())
+                                or Path(data["workspace"]) != root / key):
+                            raise StageBlocked("checkout identity changed", "SourceMismatch")
+                        self._check_requirements(issue, data)
+                        self._check_restart_checkout(root / key, data["branch"], next(iter(heads)))
+                        data["base_sha"] = next(iter(heads))
+                        data.pop("restart_checkout_sha")
+                        self.store.save_delivery(job_id, data, owner=owner)
+                        installed = True
+                if data and not data.get("base_sha") and data.get("checkout_install"):
+                    if any(data[k] != value for k, value in identity.items()):
+                        raise StageBlocked("checkout identity changed", "SourceMismatch")
+                    self._check_requirements(issue, data)
+                    if Path(data["workspace"]) != root / key:
+                        raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                    self._install_checkout(root / key, data, lease)
+                    installed = True
+                restart = (data is not None and (installed or self.can_refresh_finding(data))
                            and not data.get("checkout_install")
                            and self._finding_changed(data, finding)
                            and all(data[k] == v for k, v in identity.items()))
@@ -694,11 +724,14 @@ class Delivery:
         self._gate(workspace, sha, review, checks, lease)
         self._admit(self.scm.get_issue(issue.number), check_source=not repair, delivery_base=data["base_sha"])
         data["publication_intent"] = {"expected": expected, "sha": sha}
-        self.store.save_delivery(job_id, data)
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        lease.check()
         if remote != sha:
             with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+                lease.check()
                 self.scm.push(workspace, data["branch"], sha, remote)
         with self._publication_guard(issue, data, workspace, sha, review, checks, lease) as fresh:
+            lease.check()
             draft = self.scm.publish(fresh, p.base_branch, data["branch"], sha, body)
         lease.check()
         validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)

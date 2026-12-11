@@ -140,3 +140,31 @@ When the predicate holds, `tick` calls the existing `submit`. Its intake, `_admi
 Run the new credential-free cases against the retained implementation first. After repair run python -m pytest tests/test_autofix.py and python -m pytest from the repository environment. Inspect dispatch counts, exact SHA/hash, attempt evidence, original issue/marker, check and review bindings, and fake-SCM write counts after reopen. Retain coverage for deduplication (including the isolated-identity match), default arguments, GitHub/GitLab access classification, tick resumption of reserved repairs, capacity, lease loss, scope and credential isolation. Review all five criteria and the legacy transitions in one independent plan review and one independent code review. Classify defects by their effect on this checklist.
 
 Primary risks are replenishing retries at a scan boundary or through an equivalent import, treating stale evidence as current after partial publication, and turning legacy polling or a path update into broader approval. The restart, foreign-head and denied-path controls above exercise those boundaries. After validation and code approval, the trusted delivery owner may create a draft PR using a Conventional Commit title such as `fix(autofix): verify both replays and recover interrupted findings`. Stages have no provider or SCM write authority. No release or tag. Live Docker isolation and provider acceptance remain outstanding gates for closing #7. [Child issue](https://github.com/favouradesiyan/openhands-factory/issues/29)
+
+
+## Recovery corrections after the frozen 8c918808 review
+
+Retained hunter identity is usable only with the actual producing response. When an older record
+has no bound claim, look up that response and require its harness, expected output and same-snapshot
+actual output and affected path to match the replay. Never reconstruct a claim from the deduplicated
+candidate. If attribution is missing, reacquire under the existing allowance or stop safely. A
+historical linked claim stays historical rather than acquiring the current snapshot's identity.
+
+Charge a retained reservation once if either its hunter or verifier dispatched, including hunter-only
+failures; duplicate history entries are not extra charges. Resume saved verifier work without first
+asking an unrelated general hunter to discover more work. Alternate a failed saved-base draft with
+other linked refreshes even when every outstanding slot is occupied. These changes keep the current
+allowances and occupied slots; they do not reset the original job's five repair rounds.
+
+Before publication, save intent in an owner-checked transaction and check the lease after the final
+admission read immediately before each SCM write. Reconcile a prepared checkout under the workspace
+lock before restarting against a newer verified base. Recognize older already-installed replacements
+only when their recorded finding evidence identifies the exact base SHA and the expected checkout,
+branch and clean contents agree. Preserve previous directories and fail closed on uncertain local
+work. A retained repair interrupted by OSError or EOFError can resume from its confirmed receipt
+within the existing three-resume bound, without reserving a second repair.
+
+Credential-free recovery tests exercise all these paths, including a full pool, unavailable general
+hunter, same-snapshot path disagreement, lease expiry during final admission, a second upstream change
+after a failed rename, legacy installed checkouts and preservation of dirty local files. Live provider,
+Docker, router and executor handoff acceptance remain outside these fixture results.
