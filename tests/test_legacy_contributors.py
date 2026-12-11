@@ -28,6 +28,7 @@ def test_retry_metadata_preserves_unknown_legacy_contributor(tmp_path, already_u
     path = tmp_path / 'legacy.db'
     legacy_database(path, already_upgraded=already_upgraded)
     store = StateStore(path)
+    store.reconcile_model_identity('j')
     assert store.contributing_models('j', 'implement') == [None]
     store.start_attempt('j', 'implement')
     store.stage_metadata('j', 'implement', {'model': 'new-model'})
@@ -35,6 +36,7 @@ def test_retry_metadata_preserves_unknown_legacy_contributor(tmp_path, already_u
     assert store.stages('j')[0].attempts == 2
     store.close()
     store = StateStore(path)
+    store.reconcile_model_identity('j')
     assert store.contributing_models('j', 'implement') == [None, 'new-model']
     store.close()
 
@@ -132,6 +134,7 @@ def test_upgrade_recognizes_old_discarded_review_receipt(tmp_path, bound):
     path = tmp_path / 'repair.db'
     old_discarded_review(path, bound=bound)
     store = StateStore(path)
+    store.reconcile_model_identity('j')
     assert store.contributing_models('j', 'implementer') == [None]
     assert store.contributing_models('j', 'diff_reviewer') == []
     store.start_attempt('j', 'diff_reviewer')
@@ -149,7 +152,7 @@ def old_discarded_review(path, *, bound=False, change=None):
             'repairs': [{'receipt': 'r'}], 'feedback_receipts': {'r': {'status': 'confirmed'}},
             'checks': {'status': 'passed', 'sha': 'a'*40}}
     with store.db:
-        store.db.execute("UPDATE stages SET attempts=1, model=NULL, models=NULL")
+        store.db.execute("UPDATE stages SET attempts=1, model=NULL, models=NULL, identity_version=0")
         store.db.execute("UPDATE stages SET input_sha=? WHERE stage='diff_reviewer'",
                          ('a'*40 if bound else None,))
         if change:
@@ -179,6 +182,7 @@ def test_upgrade_keeps_ambiguous_review_authorship_unknown(tmp_path, case):
         with sqlite3.connect(path) as db:
             db.execute("UPDATE deliveries SET data='{}'")
     store = StateStore(path)
+    store.reconcile_model_identity('j')
     assert store.contributing_models('j', 'implementer') == [None]
     assert store.contributing_models('j', 'diff_reviewer') == [None]
     store.close()

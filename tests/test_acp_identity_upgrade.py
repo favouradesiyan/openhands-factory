@@ -152,3 +152,150 @@ def test_cached_legacy_review_refuses_approval_even_with_proven_author(tmp_path)
     assert failure.value.code == "ModelIdentityMissing"
     assert store.stages("j")[1].attempts == 1
     assert store.stages("j")[1].output == "saved output"
+
+
+
+def test_unleased_reconciliation_failure_never_changes_live_owner_state(tmp_path):
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    assert store.claim("j", "live-owner", 60)
+    before = {table: list(map(tuple, store.db.execute(f"SELECT * FROM {table}")))
+              for table in ("stages", "runs", "attempts", "stage_events", "leases")}
+    with pytest.raises(StageBlocked) as failure:
+        Coordinator(cfg, store, skip_preflight=True).execute_stage("demo", "j", "implement", "task", tmp_path)
+    assert failure.value.code == "LeaseLost"
+    assert before == {table: list(map(tuple, store.db.execute(f"SELECT * FROM {table}"))) for table in before}
+
+
+def test_oldest_schema_open_changes_no_existing_values_or_run_history(tmp_path):
+    import sqlite3
+    from test_legacy_contributors import legacy_database
+    path = tmp_path / "old.db"
+    legacy_database(path)
+    with sqlite3.connect(path) as db:
+        columns = [r[1] for r in db.execute("PRAGMA table_info(stages)")]
+        before = list(db.execute(f"SELECT {','.join(columns)} FROM stages"))
+        history = {name: list(db.execute(f"SELECT * FROM {name}"))
+                   for name in ("jobs", "runs", "attempts", "stage_events")}
+    StateStore(path).close()
+    with sqlite3.connect(path) as db:
+        assert list(db.execute(f"SELECT {','.join(columns)} FROM stages")) == before
+        assert history == {name: list(db.execute(f"SELECT * FROM {name}")) for name in history}
+    store = StateStore(path)
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == [None]
+    assert store.stages("j")[0].configured_model == "primary-model"
+    store.seed_job("new", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
+    assert store.db.execute("SELECT legacy_requested_model FROM stages WHERE job_id='new'").fetchone()[0] == 0
+
+
+def test_proven_api_auth_rejection_does_not_add_unknown_author(tmp_path, monkeypatch):
+    from litellm.exceptions import AuthenticationError
+    from test_api_fallback import setup, response, ApiConversation
+    cfg, store, coordinator = setup(tmp_path, monkeypatch, lambda **kw: response("first"))
+    with monkeypatch.context() as patch:
+        def reject(self):
+            raise AuthenticationError("fixture rejected", llm_provider="openai", model="first")
+        patch.setattr(ApiConversation, "run", reject)
+        first = coordinator.run_job("demo", "j", "task")[0]
+    assert first.error_code == "ApiAuthRequired" and json.loads(first.models) == []
+    assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    before = store.attempt_log("j", "implement")
+    assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
+    assert store.contributing_models("j", "implement") == ["first"]
+    assert store.attempt_log("j", "implement") == before
+
+
+def test_baseline_proof_uses_only_history_through_capture(tmp_path):
+    store = StateStore(tmp_path / "state.db")
+    seed(store)
+    legacy_attempt(store, executor="api:primary")
+    with store.db:
+        store.db.execute("INSERT INTO stage_baselines VALUES ('j','implement','saved-sha','[\"old-alias\"]',1)")
+    legacy_attempt(store, executor="acp:primary", status="blocked")
+    before = store.attempt_log("j", "implement")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == ["old-alias", None]
+    assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["old-alias"]
+    assert store.attempt_log("j", "implement") == before and store.stages("j")[0].attempts == 2
+
+
+
+def test_future_review_discard_cannot_contaminate_an_earlier_baseline(tmp_path):
+    store = StateStore(tmp_path / "state.db")
+    seed(store, "diff_reviewer", "diff_reviewer")
+    for attempt, model in enumerate(("first", "second", "third"), 1):
+        store.start_attempt("j", "diff_reviewer")
+        store.stage_metadata("j", "diff_reviewer", {"model": model})
+        store.complete("j", "diff_reviewer", "approved", {"executor": "api:reviewer",
+                       "usage": {"model": model, "models": [model]}})
+        if attempt == 1:
+            with store.db:
+                store.db.execute("INSERT INTO stage_baselines VALUES ('j','diff_reviewer','saved-sha','[\"first\"]',1)")
+    store.save_delivery("j", {"repairs": [{"receipt": "r", "prior_review_evidence": "j:diff_reviewer:2"}],
+                              "feedback_receipts": {"r": {"status": "repaired"}}})
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0,models='[\"third\"]'")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "diff_reviewer") == ["third"]
+    assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["first"]
+
+
+def test_lock_timeout_before_ownership_does_not_write_terminal_state(tmp_path, monkeypatch):
+    import sqlite3
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    assert store.claim("j", "live-owner", 60)
+    tables = ("stages", "runs", "attempts", "stage_events", "leases")
+    before = {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
+    store.db.execute("PRAGMA busy_timeout=1")
+    monkeypatch.setattr(store, "block_run", lambda *args, **kwargs: pytest.fail("unowned terminal write"))
+    with sqlite3.connect(cfg.state_db) as owner:
+        owner.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            Coordinator(cfg, store, skip_preflight=True).execute_stage("demo", "j", "implement", "task", tmp_path)
+    assert before == {t: list(map(tuple, store.db.execute(f"SELECT * FROM {t}"))) for t in tables}
+
+
+@pytest.mark.parametrize("code,model", [("ACPAuthRequired", None), ("ModelMismatch", "fake-default")])
+def test_parent_acp_pre_prompt_receipt_keeps_empty_contribution(tmp_path, code, model):
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    seed(store)
+    store.start_attempt("j", "implement")
+    # Receipt shape produced by fbd797 before a prompt, including the mismatch's
+    # reported default model but explicitly empty contribution ledger.
+    store.stage_metadata("j", "implement", {"model": model, "models": [], "contributed": False})
+    store.block("j", "implement", code, "parent failure")
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    history = store.attempt_log("j", "implement")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "implement") == []
+    assert store.attempt_log("j", "implement") == history
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "completed" and json.loads(row.models) == ["primary-model"]
+
+
+def test_parent_server_default_is_not_backfilled_as_operator_request(tmp_path):
+    path = tmp_path / "state.db"
+    store = StateStore(path)
+    store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary", model=None)])
+    store.start_attempt("j", "implement")
+    store.stage_metadata("j", "implement", {"model": "fake-default"})
+    store.complete("j", "implement", "output", {"executor": "acp:primary", "requested_model": None,
+                   "usage": {"model": "fake-default", "models": ["fake-default"]}})
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0")
+    store.close()
+    StateStore(path).close()
+    store = StateStore(path)
+    store.reconcile_model_identity("j")
+    assert store.stages("j")[0].configured_model is None
+    assert store.contributing_models("j", "implement") == ["fake-default", None]

@@ -52,17 +52,20 @@ def test_upgrade_reconciles_populated_legacy_ledger_and_later_baseline(tmp_path,
     # added captured_attempt but did not reconcile the populated ledger).
     with store.db:
         store.db.execute("PRAGMA user_version=0")
-        store.db.execute("UPDATE stages SET attempts=3,status='completed',models='[\"retry\"]'")
+        store.db.execute("UPDATE stages SET attempts=3,status='completed',identity_version=0,models='[\"retry\"]'")
         store.db.execute("INSERT INTO stage_events(job_id,stage,attempt,event,data,at)"
                          " VALUES ('j','diff_reviewer',2,'started',?,1)", (json.dumps({"models": None}),))
         store.db.execute("INSERT INTO stage_baselines(job_id,stage,sha,models,captured_attempt)"
                          " VALUES ('j','diff_reviewer','sha','[\"retry\"]',3)")
+    store.complete("j", "diff_reviewer", "approved", {"executor": "api:reviewer",
+                   "usage": {"models": ["retry"], "model": "retry"}})
     if discarded:
         store.save_delivery("j", {"repairs": [{"receipt": "r", "prior_review_evidence": "j:diff_reviewer:2"}],
                                   "feedback_receipts": {"r": {"status": "repaired"}}})
     store.close()
     for _ in range(2):
         store = StateStore(path)
+        store.reconcile_model_identity("j")
         expected = ["retry"] if discarded else ["retry", None]
         assert store.contributing_models("j", "diff_reviewer") == expected
         assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == expected

@@ -552,6 +552,8 @@ def test_old_database_served_without_migration_and_migration_preserves_attempts(
     assert legacy.snapshot('orphan')[0]['error_code'] == 'CheckoutFailed'
     assert path.read_bytes() == before
     migrated = StateStore(path)
+    assert migrated.stages('old')[0].model == 'old-model'  # schema-only open
+    migrated.reconcile_model_identity('old')
     assert migrated.stages('old')[0].model is None
     assert migrated.stages('old')[0].configured_model == 'old-model'
     assert [r['outcome'] for r in migrated.attempt_log('old', 'implement')] == ['completed']

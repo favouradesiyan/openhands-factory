@@ -11,8 +11,10 @@ ACP model proof uses the SDK's existing connection, bounded async executor and
 `extract_session_models` contract. SDK 1.67 can report the requested alias after a
 successful model-switch acknowledgement, so the factory verifies the raw
 `session/set_config_option` response immediately before each prompt instead.
-The small compatibility adapter also wraps that connection's ACP 1.0 notification
-handler to retain model updates, forwarding all notifications to the SDK unchanged.
+The small compatibility adapter uses ACP's public raw-message observer before
+notification validation, so malformed model updates cannot disappear in routing.
+Its per-prompt SDK hook checks identity and lease ownership before every internal
+retry; the SDK retains normal prompt, retry, tool and notification handling.
 Missing compatibility hooks or missing model state fail closed before a prompt.
 Legacy model-switch acknowledgements without reported identity are unsupported.
 This proves the server's reported selection, not the identity of actual model
@@ -47,8 +49,10 @@ records the primary again; response model evidence still determines independence
 The initial prerequisite investigation missed two usable public boundaries:
 `ConversationRunError.original_exception` preserves structured ACP error data;
 `ACPAgent.step` runs after session initialization and can verify
-`current_model_id` before sending a provider prompt. The executor extends that
-public method and leaves the SDK turn implementation intact.
+raw selection responses before sending a provider prompt. The executor extends
+that method and the per-attempt `_do_acp_prompt` hook without copying the SDK turn
+implementation. The latter is a version-specific compatibility boundary covered
+by actual SDK/ACP round-trip tests.
 
 ## Configuration and behavior
 
@@ -106,16 +110,19 @@ the checkout rather than treating already-committed legacy work as a clean base.
 Use it only in a dedicated workspace. The baseline is invalidated with #6's repair
 transaction; earlier implementation authors remain excluded during repairs too.
 
-ACP uses the SDK effective session ID, checking it before the provider prompt.
+ACP uses the server-reported selection, checking it before every provider prompt.
 API uses the public conversation registry completion callback, including future
 sessions/auxiliary roles, and the response's `model` field. Configured LLM IDs
 never substitute for response evidence. For API responses the transport prefix
 (e.g. `openai/`) may be absent; other substitutions fail independent review.
 The configured and effective profile/model, retained contributors and fallback
 reasons appear in stage rows, status and PR/MR disclosure. Historical requested
-IDs are migrated to `configured_model`; they cannot prove independence.
-Upgrades also reconcile older retry events that lost an unknown contributor, including
-baselines captured afterward. Only documented review discards remove that history.
+IDs are migrated to `configured_model`; they cannot prove independence. Opening
+an older database adds schema only. Owned execution reconciles retained history,
+including proven empty API credential failures and documented review discards.
+Each reset baseline uses only attempts through its capture; later unknown authors
+do not contaminate an earlier proven baseline. Historical rows and counters remain
+intact; unproven retained authors fail closed.
 A rejected API model substitution remains unverified across retries while its work is
 retained. Proven no-turn authentication/setup failures retain an empty contribution
 ledger through cleanup and restart; ambiguous failures still retain an unknown author.
