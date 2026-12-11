@@ -608,6 +608,8 @@ class StateStore:
                 self._check_owner((job_id, owner))
             if restart_owner is not None:
                 self._check_owner((job_id, restart_owner))
+                # The replacement checkout needs its own baseline; keep contributor and attempt history.
+                self.db.execute("DELETE FROM stage_baselines WHERE job_id=?", (job_id,))
                 self.db.execute("UPDATE jobs SET task=? WHERE job_id=?", (data["task"], job_id))
                 self.db.execute(
                     "UPDATE stages SET status='pending', model=configured_model, conversation_id=NULL,"

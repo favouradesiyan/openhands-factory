@@ -43,3 +43,15 @@ runs without credentials when the local Agent Server image and daemon exist.
 - Reuse the scan budget for credential failures and corrected paths on unapproved
   candidates. Unpublished jobs blocked by credentials can refresh stale evidence
   and use the existing delivery restart to run checks and review again.
+
+## Fallback integration
+
+A restart on a fresh checkout discards the previous checkout's reset baselines,
+but retains attempt counters, history and contributor identities. Unknown
+contributors are not cleared to obtain review approval.
+
+Legacy published drafts without sufficient effective-model provenance fail closed
+with `ModelIdentityMissing` or `ModelConflict` under the fallback identity policy.
+They do not proceed to read-only feedback polling; retaining a draft URL alone is
+not evidence that polling or repair can resume. Recovering these records requires
+trusted provenance reconciliation, not guessed model identities or a retry reset.
