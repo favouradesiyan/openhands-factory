@@ -202,6 +202,23 @@ def test_get_issue_and_intake_exclude_other_work_item_types(gitlab, monkeypatch)
         gitlab.get_issue(3)
 
 
+def test_tracker_marker_reconciliation_and_unlabeled_creation(gitlab, monkeypatch):
+    marker = "<!-- oh-factory finding: verified -->"
+
+    def api(path, method="GET", data=None, **kwargs):
+        assert path.endswith("/issues")
+        if method == "POST":
+            assert data == {"title": "Fix addition", "description": marker}
+            return issue_json(description=marker, labels=[])
+        assert kwargs == {"params": {"scope": "all", "issue_type": "issue"}, "pages": True}
+        return [issue_json(description=marker, issue_type="task"),
+                issue_json(description=marker, labels=[])]
+
+    monkeypatch.setattr(gitlab, "_api", api)
+    assert gitlab.find_issue(marker).number == 3
+    assert not gitlab.create_issue("Fix addition", marker).labels
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_publish_creates_or_updates_one_linked_draft(gitlab, monkeypatch, existing):
     gitlab._project_data = PROJECT
@@ -523,6 +540,7 @@ def test_gitlab_trusted_staging_preserves_sha_without_push(gitlab, monkeypatch, 
         assert "sentinel" not in env.values() and "GIT_CONFIG_VALUE_0" not in env
         return git(path, *args, env=env)
     monkeypatch.setattr("oh_factory.scm.git", run)
+    monkeypatch.setattr(gitlab, "_push", run)
     gitlab.push(workspace, BRANCH, sha, None)
     assert len(calls) == 1
 

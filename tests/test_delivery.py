@@ -382,10 +382,10 @@ def test_crash_keeps_review_input_sha(delivery, monkeypatch, boundary):
 def test_crash_before_check_completion_keeps_checked_input(delivery, monkeypatch):
     cfg, store, scm, agents, c = delivery
     original = store.save_delivery
-    def crash(job, data):
+    def crash(job, data, **kwargs):
         if data.get("checks", {}).get("status") == "passed":
             raise KeyboardInterrupt
-        original(job, data)
+        original(job, data, **kwargs)
     monkeypatch.setattr(store, "save_delivery", crash)
     with pytest.raises(KeyboardInterrupt):
         submit(delivery)
