@@ -1,0 +1,505 @@
+"""Regression cases from independent initial-repair boundary review."""
+
+from pathlib import Path
+from dataclasses import replace
+import sqlite3
+import threading
+import time
+
+import pytest
+
+from test_delivery import delivery, submit, new_head
+from test_initial_repair import initial, reopen, saved_rejection
+from test_autofix import autofix, ready, discover_one
+from oh_factory import coordinator
+from oh_factory.config import AcpProfile
+from oh_factory.coordinator import Coordinator
+from oh_factory.errors import StageBlocked
+from oh_factory.scm import git
+from oh_factory.state import StateStore
+
+
+@pytest.mark.parametrize('role', ['planner', 'plan_reviewer', 'implementer', 'diff_reviewer'])
+def test_repeated_submit_preserves_uncertain_writer(initial, role):
+    d = initial[0]
+    def stop(_):
+        raise KeyboardInterrupt
+    d[3].hooks[role] = stop
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    d = reopen(initial)
+    del d[3].hooks[role]
+    calls = list(d[3].calls)
+    for _ in range(3):
+        assert submit(d)['error_code'] == 'WorkspaceDrainRequired'
+        assert d[3].calls == calls
+        assert next(r for r in d[1].stages('demo:issue-3') if r.stage == role).status == 'running'
+
+
+@pytest.mark.parametrize('reviewer', ['plan_reviewer', 'diff_reviewer'])
+def test_unattributed_edit_after_reservation_never_reaches_author(initial, monkeypatch, reviewer):
+    d = initial[0]
+    original = d[1].start_initial_repair
+    def stop(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+    d[3].replies[reviewer] = 'fix inaccurate value\nVERDICT: REJECT'
+    monkeypatch.setattr(d[1], 'start_initial_repair', stop)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    saved = d[1].delivery('demo:issue-3')
+    workspace = Path(saved['workspace'])
+    (workspace / 'outside.txt').write_text('unattributed edit')
+    d = reopen(initial)
+    d[3].replies[reviewer] = 'VERDICT: APPROVE'
+    calls = list(d[3].calls)
+    result = submit(d)
+    assert result['error_code'] == 'DirtyWorkspace'
+    assert result['initial_repair']['receipts'] == saved['initial_repair']['receipts']
+    assert d[3].calls == calls
+    assert (workspace / 'outside.txt').read_text() == 'unattributed edit'
+
+
+@pytest.mark.parametrize('change,code', [('commit', 'HeadMismatch'), ('untracked', 'DirtyWorkspace')])
+def test_plan_checkout_change_preserves_evidence_and_budget(initial, change, code):
+    d = initial[0]
+    def review(workspace):
+        if change == 'commit':
+            new_head(workspace)
+        else:
+            (workspace / 'outside.txt').write_text('unattributed')
+        d[3].replies['plan_reviewer'] = 'problem\nVERDICT: REJECT'
+    d[3].hooks['plan_reviewer'] = review
+    result = submit(d)
+    assert result['error_code'] == code
+    assert result['initial_repair']['receipts'] == []
+    assert d[3].calls == ['planner', 'plan_reviewer']
+    assert all(r.status == 'completed' for r in d[1].stages(result['job_id'])[:2])
+
+
+@pytest.mark.parametrize('changed_base', [None, 'a' * 40])
+def test_missing_or_changed_ordinary_base_does_not_charge_repair(initial, changed_base):
+    d = initial[0]
+    def review(_):
+        d[2].base_heads[d[0].projects['demo'].base_branch] = changed_base
+        d[3].replies['plan_reviewer'] = 'problem\nVERDICT: REJECT'
+    d[3].hooks['plan_reviewer'] = review
+    result = submit(d)
+    assert result['error_code'] == 'HeadMismatch'
+    assert result['initial_repair']['receipts'] == []
+    assert d[3].calls == ['planner', 'plan_reviewer']
+
+
+@pytest.mark.parametrize('pause_at', ["UPDATE stages SET status='pending'", 'UPDATE deliveries SET data='])
+def test_lease_expiry_rolls_back_reservation_and_invalidations(initial, monkeypatch, pause_at):
+    expected = saved_rejection(initial, monkeypatch)
+    store = initial[0][1]
+    job = 'demo:issue-3'
+    before = store.stages(job)
+    assert store.claim(job, 'worker', 0.25)
+    paused = []
+    def pause(query):
+        if not paused and query.startswith(pause_at):
+            paused.append(True)
+            time.sleep(.35)
+    store.db.set_trace_callback(pause)
+    try:
+        with pytest.raises(StageBlocked) as error:
+            StateStore.start_initial_repair(store, job, 'worker', 'plan_reviewer', expected,
+                                           source_snapshot=store.delivery(job)['issue_snapshot'])
+        assert error.value.code == 'LeaseLost'
+    finally:
+        store.db.set_trace_callback(None)
+    assert paused
+    assert store.delivery(job)['initial_repair']['receipts'] == []
+    assert store.stages(job) == before
+
+
+def test_current_and_historical_checks_do_not_expose_credentials(initial, monkeypatch):
+    d, prompts, factory = initial
+    cfg, store, scm, agents, _ = d
+    monkeypatch.setenv('FIXTURE_SECRET', 'opaque-demo-value')
+    cfg.projects['demo'].checks = ['echo "$FIXTURE_SECRET"; test -f fixed.txt']
+    def implementation(workspace):
+        if agents.calls.count('implementer') == 2:
+            (workspace / 'fixed.txt').write_text('fixed')
+    agents.hooks['implementer'] = implementation
+    d = cfg, store, scm, agents, Coordinator(cfg, store, factory, skip_preflight=True)
+    result = submit(d)
+    assert result['status'] == 'dry-run'
+    for role in ('implementer', 'diff_reviewer'):
+        prompt = [p for name, p in prompts if name == role][-1]
+        assert 'opaque-demo-value' not in prompt
+        assert 'Historical repair evidence' in prompt
+    assert result['checks']['results'][0]['stdout'] == 'opaque-demo-value\n'
+
+
+def test_never_started_implementation_intent_resumes_without_drain(initial, monkeypatch):
+    d = initial[0]
+    cfg, store, scm, agents, _ = d
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix it\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    agents.hooks['diff_reviewer'] = review
+    original = store.save_delivery
+    def stop(job, data, **kwargs):
+        original(job, data, **kwargs)
+        policy = data.get('initial_repair', {})
+        if policy.get('receipts') and policy.get('dispatch', {}).get('stage') == 'implementer':
+            raise KeyboardInterrupt
+    monkeypatch.setattr(store, 'save_delivery', stop)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    dispatch = store.delivery('demo:issue-3')['initial_repair']['dispatch']
+    row = next(r for r in store.stages('demo:issue-3') if r.stage == 'implementer')
+    assert row.status == 'pending' and row.attempts == dispatch['after_attempt'] == 1
+    d = reopen(initial)
+    agents.hooks['implementer'] = lambda workspace: (workspace / 'new.txt').write_text('revised')
+    assert submit(d)['status'] == 'dry-run'
+    assert agents.calls.count('implementer') == 2
+
+
+def test_new_autofix_source_between_validation_and_claim_preserves_evidence(autofix, monkeypatch):
+    f, sandbox, scm, agents, base = autofix
+    f.p.initial_max_repairs = 5
+    f.p.publication = 'dry-run'
+    f.policy.max_outstanding = 1
+    finding, number = ready(autofix, discover_one(autofix))
+    original = f.store.start_initial_repair
+    def transfer(*args, **kwargs):
+        (base / 'README').write_text('Changed base')
+        git(base, 'commit', '-am', 'docs: adjust readme')
+        f.discover()
+        assert f.store.finding(finding['fingerprint'])['source_sha'] == git(base, 'rev-parse', 'HEAD')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(f.store, 'start_initial_repair', transfer)
+    agents.replies['plan_reviewer'] = 'needs revision\nVERDICT: REJECT'
+    result = f.c.submit('demo', number)
+    assert result['error_code'] == 'StaleVerification'
+    assert result['initial_repair']['receipts'] == []
+    assert all(r.status == 'completed' for r in f.store.stages(result['job_id'])[:2])
+
+
+@pytest.mark.parametrize('change', ['checks', 'requirements'])
+@pytest.mark.parametrize('record_drain_first', [False, True])
+def test_drain_requirement_survives_intervening_errors(initial, change, record_drain_first):
+    d = initial[0]
+    def crash(_):
+        raise KeyboardInterrupt
+    d[3].hooks['plan_reviewer'] = crash
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    d = reopen(initial)
+    del d[3].hooks['plan_reviewer']
+    calls = list(d[3].calls)
+    if record_drain_first:
+        assert submit(d)['error_code'] == 'WorkspaceDrainRequired'
+    project, issue = d[0].projects['demo'], d[2].issues[3]
+    checks = project.checks
+    if change == 'checks':
+        project.checks = ['true']
+    else:
+        d[2].issues[3] = replace(issue, body='Changed requirements')
+    stopped = submit(d)
+    assert stopped['initial_repair']['drain_required']
+    assert next(r for r in d[1].stages('demo:issue-3') if r.stage == 'plan_reviewer').status == 'running'
+    project.checks, d[2].issues[3] = checks, issue
+    assert submit(d)['error_code'] == 'WorkspaceDrainRequired'
+    assert d[3].calls == calls
+
+
+@pytest.mark.parametrize('work', ['clean', 'external', 'retained'])
+def test_failed_author_requires_clean_attributed_retry(initial, work):
+    d = initial[0]
+    agents = d[3]
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    def fail(workspace):
+        if agents.calls.count('implementer') == 2:
+            if work == 'retained':
+                (workspace / 'partial.txt').write_text('uncertain writer output')
+            raise RuntimeError('executor outcome has no drain contract')
+    agents.hooks.update(implementer=fail, diff_reviewer=review)
+    stopped = submit(d)
+    assert stopped['error_code'] == 'RuntimeError'
+    assert 'clean_retry' not in stopped['initial_repair']
+    workspace = Path(stopped['workspace'])
+    if work == 'external':
+        (workspace / 'unattributed.txt').write_text('outside author')
+    calls = list(agents.calls)
+    result = submit(reopen(initial))
+    assert result['error_code'] == ('WorkspaceDrainRequired' if work == 'clean' else 'DirtyWorkspace')
+    assert agents.calls == calls
+    assert result['initial_repair']['receipts'] == stopped['initial_repair']['receipts']
+    assert git(workspace, 'rev-parse', 'HEAD') == stopped['initial_repair']['owned_head']
+
+
+@pytest.mark.parametrize('external_edit', [False, True])
+def test_proven_no_contribution_can_retry_only_clean_owned_checkout(initial, external_edit):
+    d, prompts, original_factory = initial
+    agents = d[3]
+    def factory(*args):
+        agent = original_factory(*args)
+        original_run = agent.run_stage
+        def run(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except StageBlocked as exc:
+                if exc.code == 'ApiAuthRequired':
+                    exc.stage_metadata = {'contributed': False, 'model': None, 'models': []}
+                raise
+        agent.run_stage = run
+        return agent
+    d[4].executor_factory = factory
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    def implement(workspace):
+        if agents.calls.count('implementer') == 2:
+            error = StageBlocked('no provider response', 'ApiAuthRequired')
+            raise error
+        if agents.calls.count('implementer') > 2:
+            (workspace / 'fixed.txt').write_text('repair')
+    agents.hooks.update(implementer=implement, diff_reviewer=review)
+    stopped = submit(d)
+    assert stopped['initial_repair']['clean_retry'] == {'proof_version': 1, 'stage': 'implementer', 'attempt': 2}
+    if external_edit:
+        (Path(stopped['workspace']) / 'unattributed.txt').write_text('external')
+    calls = list(agents.calls)
+    result = submit(reopen(initial))
+    assert result['initial_repair']['receipts'] == stopped['initial_repair']['receipts']
+    if external_edit:
+        assert result['error_code'] == 'DirtyWorkspace'
+        assert agents.calls == calls
+    else:
+        assert result['status'] == 'dry-run'
+        assert agents.calls.count('implementer') == 3
+        assert 'clean_retry' not in result['initial_repair']
+
+
+def test_reader_wait_happens_before_reservation_lease_check(initial, monkeypatch):
+    expected = saved_rejection(initial, monkeypatch)
+    store = initial[0][1]
+    job = 'demo:issue-3'
+    before = store.stages(job)
+    assert store.db.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+    assert store.claim(job, 'worker', .35)
+    reader = sqlite3.connect(store.path, check_same_thread=False)
+    reader.execute('BEGIN')
+    reader.execute('SELECT * FROM stages').fetchall()
+    release = threading.Timer(.65, reader.close)
+    release.start()
+    try:
+        with pytest.raises(StageBlocked) as error:
+            StateStore.start_initial_repair(store, job, 'worker', 'plan_reviewer', expected,
+                                           source_snapshot=store.delivery(job)['issue_snapshot'])
+        assert error.value.code == 'LeaseLost'
+    finally:
+        release.join()
+    assert store.delivery(job)['initial_repair']['receipts'] == []
+    assert store.stages(job) == before
+
+
+def _reject_once(agents):
+    def review(_):
+        agents.replies['diff_reviewer'] = ('fix output\nVERDICT: REJECT'
+            if agents.calls.count('diff_reviewer') == 1 else 'VERDICT: APPROVE')
+    agents.hooks['diff_reviewer'] = review
+
+@pytest.mark.parametrize('primary_contributed', [False, True])
+def test_fallback_retry_requires_every_attempt_to_be_noncontributing(initial, primary_contributed):
+    d, _, factory = initial
+    cfg, store, scm, agents, c = d
+    _reject_once(agents)
+    cfg.profiles['implementer'] = AcpProfile(kind='acp', provider='codex',
+        model='implementation-model', fallback=['alternate'], num_retries=0)
+    cfg.profiles['alternate'] = AcpProfile(kind='acp', provider='codex', model='alternate-model')
+    retry_entered, write_finished = threading.Event(), threading.Event()
+    def implement(ws):
+        n = agents.calls.count('implementer')
+        if n == 2:
+            def late_writer():
+                if retry_entered.wait(8):
+                    (ws / 'late.txt').write_text('from the earlier timed-out turn')
+                    write_finished.set()
+            if primary_contributed:
+                threading.Thread(target=late_writer, daemon=True).start()
+            raise StageBlocked('primary timed out during its turn', 'ACPTimeout')
+        if n == 3:
+            if primary_contributed:
+                retry_entered.set()
+                assert write_finished.wait(3)
+            else:
+                (ws / 'fix.txt').write_text('revision')
+    agents.hooks['implementer'] = implement
+    def with_fallback(name, profile, env):
+        agent = factory(name, profile, env)
+        if name == 'implementer' and not primary_contributed:
+            original_run = agent.run_stage
+            def primary(*args, **kwargs):
+                try:
+                    return original_run(*args, **kwargs)
+                except StageBlocked as exc:
+                    exc.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                    raise
+            agent.run_stage = primary
+        if name == 'alternate':
+            def no_turn(*args):
+                err = StageBlocked('fallback could not authenticate', 'ACPAuthRequired')
+                err.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                raise err
+            agent.run_stage = no_turn
+        return agent
+    c.executor_factory = with_fallback
+    stopped = submit(d)
+    p = stopped['initial_repair']
+    assert stopped['error_code'] == ('WorkspaceDrainRequired' if primary_contributed else 'ACPAuthRequired')
+    ws = Path(stopped['workspace'])
+    assert git(ws, 'status', '--porcelain') == ''
+    assert len(p['receipts']) == 1
+    head = git(ws, 'rev-parse', 'HEAD')
+    d = reopen(initial)
+    result = submit(d)
+    assert result['initial_repair']['receipts'] == p['receipts']
+    if primary_contributed:
+        assert 'clean_retry' not in p
+        assert result['error_code'] == 'WorkspaceDrainRequired' and not retry_entered.is_set()
+        assert git(ws, 'rev-parse', 'HEAD') == head
+    else:
+        assert p['clean_retry'] == {'proof_version': 1, 'stage': 'implementer', 'attempt': 3}
+        assert result['status'] == 'dry-run'
+
+def test_restart_of_proven_blocked_retry_before_new_attempt(initial, monkeypatch):
+    d, _, _ = initial
+    cfg, store, scm, agents, c = d
+    _reject_once(agents)
+    c.skip_preflight = False
+    def preflight(name, *args):
+        if name == 'implementer' and agents.calls.count('implementer') == 1:
+            raise StageBlocked('preflight refused before the next attempt', 'ApiKeyMissing')
+    monkeypatch.setattr(coordinator, 'check_profile', preflight)
+    stopped = submit(d)
+    assert stopped['initial_repair']['clean_retry'] == {'proof_version': 1, 'stage':'implementer','attempt':1}
+    assert stopped['error_code'] == 'ApiKeyMissing'
+    c.skip_preflight = True
+    def implement(ws):
+        if agents.calls.count('implementer') > 1:
+            (ws / 'fix.txt').write_text('revision')
+    agents.hooks['implementer'] = implement
+    orig = store.save_delivery
+    def interrupt(job, data, **kw):
+        orig(job, data, **kw)
+        if data.get('initial_repair',{}).get('dispatch') == {'stage':'implementer','after_attempt':1}:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(store, 'save_delivery', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    before = store.delivery('demo:issue-3')
+    assert store.stages('demo:issue-3')[2].status == 'blocked' and store.stages('demo:issue-3')[2].attempts == 1
+    d = reopen(initial)
+    result = submit(d)
+    assert result['initial_repair']['receipts'] == before['initial_repair']['receipts']
+    assert result['status'] == 'dry-run'
+
+
+@pytest.mark.parametrize('role', ['planner', 'plan_reviewer', 'implementer', 'diff_reviewer'])
+@pytest.mark.parametrize('failure_kind', ['retry', 'fallback'])
+def test_initial_uncertain_attempt_stops_before_another_executor(initial, role, failure_kind):
+    from oh_factory.fallback import ProviderFailure
+    d, _, _ = initial
+    cfg, store, scm, agents, coord = d
+    cfg.profiles[role] = AcpProfile(kind='acp', provider='codex', model=cfg.profiles[role].model,
+        fallback=['alternate'], num_retries=1 if failure_kind == 'retry' else 0, retry_backoff=0)
+    cfg.profiles['alternate'] = AcpProfile(kind='acp', provider='codex', model='alternate-model')
+    def uncertain(_):
+        raise ProviderFailure('provider failed during its turn', 'TransientError', transient=True)
+    agents.hooks[role] = uncertain
+    stopped = submit(d)
+    assert stopped['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls.count(role) == 1 and 'alternate' not in agents.calls
+    assert stopped['initial_repair']['drain_required']
+    assert 'clean_retry' not in stopped['initial_repair']
+    before = list(agents.calls)
+    assert submit(reopen(initial))['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls == before
+
+
+@pytest.mark.parametrize('role', ['planner', 'plan_reviewer', 'implementer', 'diff_reviewer'])
+def test_unfinished_dispatch_checks_all_role_attempts(initial, monkeypatch, role):
+    d = initial[0]
+    store, agents, coord = d[1], d[3], d[4]
+    original = coord.execute_stage
+    def historical_dispatch(project, job, stage, *args, **kwargs):
+        if stage == role:
+            # Reproduce a prior runner crashing after an uncertain turn and a no-turn fallback.
+            store.start_attempt(job, stage)
+            store.stage_metadata(job, stage, {'model': 'uncertain-writer'})
+            store.start_attempt(job, stage)
+            store.stage_metadata(job, stage, {'model': None, 'models': [], 'contributed': False})
+            raise KeyboardInterrupt
+        return original(project, job, stage, *args, **kwargs)
+    monkeypatch.setattr(coord, 'execute_stage', historical_dispatch)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    saved = store.delivery('demo:issue-3')
+    row = next(r for r in store.stages('demo:issue-3') if r.stage == role)
+    assert row.status == 'pending' and row.attempts == 2
+    assert saved['initial_repair']['dispatch'] == {'stage': role, 'after_attempt': 0}
+    before = list(agents.calls)
+    stopped = submit(reopen(initial))
+    assert stopped['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls == before
+    assert stopped['initial_repair']['receipts'] == saved['initial_repair']['receipts']
+
+
+@pytest.mark.parametrize('saved_intent', [False, True])
+def test_legacy_clean_retry_receipt_cannot_authorize_dispatch(initial, saved_intent):
+    d, _, original_factory = initial
+    def factory(name, profile, env):
+        agent = original_factory(name, profile, env)
+        if name == 'implementer':
+            def no_turn(*args, **kwargs):
+                error = StageBlocked('no inference', 'ApiAuthRequired')
+                error.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                raise error
+            agent.run_stage = no_turn
+        return agent
+    d[4].executor_factory = factory
+    stopped = submit(d)
+    proof = stopped['initial_repair']['clean_retry']
+    assert proof == {'proof_version': 1, 'stage': 'implementer', 'attempt': 1}
+    # Old draft receipts asserted only the last attempt and cannot prove the whole dispatch.
+    saved = d[1].delivery('demo:issue-3')
+    saved['initial_repair']['clean_retry'].pop('proof_version')
+    if saved_intent:
+        saved['initial_repair']['dispatch'] = {'stage': 'implementer', 'after_attempt': 1}
+    d[1].save_delivery('demo:issue-3', saved)
+    before = list(d[3].calls)
+    resumed = submit(reopen(initial))
+    assert resumed['error_code'] == 'WorkspaceDrainRequired'
+    assert d[3].calls == before
+
+
+def test_initial_dispatch_reconciliation_error_has_no_terminal_writes(initial, monkeypatch):
+    from oh_factory.errors import StateReconciliationError
+    d = initial[0]
+    store = d[1]
+    original = store.reconcile_model_identity
+    snapshots = {}
+    tables = ('runs', 'deliveries', 'stages', 'attempts', 'stage_events')
+    calls = 0
+    def reconcile(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            snapshots.update({name: [tuple(r) for r in store.db.execute(f'SELECT * FROM {name}')]
+                              for name in tables})
+            raise StateReconciliationError('fixture database busy before adoption')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(store, 'reconcile_model_identity', reconcile)
+    with pytest.raises(StateReconciliationError):
+        submit(d)
+    assert calls == 2 and not d[3].calls
+    assert snapshots == {name: [tuple(r) for r in store.db.execute(f'SELECT * FROM {name}')]
+                         for name in tables}

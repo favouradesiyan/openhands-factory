@@ -59,7 +59,11 @@ class Coordinator:
                           if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
         self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
-        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env)
+        credential_vars = publisher_vars | {profile.api_key_env for profile in config.profiles.values()}
+        credential_vars |= {profile.effective_api_key_env for profile in config.profiles.values()
+                            if isinstance(profile, AcpProfile)}
+        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env,
+                                       credential_vars=credential_vars)
 
 
         jira_values = {self.publisher_env[k] for k in config.jira_credential_vars if self.publisher_env.get(k)}
@@ -268,8 +272,11 @@ class Coordinator:
         if lease:
             lease.check()
         no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
-        repair_epoch = len((self.store.delivery(job_id) or {}).get("repairs", []))
+        delivery = self.store.delivery(job_id) or {}
+        repair_epoch = len(delivery.get("repairs", []))
+        initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
+        dispatch_no_contribution = True
         for name in chain:
             profile = self.config.profiles[name]
             model = requested[1] if name == assignment.profile else profile.model
@@ -289,7 +296,8 @@ class Coordinator:
             retry_records = [json.loads(a["detail"]) for a in self.store.attempt_log(job_id, stage)
                              if a["outcome"] == "retry"]
             retry_records = [r for r in retry_records if r["profile"] == name
-                             and r.get("repair", 0) == repair_epoch]
+                             and r.get("repair", 0) == repair_epoch
+                             and r.get("initial_revision", 0) == initial_epoch]
             used = len(retry_records)
             if retry_records:
                 self._wait(max(0, retry_records[-1]["not_before"] - time.time()), lease)
@@ -298,10 +306,12 @@ class Coordinator:
                     lease.check()
                 executor = None
                 entered = False
+                attempt_started = False
                 try:
                     if not self.skip_preflight and executor_factory is None:
                         check_profile(name, profile, self.env)
                     self.store.start_attempt(job_id, stage, profile=name)
+                    attempt_started = True
                     no_retained_work = False
                     with agent_environment(env):
                         executor = (executor_factory or self.executor_factory)(name, profile, env)
@@ -360,6 +370,9 @@ class Coordinator:
                          "requested_model": requested[1], "usage": result.metadata})
                     return next(r for r in self.store.stages(job_id) if r.stage == stage)
                 except BaseException as exc:
+                    if attempt_started and getattr(exc, "stage_metadata", {}).get("contributed") is not False:
+                        dispatch_no_contribution = False
+                    exc.dispatch_no_contribution = dispatch_no_contribution
                     if lease:
                         lease.check()
                     if hasattr(exc, "stage_metadata"):
@@ -382,6 +395,9 @@ class Coordinator:
                     if not isinstance(exc, ProviderFailure) and getattr(exc, "code", None) not in FALLBACK_CODES:
                         raise
                     last_error = exc
+                    if delivery.get("initial_repair") and not delivery.get("draft_url") and not dispatch_no_contribution:
+                        raise StageBlocked("uncertain writer must drain before retry or fallback",
+                                           "WorkspaceDrainRequired") from exc
                     if lease:
                         lease.check()
                     if reset:
@@ -393,6 +409,7 @@ class Coordinator:
                         # Record before waiting; a restart does not erase a failed attempt.
                         self.store.log_attempt(job_id, stage, "retry", json.dumps(
                             {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
+                             "initial_revision": initial_epoch,
                              "not_before": time.time() + delay}))
                         if lease:
                             lease.check()
@@ -405,6 +422,7 @@ class Coordinator:
                     break
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
         error.no_retained_work = no_retained_work
+        error.dispatch_no_contribution = dispatch_no_contribution
         raise error
 
     def _record_metadata(self, job_id, stage, name, metadata):

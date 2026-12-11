@@ -39,6 +39,7 @@ class FakeSCM:
         self.advance_before_push = False
         self.findings = []
         self.ci = "pending"
+        self.base_heads = {}
 
     def eligible_issues(self, label):
         # Deliberately return unlabeled issues too: the coordinator must filter them.
@@ -55,6 +56,7 @@ class FakeSCM:
         (workspace / "README").write_text("Base\n")
         git(workspace, "add", ".")
         git(workspace, "commit", "-m", "Base")
+        self.base_heads[base] = git(workspace, "rev-parse", "HEAD")
         git(workspace, "switch", "-c", branch)
         if getattr(self, "canonical_repo", None):
             return {"destination": self.canonical_repo, "base": base,
@@ -64,7 +66,7 @@ class FakeSCM:
         return self.draft
 
     def remote_head(self, branch):
-        return self.remote
+        return self.base_heads.get(branch, self.remote)
 
     def feedback(self, draft, bots):
         return FeedbackSnapshot(draft.sha, tuple(self.findings), self.ci)
@@ -131,6 +133,7 @@ def delivery(tmp_path):
         ]},
         "projects": {"demo": {"scm": "github", "repo": "owner/repo", "token_env": "PUBLISHER_SECRET",
                                 "workspace": str(tmp_path), "checks": ["test \"$(cat answer.txt)\" = 42"],
+                                "initial_max_repairs": 0,
                                 "roles": {r: r for r in ("planner", "plan_reviewer", "implementer", "diff_reviewer")}}},
     })
     store, scm, agents = StateStore(cfg.state_db), FakeSCM(), Agents()
