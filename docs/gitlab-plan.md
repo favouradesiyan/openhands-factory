@@ -108,6 +108,10 @@ renaming directories and validates it again on resume before installing the base
 The restart transaction also retains the original receipt so interruption before
 staging completes can resume safely. Publication admission runs before installing
 either a new or recovered checkout; saved-base verification requires the receipt too.
+Enabled delivery checks token admission before each pending role, including feedback
+verification; completed roles and numeric REST-only polling do not need a new agent.
+Discovery pins numeric repository and base when the scan is created, before scheduling
+refreshes, and checks that binding throughout resumed work.
 GitLab Git operations strip inherited Git overrides and askpass commands, ignore
 global/system configuration, and allow only HTTPS for authenticated fetch/push.
 The bundle import remains a credential-free local operation in trusted staging.

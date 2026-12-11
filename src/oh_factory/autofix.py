@@ -128,6 +128,8 @@ class AutofixFactory:
 
     def _check(self, lease, scan):
         lease.check()
+        if scan.get("repo") != self._repo() or scan.get("base") != self.p.base_branch:
+            raise StageBlocked("discovery repository or base changed during scan", "SourceMismatch")
         if time.time() >= scan["deadline"]:
             raise StageBlocked("discovery deadline exhausted", "DiscoveryDeadline")
 
@@ -190,8 +192,7 @@ class AutofixFactory:
             else:
                 shutil.copy2(src, dst)
         scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.env),
-                    source_hash=exported_hash(source, inputs), inputs=inputs,
-                    repo=self._repo(), base=self.p.base_branch)
+                    source_hash=exported_hash(source, inputs), inputs=inputs)
         if pinned and (scan["source_sha"] != pinned["sha"] or scan["source_hash"] != pinned["hash"]
                        or inputs != self.store.finding(pinned["fingerprint"])["inputs"]):
             raise StageBlocked("saved source differs from the pinned export", "SourceMismatch")
@@ -357,7 +358,7 @@ class AutofixFactory:
             if finding["fingerprint"] == exclude:
                 continue
             if finding["repo"] != self._repo() or finding["base"] != self.p.base_branch:
-                outstanding += 1
+                outstanding += bool(finding.get("issue_number") or finding.get("promotion_intent"))
                 continue
             number = finding.get("issue_number")
             if (not number and finding.get("promotion_intent") == "create"
@@ -447,6 +448,7 @@ class AutofixFactory:
                 previous = scan or {}
                 now = time.time()
                 scan = {"id": uuid.uuid4().hex, "status": "running", "deadline": now + self.policy.deadline_seconds,
+                        "repo": self._repo(), "base": self.p.base_branch,
                         "next_scan": now + self.policy.min_interval, "policy": self.policy.model_dump(),
                         "max_new": None,
                         "candidates": None, "hunter_started": False, "attempts": 0, "index": 0, "findings": []}
@@ -524,6 +526,8 @@ class AutofixFactory:
         saved_work = isinstance(item, str)
         if saved_work:
             finding = self.store.finding(item)
+            if finding["repo"] != scan["repo"] or finding["base"] != scan["base"]:
+                raise StageBlocked("saved finding differs from discovery source", "SourceMismatch")
             if scan.get("pinned"):
                 data = self.store.delivery(finding["delivery_job"])
                 if not data or not self.delivery.can_reacquire(self.scm.get_issue(finding["issue_number"]),
