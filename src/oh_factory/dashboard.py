@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import json
@@ -10,36 +11,131 @@ import os
 import re
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
 import uuid
 from collections import defaultdict
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import get_ident
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from openhands.sdk.conversation.event_store import EventLog
+from openhands.sdk.conversation import event_store
+from openhands.sdk.conversation.persistence_const import EVENT_NAME_RE
+from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.io import LocalFileStore
 
 from .auth import check_profile
 from .errors import ConfigError, StageBlocked
-from .redaction import MAX_TEXT, OMITTED, RedactionCache, Redactor
+from .redaction import (
+    JSON_OMITTED, MAX_OUTPUT_TEXT, MAX_TEXT, OMITTED, STORED_DELIVERY_LIMIT, STORED_OMISSIONS,
+    STORED_OUTPUT_LIMIT, STORED_TEXT_LIMIT, STORED_TEXT_UNAVAILABLE,
+    RedactionCache, Redactor, check_json_depth,
+)
+
+
+MAX_LOG_ENTRIES = 4096
+MAX_EVENT_BYTES = 32768
+MAX_DELIVERY_BYTES = 1024 * 1024
+MAX_DETAIL_BYTES_PER_COLUMN = 262144
+OUTPUT_PREVIEW = 6144
+OUTPUT_WINDOWS = 1024 * 1024
+
+LOG_REASONS = {
+    'absent': 'No log capture recorded.',
+    'unsafe': 'Log path is unsafe.',
+    'directory-limit': 'Log directory exceeds the dashboard entry limit.',
+    'read-error': 'Log files could not be read. Retrying on refresh.',
+    'decode-error': 'A captured SDK event could not be decoded. Retrying on refresh.',
+    'omitted': 'Some log content was omitted by dashboard size or redaction limits.',
+}
+
+
+class LogUnavailable(Exception):
+    pass
+
+
+def log_result(state, events=(), *, truncated=False, readable_events=0):
+    return {
+        'state': state, 'reason': LOG_REASONS.get(state), 'events': list(events),
+        'available': state == 'available' or bool(events),
+        'retryable': state in ('read-error', 'decode-error'), 'truncated': truncated,
+        'readable_events': readable_events,
+    }
 
 
 class BoundedLogStore(LocalFileStore):
-    """Keep SDK event decoding bounded even for huge tool output files."""
+    """Give the SDK a bounded, read-only view of an already opened directory."""
 
-    omitted = False
+    def __init__(self, path, directory):
+        # LocalFileStore.__init__ would create the root if it vanished during a read.
+        self.root = str(path.parent)
+        self.directory = directory
+        self.paths = {}
+        with os.scandir(directory) as entries:
+            for count, entry in enumerate(entries, 1):
+                if count > MAX_LOG_ENTRIES:
+                    raise LogUnavailable('directory-limit')
+                if entry.is_symlink():
+                    raise LogUnavailable('unsafe')
+                if EVENT_NAME_RE.fullmatch(entry.name):
+                    info = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise LogUnavailable('unsafe')
+                    self.paths[f'events/{entry.name}'] = info.st_mtime
+
+    def list(self, path):
+        return list(self.paths) if path == 'events' else []
 
     def read(self, path):
-        with open(self.get_full_path(path), 'rb') as source:
-            raw = source.read(32769)
-        if len(raw) > 32768:
-            self.omitted = True
-            return ''  # Let the SDK supply its unreadable-event placeholder.
+        if path not in self.paths:
+            raise LogUnavailable('read-error')
+        name = Path(self.get_full_path(path)).name
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.directory)
+        except FileNotFoundError:
+            raise LogUnavailable('read-error') from None
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise LogUnavailable('unsafe')
+            if info.st_size > MAX_EVENT_BYTES:
+                raise LogUnavailable('omitted')
+            raw = source.read(MAX_EVENT_BYTES + 1)
+        if len(raw) > MAX_EVENT_BYTES:
+            raise LogUnavailable('omitted')
         return raw.decode('utf-8')
+
+    def write(self, *args, **kwargs):
+        raise PermissionError('Dashboard event storage is read-only')
+
+    delete = lock = write
+
+
+def read_text(db, table, column, rowid, kind, remaining, encoding):
+    if kind == 'null':
+        return None
+    if rowid is None or kind != 'text' or not hasattr(db, 'blobopen'):
+        return STORED_TEXT_UNAVAILABLE
+    try:
+        with db.blobopen(table, column, rowid, readonly=True) as blob:
+            size = len(blob)
+            if table == 'deliveries':
+                if size > MAX_DELIVERY_BYTES:
+                    return STORED_DELIVERY_LIMIT
+            elif table == 'stages' and column == 'output':
+                if size > MAX_OUTPUT_TEXT:
+                    return STORED_OUTPUT_LIMIT
+            elif size > MAX_TEXT:
+                return STORED_TEXT_LIMIT
+            if size > remaining:
+                return OMITTED
+            return blob.read().decode(encoding)
+    except (sqlite3.Error, UnicodeError):
+        return STORED_TEXT_UNAVAILABLE
 
 
 def run_key(job_id):
@@ -176,27 +272,43 @@ class Dashboard:
         if not self.path.is_file():
             raise ConfigError("state database does not exist; start a factory run first")
 
-    def _log_dir(self, stage):
+    @contextmanager
+    def _log_store(self, stage):
+        if not stage.get('conversation_id'):
+            raise LogUnavailable('unsafe' if stage.get('log_path') else 'absent')
         try:
-            cid = uuid.UUID(stage.get("conversation_id") or "").hex
-        except ValueError:
-            return None
-        root = self.path.parent / "conversations"
-        expected = root / cid / "events"
-        candidate = Path(stage.get("log_path") or expected)
-        # Only this conversation's SDK events are readable, never arbitrary files.
-        if candidate != expected or not expected.is_dir():
-            return None
-        if any(p.is_symlink() for p in (root, expected.parent, expected)):
-            return None
-        if any(p.is_symlink() for p in expected.rglob('*')):
-            return None
-        return expected
+            cid = uuid.UUID(stage['conversation_id']).hex
+        except (ValueError, AttributeError, TypeError):
+            raise LogUnavailable('unsafe') from None
+        components = ('conversations', cid, 'events')
+        expected = self.path.parent.joinpath(*components)
+        if stage.get('log_path') and stage['log_path'] != str(expected):
+            raise LogUnavailable('unsafe')
+        # Open every component without following links, including during directory replacement.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as stack:
+            directory = os.open(self.path.parent, flags)
+            stack.callback(os.close, directory)
+            for component in components:
+                try:
+                    directory = os.open(component, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    raise LogUnavailable('absent') from None
+                except OSError as failure:
+                    if failure.errno in (errno.ENOTDIR, errno.ELOOP):
+                        raise LogUnavailable('unsafe') from None
+                    raise
+                stack.callback(os.close, directory)
+            yield BoundedLogStore(expected, directory)
 
     def _activity(self, stage):
         candidates = [stage.get('updated_at')]
-        if stage["status"] == "running" and (path := self._log_dir(stage)):
-            candidates.extend(p.stat().st_mtime for p in path.glob('*.json') if p.is_file())
+        if stage['status'] == 'running':
+            try:
+                with self._log_store(stage) as source:
+                    candidates.extend(source.paths.values())
+            except (LogUnavailable, OSError):
+                pass
         return max((t for v in candidates if (t := timestamp(v)) is not None), default=None)
 
     def snapshot(self, job_id=None):
@@ -206,24 +318,73 @@ class Dashboard:
             db.row_factory = sqlite3.Row
             db.execute('PRAGMA query_only=ON')
             db.execute('BEGIN')
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            tables = {r['name']: not r['wr'] for r in db.execute('PRAGMA main.table_list')
+                      if r['type'] == 'table'}
+            if job_id is not None:
+                keys = ('jobs', 'runs', 'deliveries')
+                actual = job_id
+                for table in keys:
+                    if table in tables:
+                        match = next((r[0] for r in db.execute(f'SELECT job_id FROM {table}')
+                                      if r[0] == job_id or run_key(r[0]) == job_id), None)
+                        if match is not None:
+                            actual = match
+                            break
 
-            def rows(table):
-                return [dict(r) for r in db.execute(f'SELECT * FROM {table}')] if table in tables else []
+            encoding = db.execute('PRAGMA encoding').fetchone()[0]
 
-            hashes = [(r['length'], r['digest']) for r in rows('redactions')]
+            def rows(table, *, exclude=(), text_fields=()):
+                if table not in tables:
+                    return
+                columns = [r['name'] for r in db.execute(f'PRAGMA table_info({table})')]
+                fields = [f for f in text_fields if f in columns]
+                select = ['"' + c.replace('"', '""') + '"' for c in columns
+                          if c not in exclude and c not in fields]
+                select.extend(f'typeof({f}) AS {f}' for f in fields)
+                select.append('rowid AS _rowid' if tables[table] else 'NULL AS _rowid')
+                where = job_id is not None and table != 'redactions'
+                query = f'SELECT {", ".join(select)} FROM {table}'
+                if where:
+                    query += ' WHERE job_id=?'
+                if table in ('attempts', 'stage_events'):
+                    query += ' ORDER BY _rowid'
+                limit = MAX_DELIVERY_BYTES if table == 'deliveries' else MAX_DETAIL_BYTES_PER_COLUMN
+                remaining = dict.fromkeys(fields, limit)
+                for record in db.execute(query, (actual,) if where else ()):
+                    row = dict(record)
+                    rowid = row.pop('_rowid')
+                    for field in fields:
+                        value = read_text(db, table, field, rowid, row[field],
+                                          remaining[field] if where else limit, encoding)
+                        if value not in (None, *STORED_OMISSIONS):
+                            remaining[field] -= len(value.encode(encoding))
+                        row[field] = value
+                    yield rowid, row
+
+            hashes = [(r['length'], r['digest']) for _, r in rows('redactions')]
             redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
-            jobs = {r['job_id']: r for r in rows('jobs')}
-            records = {r['job_id']: r for r in rows('runs')}
-            deliveries = {r['job_id']: json.loads(r['data']) for r in rows('deliveries')}
-            stages = rows('stages')
+            jobs = {r['job_id']: r for _, r in rows('jobs', exclude=('task',))}
+            records = {r['job_id']: r for _, r in rows('runs', text_fields=('error',))}
+            deliveries = {}
+            for _, row in rows('deliveries', text_fields=('data',)):
+                value = row['data']
+                if value not in STORED_OMISSIONS:
+                    try:
+                        value = json.loads(value)
+                        check_json_depth(value)
+                    except (ValueError, RecursionError, TypeError):
+                        value = JSON_OMITTED
+                deliveries[row['job_id']] = value if isinstance(value, dict) else {'checks': value}
+            detail_fields = ('output', 'tokens') if job_id is not None else ()
+            stages = [r for _, r in rows('stages', exclude=() if detail_fields else ('output', 'tokens'),
+                                         text_fields=(*detail_fields, 'error', 'log_path'))]
             attempts = defaultdict(list)
-            if job_id is not None and 'attempts' in tables:
-                for row in db.execute('SELECT rowid, * FROM attempts ORDER BY rowid'):
-                    attempt = dict(row)
-                    rowid = attempt.pop('rowid')
-                    attempts[attempt['job_id'], attempt['stage']].append((rowid, attempt))
-            events = rows('stage_events') if job_id is not None else []
+            events = defaultdict(list)
+            if job_id is not None:
+                for rowid, row in rows('attempts', text_fields=('detail',)):
+                    attempts[row['job_id'], row['stage']].append((rowid, row))
+                for _, row in rows('stage_events', text_fields=('data',)):
+                    events[row['job_id'], row['stage']].append(row)
         runs, navigation = [], []
         for jid in sorted(jobs.keys() | records.keys() | deliveries.keys()):
             if job_id is not None and jid != job_id and run_key(jid) != job_id:
@@ -288,20 +449,42 @@ class Dashboard:
                 run['stages'] = parts
                 for part in parts:
                     part.pop('log_path', None)  # filesystem paths are not an API contract
-                    part['tokens'] = json.loads(part['tokens']) if part.get('tokens') else None
                     end = part.get('finished_at')
                     part['duration_seconds'] = duration(
                         timestamp(part.get('started_at')), now if end is None else timestamp(end))
                     part['attempt_history'] = [row for _, row in attempts[jid, part['stage']]]
-                    part['events'] = []
-                    for event in events:
-                        if event['job_id'] == jid and event['stage'] == part['stage']:
-                            item = {**event, 'data': json.loads(event['data'])}
-                            item['data'].pop('log_path', None)
-                            if item['data'].get('tokens'):
-                                item['data']['tokens'] = json.loads(item['data']['tokens'])
-                            part['events'].append(item)
+                    part['events'] = events[jid, part['stage']]
             runs.append(run)
+        # Reserve bounded work for output independently of the metadata response pass.
+        outputs = {}
+        output_windows = OUTPUT_WINDOWS * 2
+        for run in runs:
+            for part in run.get('stages', ()):
+                output = part.pop('output', None)
+                status = 'absent'
+                if output is not None:
+                    if output not in STORED_OMISSIONS:
+                        field = Redactor(redactor.policy, cache=self.redaction_cache,
+                                         max_text=MAX_OUTPUT_TEXT)
+                        field.remaining_text = MAX_OUTPUT_TEXT * 2
+                        field.remaining_windows = min(OUTPUT_WINDOWS, output_windows)
+                        windows = field.remaining_windows
+                        output = field.clean(output)
+                        output_windows -= windows - field.remaining_windows
+                        if field.omissions:
+                            output = JSON_OMITTED if JSON_OMITTED in output else OMITTED
+                    status = 'omitted' if output in (*STORED_OMISSIONS, JSON_OMITTED) else 'complete'
+                    if status == 'complete' and len(output) > OUTPUT_PREVIEW:
+                        output = output[:OUTPUT_PREVIEW]
+                        status = 'preview'
+                outputs[run['job_id'], part['stage']] = (output, status)
+                part['tokens'] = redactor.json_record(part.get('tokens'))
+                for event in part['events']:
+                    data = event['data'] = redactor.json_record(event['data'])
+                    if isinstance(data, dict):
+                        data.pop('log_path', None)
+                        if 'tokens' in data and not isinstance(data['tokens'], dict):
+                            data['tokens'] = redactor.json_record(data['tokens'])
         result = redactor.clean(runs, redact_keys=False)
         if not isinstance(result, list):
             return []
@@ -337,6 +520,7 @@ class Dashboard:
                 if not isinstance(clean_part, dict):
                     continue
                 key = clean_part['stage_key'] = stage_key(original['job_id'], part['stage'])
+                clean_part['output'], clean_part['output_status'] = outputs[original['job_id'], part['stage']]
                 clean_times(clean_part, 'started_at', 'finished_at', 'updated_at')
                 history = clean_part['attempt_history']
                 if isinstance(history, list):
@@ -355,29 +539,78 @@ class Dashboard:
     def tail(self, job_id, stage):
         with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
             db.row_factory = sqlite3.Row
+            db.execute('BEGIN')
+            tables = {r['name']: not r['wr'] for r in db.execute('PRAGMA main.table_list')
+                      if r['type'] == 'table'}
+            if 'stages' not in tables:
+                return None
             actual = next((r[0] for r in db.execute('SELECT DISTINCT job_id FROM stages')
                            if r[0] == job_id or run_key(r[0]) == job_id), None)
-            row = next((r for r in db.execute('SELECT * FROM stages WHERE job_id=?', (actual,))
+            columns = {r['name'] for r in db.execute('PRAGMA table_info(stages)')}
+            log_kind = 'typeof(log_path)' if 'log_path' in columns else "'null'"
+            rowid = 'rowid' if tables['stages'] else 'NULL'
+            query = f'SELECT stage,seq,conversation_id,{log_kind},{rowid} FROM stages WHERE job_id=?'
+            row = next((r for r in db.execute(query, (actual,))
                         if stage_key(actual, r['stage']) == stage or r['stage'] == stage
                         or str(r['seq']) == stage), None)
             if row is None:
                 return None
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            encoding = db.execute('PRAGMA encoding').fetchone()[0]
+            log_path = read_text(db, 'stages', 'log_path', row[4], row[3], MAX_TEXT, encoding)
+            selected = {'conversation_id': row['conversation_id'], 'log_path': log_path}
             hashes = list(db.execute('SELECT length,digest FROM redactions')) if 'redactions' in tables else []
-        path = self._log_dir(dict(row))
-        if path is None:
-            return {'events': [], 'available': False}
-        # Fresh SDK reader avoids its per-instance file cache hiding new events.
-        source = BoundedLogStore(str(path.parent))
-        events = EventLog(source)[-200:]
-        # Expose event content, never serialized agent settings, secrets or environment maps.
-        redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
-        # Spend a cold-cache response budget on the newest activity first.
-        data = redactor.clean([{'kind': e.kind, 'timestamp': e.timestamp,
-                               'text': json.dumps(e.model_dump(mode='json', exclude={'llm_usage'}))}
-                              for e in reversed(events)], redact_keys=False)
-        return {'events': data[::-1], 'available': True,
-                'truncated': source.omitted or redactor.omissions > 0}
+        try:
+            with self._log_store(selected) as source:
+                return self._read_tail(source, hashes)
+        except LogUnavailable as failure:
+            return log_result(failure.args[0])
+        except OSError:
+            return log_result('read-error')
+
+    def _read_tail(self, source, hashes):
+        # The SDK can include filenames and validation messages in warnings.
+        # Filter only records originating in this request's SDK read.
+        thread = get_ident()
+
+        def private(_record):
+            return get_ident() != thread
+
+        event_store.logger.addFilter(private)
+        try:
+            log = event_store.EventLog(source)
+            redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
+            states, data, readable_events = set(), [], 0
+            # Spend a cold-cache response budget on the newest activity first.
+            for index in range(len(log) - 1, max(-1, len(log) - 201), -1):
+                try:
+                    event = log[index]
+                    if (isinstance(event, ConversationErrorEvent)
+                            and event.code == event_store.UNREADABLE_EVENT_FILE_CODE):
+                        raise LogUnavailable('decode-error')
+                    text = event.model_dump_json(exclude={'llm_usage'})
+                except LogUnavailable as failure:
+                    state = failure.args[0]
+                except OSError as failure:
+                    state = 'unsafe' if failure.errno == errno.ELOOP else 'read-error'
+                except (ValueError, RecursionError):
+                    state = 'decode-error'
+                else:
+                    data.append(redactor.clean({
+                        'kind': event.kind, 'timestamp': event.timestamp, 'text': text,
+                    }, redact_keys=False))
+                    readable_events += 1
+                    continue
+                states.add(state)
+                data.append({'kind': 'ConversationErrorEvent', 'timestamp': None,
+                             'text': f'UnreadableEventFile: {LOG_REASONS[state]}'})
+        finally:
+            event_store.logger.removeFilter(private)
+        if 'unsafe' in states:
+            return log_result('unsafe')
+        truncated = 'omitted' in states or redactor.omissions > 0
+        state = next((s for s in ('read-error', 'decode-error') if s in states), None)
+        return log_result(state or ('omitted' if truncated else 'available'), reversed(data),
+                          truncated=truncated, readable_events=readable_events)
 
     def agents(self):
         profiles = []

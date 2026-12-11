@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from .auth import check_profile
-from .config import ApiProfile, FactoryConfig, Profile
+from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
 from .environment import agent_environment, gitlab_environment
+from .fallback import ProviderFailure, FALLBACK_CODES, conflicts
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
 
@@ -143,31 +146,40 @@ class Coordinator:
                 f"use a new job id or the original task text"
             )
         rows = self.store.stages(job_id)
-        if rows and all(r.status == "completed" for r in rows):
-            self.store.finish_run(job_id, "completed")
-            return rows
-        self.store.begin_run(job_id, project_name)
+        if not rows or not all(r.status == "completed" for r in rows):
+            self.store.begin_run(job_id, project_name)
         workspace = Path(project.workspace).expanduser().resolve()
         rows = {r.stage: r for r in self.store.stages(job_id)}
         previous: StageRow | None = None
         for stage in project.stages:
             row = rows[stage.name]
-            if row.status == "completed":
-                previous = row
-                continue
             try:
+                peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
+                             "review": "implement"}.get(stage.role)
+                peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
+                authors = self.store.contributing_models(job_id, peers[-1].stage) if peers else None
+                if row.status == "completed":
+                    if peer_role:
+                        self.execute_stage(project_name, job_id, stage.name, "", workspace,
+                                           independent_from=authors, require_independent=True)
+                    previous = row
+                    continue
                 prompt = render(
                     stage.prompt, task=task,
                     previous_stage=previous.stage if previous else "",
                     previous_output=(previous.output or "") if previous else "",
                 )
-                self.execute_stage(project_name, job_id, stage.name, prompt, workspace)
+                self.execute_stage(project_name, job_id, stage.name, prompt, workspace,
+                    independent_from=authors,
+                    require_independent=bool(peer_role))
             except StageBlocked as exc:
-                self.store.block(job_id, stage.name, exc.code, str(exc))
+                self.store.block(job_id, stage.name, exc.code, str(exc),
+                                 no_retained_work=getattr(exc, "no_retained_work", False))
                 break
             except Exception as exc:  # persist, then stop: one stage at a time
                 self.store.block(
-                    job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}"
+                    job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}",
+                    no_retained_work=getattr(exc, "no_retained_work", False)
                 )
                 break
             previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
@@ -179,51 +191,248 @@ class Coordinator:
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None):
+        try:
+            return self._execute_stage(project_name, job_id, stage, prompt, workspace,
+                                       independent_from, require_independent, lease)
+        except Exception as exc:
+            code = getattr(exc, "code", type(exc).__name__)
+            error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
+            # The lease check shares a transaction with the stage and run terminal writes.
+            self.store.block_run(job_id, stage, code, error,
+                                 no_retained_work=getattr(exc, "no_retained_work", False),
+                                 lease=(lease.job_id, lease.owner) if lease else None)
+            raise
+
+    def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
+                       independent_from=None, require_independent=False, lease=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
-        if row.status != "completed":
-            if row.status == "running":
-                self.store.mark_interrupted(job_id, stage)
-            assignment = self.config.projects[project_name].roles[row.role]
-            self.store.reassign(
-                job_id, stage, assignment.profile,
-                assignment.model or self.config.profiles[assignment.profile].model,
-            )
-            row = next(r for r in self.store.stages(job_id) if r.stage == stage)
-        if require_independent and (
-            not independent_from or not row.model or independent_from == row.model
-        ):
-            raise StageBlocked("independent review requires different known model IDs", "ModelConflict")
+        forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
+                        else [independent_from]) if require_independent else set()
+        if require_independent and (not forbidden or None in forbidden or "" in forbidden):
+            raise StageBlocked("author has missing effective-model evidence", "ModelIdentityMissing")
         if row.status == "completed":
+            models = self.store.contributing_models(job_id, stage)
+            if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
+                raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
             return row
-        profile = self.config.profiles[row.profile]
-        if not self.skip_preflight:
-            check_profile(row.profile, profile, self.env)
-        if lease:
-            lease.check()
-        self.store.start_attempt(job_id, stage)
+        if row.status == "running":
+            self.store.mark_interrupted(job_id, stage)
+            # An interrupted turn may have contributed work without returning identity evidence.
+            if row.model is None:
+                self.store.stage_metadata(job_id, stage, {"model": None})
+        assignment = self.config.projects[project_name].roles[row.role]
+        requested = (assignment.profile, assignment.model or self.config.profiles[assignment.profile].model)
+        self.store.reassign(job_id, stage, row.profile, row.model, requested=requested)
+        chain = self.config.profile_chain(assignment.profile, assignment.fallback)
+        primary = self.config.profiles[assignment.profile]
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
-        try:
-            env = self.project_environment(project_name)
-            with agent_environment(env):
-                result = self.executor_factory(row.profile, profile, env).run_stage(
-                    prompt, workspace, assignment.model or profile.model,
-                    lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir,
-                )
-        except BaseException as exc:
-            if lease:
-                lease.check()
-            if hasattr(exc, "stage_metadata"):
-                self.store.stage_metadata(job_id, stage, exc.stage_metadata)
-            raise
+        env = self.project_environment(project_name)
+        reset = isinstance(primary, AcpProfile) and primary.partial_work == "reset"
         if lease:
             lease.check()
-        self.store.stage_metadata(job_id, stage, result.metadata)
-        effective = next(r for r in self.store.stages(job_id) if r.stage == stage).model
-        evidence = {**result.evidence, "input_sha": row.input_sha, "model": effective,
-                    "usage": result.metadata}
-        self.store.complete(job_id, stage, result.output, evidence)
-        return next(r for r in self.store.stages(job_id) if r.stage == stage)
+        no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
+        repair_epoch = len((self.store.delivery(job_id) or {}).get("repairs", []))
+        last_error = None
+        for name in chain:
+            profile = self.config.profiles[name]
+            model = requested[1] if name == assignment.profile else profile.model
+            if require_independent and conflicts(model, forbidden, api=isinstance(profile, ApiProfile)):
+                last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
+                self.store.fallback(job_id, stage, name, str(last_error))
+                continue
+            circuit = self.store.circuit(name)
+            if circuit:
+                last_error = StageBlocked(f"{name}: unavailable until {circuit['unavailable_until']} "
+                                          f"({circuit['reason']})", "ProfileUnavailable")
+                self.store.fallback(job_id, stage, name, str(last_error))
+                continue
+            # API per-call fallback belongs to the SDK, never this stage loop.
+            retries = profile.num_retries if isinstance(profile, AcpProfile) else 0
+            retry_records = [json.loads(a["detail"]) for a in self.store.attempt_log(job_id, stage)
+                             if a["outcome"] == "retry"]
+            retry_records = [r for r in retry_records if r["profile"] == name
+                             and r.get("repair", 0) == repair_epoch]
+            used = len(retry_records)
+            if retry_records:
+                self._wait(max(0, retry_records[-1]["not_before"] - time.time()), lease)
+            for retry in range(min(used, retries), retries + 1):
+                if lease:
+                    lease.check()
+                executor = None
+                entered = False
+                try:
+                    if not self.skip_preflight:
+                        check_profile(name, profile, self.env)
+                    self.store.start_attempt(job_id, stage, profile=name)
+                    no_retained_work = False
+                    with agent_environment(env):
+                        executor = self.executor_factory(name, profile, env)
+                    if isinstance(executor, (AcpExecutor, ApiExecutor)):
+                        executor.independent_models = forbidden
+                    if isinstance(executor, AcpExecutor):
+                        def checkpoint_metadata(data):
+                            if lease:
+                                lease.check()
+                            self.store.stage_metadata(job_id, stage, data)
+                        executor.on_metadata = checkpoint_metadata
+                    if isinstance(executor, ApiExecutor):
+                        executor.fallback_profiles = {n: self.config.profiles[n] for n in chain[chain.index(name) + 1:]
+                            if not require_independent or not conflicts(self.config.profiles[n].model, forbidden, api=True)}
+                    handoff = row.attempts or retry or name != assignment.profile
+                    attempt_prompt = prompt + (
+                        "\n\nThis is a fresh conversation after an interrupted or unavailable agent. "
+                        + ("Working tree was reset to the clean stage baseline." if reset else
+                           "Partial working-tree changes are preserved. Inspect and continue the existing work.")
+                        if handoff else "")
+                    with agent_environment(env):
+                        entered = True
+                        result = executor.run_stage(attempt_prompt, workspace, model,
+                            lambda cid: self.store.record_conversation(job_id, stage, cid), persistence_dir)
+                    entered = False
+                    if lease:
+                        lease.check()
+                    self._record_metadata(job_id, stage, name, result.metadata)
+                    actual_models = self.store.contributing_models(job_id, stage)
+                    if require_independent and (not actual_models or
+                            any(conflicts(m, forbidden, api=True) for m in actual_models)):
+                        raise StageBlocked("review requires verified independent models for every contributing turn",
+                                           "ModelConflict")
+                    if lease:
+                        lease.check()
+                    effective = next(r for r in self.store.stages(job_id) if r.stage == stage)
+                    self.store.complete(job_id, stage, result.output,
+                        {**result.evidence, "input_sha": row.input_sha, "model": effective.model,
+                         "profile": effective.profile, "requested_profile": requested[0],
+                         "requested_model": requested[1], "usage": result.metadata})
+                    return next(r for r in self.store.stages(job_id) if r.stage == stage)
+                except BaseException as exc:
+                    if lease:
+                        lease.check()
+                    if hasattr(exc, "stage_metadata"):
+                        self._record_metadata(job_id, stage, name, exc.stage_metadata)
+                        if exc.stage_metadata.get("contributed") is False:
+                            no_retained_work = True
+                    elif entered:
+                        # An entered executor without evidence may have changed the tree: checkpoint
+                        # the unknown author before any retry or fallback can replace this attempt.
+                        self.store.stage_metadata(job_id, stage, {"model": None})
+                    exc.no_retained_work = no_retained_work
+                    if not isinstance(exc, Exception):
+                        raise
+                    if isinstance(profile, ApiProfile):
+                        if executor is None and getattr(exc, "code", None) == "ApiKeyMissing":
+                            last_error = exc
+                            self.store.fallback(job_id, stage, name, f"ApiKeyMissing: {exc}")
+                            break
+                        raise
+                    if not isinstance(exc, ProviderFailure) and getattr(exc, "code", None) not in FALLBACK_CODES:
+                        raise
+                    last_error = exc
+                    if lease:
+                        lease.check()
+                    if reset:
+                        self._baseline(job_id, stage, workspace, restore=True)
+                        no_retained_work = exc.no_retained_work = True
+                    if (isinstance(exc, ProviderFailure) and exc.transient and not exc.sdk_retried
+                            and retry < retries):
+                        delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
+                        # Record before waiting; a restart does not erase a failed attempt.
+                        self.store.log_attempt(job_id, stage, "retry", json.dumps(
+                            {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
+                             "not_before": time.time() + delay}))
+                        if lease:
+                            lease.check()
+                        self._wait(delay, lease)
+                        continue
+                    until = None
+                    if isinstance(exc, ProviderFailure) and exc.code in ("UsageLimit", "ProviderUnavailable"):
+                        until = exc.reset_at if exc.reset_at and exc.reset_at > time.time() else time.time() + profile.cooldown
+                    self.store.fallback(job_id, stage, name, f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", until)
+                    break
+        error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
+        error.no_retained_work = no_retained_work
+        raise error
+
+    def _record_metadata(self, job_id, stage, name, metadata):
+        for fallback in metadata.get("fallbacks", []):
+            self.store.fallback(job_id, stage, name,
+                                f"{fallback['reason']} -> {fallback['profile']}")
+        self.store.stage_metadata(job_id, stage, metadata)
+
+    @staticmethod
+    def _wait(delay, lease):
+        while delay > 0:
+            if lease:
+                lease.check()
+            interval = min(delay, 30)
+            time.sleep(interval)
+            delay -= interval
+
+    def _baseline(self, job_id, stage, workspace, *, restore):
+        from .scm import git
+        env = self.project_environment(self.store.job(job_id)["project"])
+        row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
+                                    (job_id, stage)).fetchone()
+        if row is None:
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
+                raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
+            sha = git(workspace, "rev-parse", "HEAD", env=env)
+            self._reset_hazard(workspace, sha, env=env)
+            with self.store.db:
+                current = next(r for r in self.store.stages(job_id) if r.stage == stage)
+                models = current.models or ("[null]" if current.attempts else "[]")
+                self.store.db.execute(
+                    "INSERT INTO stage_baselines (job_id,stage,sha,models,captured_attempt) VALUES (?,?,?,?,?)",
+                    (job_id, stage, sha, models, current.attempts))
+        elif restore:
+            if (row["captured_attempt"] is None
+                    and None in self.store.contributing_models(job_id, stage)
+                    and None not in json.loads(row["models"])):
+                raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
+                                   "ModelIdentityMissing")
+            self._reset_hazard(workspace, row[0], env=env)
+            git(workspace, "reset", "--hard", row[0], env=env)
+            git(workspace, "clean", "-fd", env=env)
+            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
+                raise StageBlocked("reset left work outside the saved baseline; contributors retained",
+                                   "DirtyWorkspace")
+            with self.store.db:
+                self.store.db.execute("UPDATE stages SET models=?, model=NULL WHERE job_id=? AND stage=?",
+                                      (row[1], job_id, stage))
+            return True
+        return False
+
+    def _reset_hazard(self, workspace, sha, *, env=None):
+        """Block before a hard reset could delete work that it cannot verify.
+
+        Submodules and nested repositories hold state outside the parent's status, and a checkout
+        replaces a directory (with its ignored files) when a baseline file occupies that path.
+        """
+        from .scm import git
+        env = self.agent_env if env is None else env
+        listing = lambda *args: [e for e in git(workspace, *args, env=env).split("\0") if e]
+        tree, index = listing("ls-tree", "-r", "-z", sha), listing("ls-files", "-s", "-z")
+        if any(entry.startswith("160000 ") for entry in tree + index):
+            raise StageBlocked("reset policy does not support submodules; contributors retained", "DirtyWorkspace")
+        tracked = {entry.split("\t", 1)[1] for entry in index}
+        checked = set()
+        for entry in tree:
+            path = Path(entry.split("\t", 1)[1])
+            target = workspace / path
+            unsafe = target.is_dir() and not target.is_symlink()
+            for parent in path.parents:
+                if parent in checked or str(parent) == ".":
+                    continue
+                checked.add(parent)
+                ancestor = workspace / parent
+                if ancestor.is_dir() and not ancestor.is_symlink():
+                    unsafe = unsafe or (ancestor / ".git").exists()
+                elif ancestor.exists() or ancestor.is_symlink():
+                    unsafe = unsafe or str(parent) not in tracked
+            if unsafe:
+                raise StageBlocked(f"reset would replace unverified work at {path}; contributors retained",
+                                   "DirtyWorkspace")
 
     def tick(self, project_name, scm=None):
         from .delivery import Delivery

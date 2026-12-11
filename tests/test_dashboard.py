@@ -15,19 +15,21 @@ from urllib.request import Request, urlopen
 
 import pytest
 from openhands.sdk import Message, TextContent
+from openhands.sdk.conversation import event_store
 from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.conversation.event_store import EventLog
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.utils.metrics import Metrics
 
+import oh_factory.dashboard as dashboard_module
 import oh_factory.redaction as redaction_module
 from oh_factory.config import load_config
 from oh_factory.coordinator import Coordinator
 from oh_factory.dashboard import Dashboard, Notifications, make_server, notify_macos
 from oh_factory.errors import ConfigError, StageBlocked
 from oh_factory.executors import ApiExecutor
-from oh_factory.redaction import Redactor
+from oh_factory.redaction import JSON_OMITTED, Redactor
 from oh_factory.state import StateStore
 
 from conftest import StubConversation
@@ -85,7 +87,7 @@ def test_http_refresh_read_only_and_static_bundle(dashboard):
         before = disk_snapshot(dash.path.parent)
         assert get(base + '/api/runs')[0]['status'] == 'running'
         detail = get(base + '/api/run?id=fixture')
-        assert detail['stages'][0]['model'] == 'fake-default'
+        assert detail['stages'][0]['model'] is None  # no executor-reported identity yet
         assert detail['elapsed_seconds'] >= 0
         assert detail['stages'][0]['duration_seconds'] >= 0
         assert detail['stages'][0]['events'][0]['event'] == 'started'
@@ -195,11 +197,15 @@ def test_log_paths_and_symlinks_cannot_read_arbitrary_files(dashboard, tmp_path)
     root, _ = event_log(dash, store)
     store.db.execute('UPDATE stages SET log_path=?', (str(tmp_path),))
     store.db.commit()
-    assert not dash.tail('fixture', 'implement')['available']
+    assert dash.tail('fixture', 'implement')['state'] == 'unsafe'
     store.db.execute('UPDATE stages SET log_path=NULL')
     store.db.commit()
     (root / 'events' / 'leak.json').symlink_to(dash.path)
-    assert not dash.tail('fixture', 'implement')['available']
+    assert dash.tail('fixture', 'implement')['state'] == 'unsafe'
+    (root / 'events' / 'leak.json').unlink()
+    (root / 'events').rename(root / 'original-events')
+    (root / 'events').symlink_to(root / 'original-events', target_is_directory=True)
+    assert dash.tail('fixture', 'implement')['state'] == 'unsafe'
 
 
 def test_redaction_across_errors_output_evidence_and_logs_with_different_env(dashboard, monkeypatch):
@@ -546,7 +552,8 @@ def test_old_database_served_without_migration_and_migration_preserves_attempts(
     assert legacy.snapshot('orphan')[0]['error_code'] == 'CheckoutFailed'
     assert path.read_bytes() == before
     migrated = StateStore(path)
-    assert migrated.stages('old')[0].model == 'old-model'
+    assert migrated.stages('old')[0].model is None
+    assert migrated.stages('old')[0].configured_model == 'old-model'
     assert [r['outcome'] for r in migrated.attempt_log('old', 'implement')] == ['completed']
     migrated.close()
     reopened = StateStore(path)
@@ -742,10 +749,10 @@ def test_default_acp_model_retry_does_not_reassign_or_force_reported_default(mix
     second = c.run_job('demo', 'retry', 'work')[0]
     assert second.status == 'completed' and second.model == 'fake-default'
     assert second.attempts == 2
-    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['blocked', 'completed']
+    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['fallback', 'blocked', 'completed']
     events = [dict(r) for r in store.db.execute('SELECT * FROM stage_events ORDER BY at')]
-    assert [r['event'] for r in events] == ['started', 'blocked', 'started', 'finished']
-    assert json.loads(events[2]['data'])['model'] is None
+    assert [r['event'] for r in events] == ['started', 'fallback', 'blocked', 'started', 'finished']
+    assert json.loads(events[-2]['data'])['model'] is None
     assert json.loads(events[-1]['data'])['model'] == 'fake-default'
     store.close()
 
@@ -813,12 +820,12 @@ def test_cookie_headers_hide_all_credentials_across_http(dashboard, header, form
 
 
 def test_dashboard_omits_oversized_values_without_scanning_or_leaking(dashboard, monkeypatch):
-    from oh_factory.redaction import MAX_TEXT, OMITTED
+    from oh_factory.redaction import MAX_TEXT
     dash, store = dashboard
     seed(store)
     secret = 'opaque-secret-spanning-the-cutoff'
     store.capture_environment({'OPAQUE': secret})
-    text = 'a' * (MAX_TEXT - 10) + secret + 'z' * 10000
+    text = 'a' * (MAX_TEXT - 10) + secret + 'z' * redaction_module.MAX_OUTPUT_TEXT
     store.complete('fixture', 'implement', text, {})
     event_log(dash, store, text)
     scanned = []
@@ -830,7 +837,8 @@ def test_dashboard_omits_oversized_values_without_scanning_or_leaking(dashboard,
     with http(dash) as base:
         detail = get(base + '/api/run?id=fixture')
         tail = get(base + '/api/log?id=fixture&stage=implement')
-    assert detail['stages'][0]['output'] == OMITTED
+    assert detail['stages'][0]['output'] == dashboard_module.STORED_OUTPUT_LIMIT
+    assert detail['stages'][0]['output_status'] == 'omitted'
     assert tail['truncated']
     assert secret not in json.dumps([detail, tail])
     assert max(scanned) <= MAX_TEXT
@@ -891,6 +899,270 @@ def test_exhausted_fingerprint_budget_is_terminal_for_json():
     redactor = Redactor(environments=[{'OPAQUE': 'fixture-value'}])
     redactor.remaining_windows = 0
     assert redactor.clean('{"public":"activity"}') == OMITTED
+
+
+def test_raw_fingerprint_covers_credential_wrapping_embedded_json(dashboard):
+    dash, store = dashboard
+    seed(store)
+    secret = 'fixture-prefix {"accessToken":"synthetic-token"} fixture-suffix'
+    secondary = '{"a":1,"b":"fixture-json-member"}'
+    store.capture_environment({'OUTER': secret, 'INNER': secondary, 'NUMBER': '876543210'})
+    text = 'Start ' + secret + ' finish. Example {"public": 17}'
+    store.complete('fixture', 'implement', text, {})
+    event_log(dash, store, text)
+    with http(dash) as base:
+        stage = get(base + '/api/run?id=fixture')['stages'][0]
+        tail = get(base + '/api/log?id=fixture&stage=implement')
+    assert stage['output'] == 'Start [REDACTED] finish. Example {"public": 17}'
+    assert 'Start [REDACTED] finish.' in tail['events'][0]['text']
+    encoded = json.dumps([stage, tail])
+    assert all(piece not in encoded for piece in ('fixture-prefix', 'synthetic-token', 'fixture-suffix'))
+    # Raw numeric matching must leave normalized matching intact for its containing object.
+    redactor = Redactor(environments=[{'INNER': secondary, 'NUMBER': '1'}])
+    assert json.loads(redactor.clean('{"normal": {"b": "fixture-json-member", "a": 1}}')) == {
+        'normal': '[REDACTED]'}
+
+
+def test_long_markdown_output_gets_its_own_budget_and_safe_preview(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    secret = 'fixture-preview-credential-spanning-the-cutoff'
+    # Fingerprints come from the persisted registry. Distinct lengths affect actual scan work.
+    registry = {f'V_{n}': 'Q' * (n - 6) + f'{n:06}' for n in range(10, 70)}
+    store.capture_environment({**registry, 'CUTOVER': secret})
+    heading = '# Plan\n\nUse the existing reader.\n\n```json\n{"preview": true}\n```\n\n'
+    prose = heading + '- Verify the saved evidence.\n' * 215
+    prose += ' ' * (dashboard_module.OUTPUT_PREVIEW - len(prose) - 7)
+    plan = prose + secret + '\n' + registry['V_69'] + '\n'
+    plan = (plan + '- Preserve the complete saved plan.\n' * 400)[:13585]
+    assert len(plan) == 13585
+    store.complete('fixture', 'implement', plan, {})
+    # This response budget cannot admit the plan through the ordinary metadata pass.
+    monkeypatch.setattr(redaction_module, 'MAX_RESPONSE_TEXT', 512)
+    before = disk_snapshot(dash.path.parent)
+    with http(dash) as base:
+        for _ in range(2):
+            data = get(base + '/api/run?id=fixture')['stages'][0]
+            assert data['output_status'] == 'preview'
+            assert data['output'].startswith(heading)
+            assert len(data['output']) == dashboard_module.OUTPUT_PREVIEW
+            assert secret[:7] not in data['output']
+            assert registry['V_69'] not in data['output']
+    assert disk_snapshot(dash.path.parent) == before
+    # A registered value of the longest fixture length is masked inside the admitted preview too.
+    store.complete('fixture', 'implement', heading + registry['V_69'] + '\n' + prose, {})
+    assert '[REDACTED]' in dash.snapshot('fixture')[0]['stages'][0]['output']
+    # A policy that cannot be scanned completely yields a safe omission.
+    monkeypatch.setattr(dashboard_module, 'OUTPUT_WINDOWS', 200)
+    dash.redaction_cache.activate(None)
+    output = dash.snapshot('fixture')[0]['stages'][0]
+    assert output['output_status'] == 'omitted'
+    assert output['output'] == redaction_module.OMITTED
+
+
+def test_dashboard_reads_only_admitted_requested_sqlite_text(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    seed(store, 'unrequested')
+    store.complete('unrequested', 'implement', 'unrequested output', {'detail': 'unrequested attempt'})
+    with store.db:
+        store.db.execute("UPDATE stages SET output=CAST(zeroblob(?) AS TEXT) WHERE job_id='fixture'",
+                         (64 * 1024 * 1024,))
+    sizes, byte_reads = [], []
+    connect = sqlite3.connect
+
+    class Blob:
+        def __init__(self, inner, table, column, rowid):
+            self.inner, self.key = inner, (table, column, rowid)
+
+        def __len__(self):
+            size = len(self.inner)
+            sizes.append((*self.key, size))
+            return size
+
+        def read(self, *args):
+            assert len(self.inner) <= redaction_module.MAX_TEXT
+            data = self.inner.read(*args)
+            byte_reads.append((*self.key, len(data)))
+            return data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.inner.close()
+
+    class Connection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith('SELECT') and 'FROM stages' in sql:
+                def inspect_row(cursor, values):
+                    assert all(not isinstance(v, str) or len(v) <= redaction_module.MAX_TEXT for v in values)
+                    return sqlite3.Row(cursor, values)
+                cursor.row_factory = inspect_row
+            return cursor
+
+        def blobopen(self, table, column, rowid, **kwargs):
+            assert kwargs['readonly']
+            return Blob(super().blobopen(table, column, rowid, **kwargs), table, column, rowid)
+
+    stages = dict(store.db.execute('SELECT job_id,rowid FROM stages'))
+    with dash.path.open('rb') as db_file:
+        before = hashlib.file_digest(db_file, 'sha256').digest()
+    monkeypatch.setattr(dashboard_module.sqlite3, 'connect',
+                        lambda *args, **kwargs: connect(*args, **kwargs, factory=Connection))
+    with http(dash) as base:
+        handle = next(r['run_key'] for r in get(base + '/api/runs') if r['job_id'] == 'fixture')
+        assert not sizes or all(column not in ('output', 'detail') for _, column, _, _ in sizes)
+        stage = get(base + '/api/run?id=' + handle)['stages'][0]
+        assert get(base + f'/api/log?id={handle}&stage={stage["stage_key"]}')['state'] == 'absent'
+    assert stage['output'] == dashboard_module.STORED_OUTPUT_LIMIT
+    assert stage['output_status'] == 'omitted'
+    assert ('stages', 'output', stages['fixture'], 64 * 1024 * 1024) in sizes
+    assert not any(column == 'output' for _, column, _, _ in byte_reads)
+    assert not any(table == 'stages' and rowid == stages['unrequested']
+                   for table, _, rowid, _ in sizes)
+    assert not any(table == 'attempts' for table, _, _, _ in sizes)
+    with dash.path.open('rb') as db_file:
+        assert hashlib.file_digest(db_file, 'sha256').digest() == before
+
+
+def test_rowidless_stage_output_has_a_safe_unavailable_reason(dashboard, tmp_path):
+    dash, _ = dashboard
+    path = tmp_path / 'rowidless.db'
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE jobs(job_id TEXT PRIMARY KEY, project TEXT, created_at REAL);
+            CREATE TABLE stages(job_id TEXT, stage TEXT, seq INTEGER, status TEXT,
+                                output TEXT, PRIMARY KEY(job_id, stage)) WITHOUT ROWID;
+            INSERT INTO jobs VALUES ('fixture', 'demo', 100);
+            INSERT INTO stages VALUES ('fixture', 'implement', 0, 'completed', 'unreadable legacy output');
+        """)
+    before = path.read_bytes()
+    with http(Dashboard(dash.config, path)) as base:
+        body, run = read_run(base, detail=True)
+    assert run['status'] == 'completed'
+    assert run['stages'][0]['output'] == dashboard_module.STORED_TEXT_UNAVAILABLE
+    assert run['stages'][0]['output_status'] == 'omitted'
+    assert b'unreadable legacy output' not in body
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('bad_json', ['{"broken":', '{"nested":' + '[' * 1100 + '0' + ']' * 1100 + '}'],
+                         ids=['malformed', 'deep'])
+def test_invalid_sqlite_json_is_local_to_each_field(dashboard, bad_json):
+    dash, store = dashboard
+    seed(store)
+    store.seed_job('fixture', 'demo', 'a brief', [
+        {'stage': 'review', 'role': 'review', 'profile': 'codex'}])
+    plan = '# Review plan\n\nExample: {"safe": [17, 19]}\n'
+    store.complete('fixture', 'review', plan, {})
+    outer = json.dumps({'tokens': bad_json, 'error': 'public event evidence',
+                        'log_path': 'private-path-fixture'})
+    with store.db:
+        store.db.execute("UPDATE stages SET tokens=?,output=? WHERE stage='implement'",
+                         (bad_json, '{"nested":' + '[' * 1100 + '0' + ']' * 1100 + '}'))
+        store.db.execute("UPDATE stages SET seq=1 WHERE stage='review'")
+        store.db.executemany('INSERT INTO stage_events VALUES (?,?,?,?,?,?)',
+                             [('fixture', 'implement', 1, 'bad', 100., bad_json),
+                              ('fixture', 'implement', 1, 'nested-token', 101., outer)])
+    before = disk_snapshot(dash.path.parent)
+    with http(dash) as base:
+        body, run = read_run(base, detail=True)
+    broken, sibling = run['stages']
+    assert broken['output'] == broken['tokens'] == JSON_OMITTED
+    assert broken['output_status'] == 'omitted'
+    assert broken['events'][-2]['data'] == JSON_OMITTED
+    assert broken['events'][-1]['data'] == {'tokens': JSON_OMITTED, 'error': 'public event evidence'}
+    assert sibling['output'] == plan
+    assert sibling['output_status'] == 'complete'
+    assert b'private-path-fixture' not in body
+    assert disk_snapshot(dash.path.parent) == before
+
+
+def test_directory_cap_stops_scan_before_sdk_index_or_activity_walk(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    root, _ = event_log(dash, store)
+    for n in range(30):
+        (root / 'events' / f'fixture-unexpected-{n}').touch()
+    monkeypatch.setattr(dashboard_module, 'MAX_LOG_ENTRIES', 12)
+    scan = os.scandir
+    counts = []
+
+    @contextmanager
+    def count_entries(path):
+        def counted(entries):
+            for entry in entries:
+                counts[-1] += 1
+                yield entry
+
+        with scan(path) as entries:
+            counts.append(0)
+            yield counted(entries)
+
+    before = disk_snapshot(dash.path.parent)
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_module.os, 'scandir', count_entries)
+        patch.setattr(event_store, 'EventLog', lambda *_: pytest.fail('SDK index built for oversized directory'))
+        assert dash.snapshot('fixture')
+        with http(dash) as base:
+            tail = get(base + '/api/log?id=fixture&stage=implement')
+    assert counts == [13, 13]
+    assert tail['state'] == 'directory-limit'
+    assert not tail['available'] and not tail['events']
+    assert disk_snapshot(dash.path.parent) == before
+
+
+def test_log_load_states_and_diagnostics_recover_with_valid_sdk_sibling(dashboard, monkeypatch, caplog):
+    dash, store = dashboard
+    seed(store)
+    caplog.set_level('WARNING', logger=event_store.logger.name)
+    with http(dash) as base:
+        url = base + '/api/log?id=fixture&stage=implement'
+        missing = get(url)
+        assert missing['state'] == 'absent' and not missing['retryable']
+        root, _ = event_log(dash, store, 'readable sibling event')
+        bad = root / 'events' / f'event-00001-{uuid.uuid4()}.json'
+        marker = 'synthetic-invalid-kind-marker'
+        bad.write_text(json.dumps({'kind': marker, 'source': 'agent'}))
+        private_filename = 'synthetic-private-filename.json'
+        (root / 'events' / private_filename).touch()
+        before = disk_snapshot(dash.path.parent)
+        with monkeypatch.context() as patch:
+            def failed_list(path):
+                raise PermissionError(f'cannot list {root}/{private_filename}')
+            patch.setattr(dashboard_module.os, 'scandir', failed_list)
+            unreadable = get(url)
+        assert unreadable['state'] == 'read-error' and unreadable['retryable']
+        assert not unreadable['available'] and not unreadable['events']
+        broken = get(url)
+        assert broken['state'] == 'decode-error' and broken['retryable']
+        assert broken['readable_events'] == 1
+        assert 'Retrying on refresh' in broken['reason']
+        assert 'readable sibling event' in broken['events'][0]['text']
+        with monkeypatch.context() as patch:
+            open_file = os.open
+
+            def failed_read(path, *args, **kwargs):
+                if path == bad.name:
+                    raise PermissionError(f'cannot read {bad}')
+                return open_file(path, *args, **kwargs)
+
+            patch.setattr(dashboard_module.os, 'open', failed_read)
+            failed_event = get(url)
+        assert failed_event['state'] == 'read-error' and failed_event['retryable']
+        assert failed_event['readable_events'] == 1
+        assert 'readable sibling event' in failed_event['events'][0]['text']
+        assert private_filename not in caplog.text
+        for secret in (marker, private_filename, str(root), bad.name):
+            assert secret not in caplog.text
+            assert secret not in json.dumps([unreadable, broken, failed_event])
+        assert disk_snapshot(dash.path.parent) == before
+        bad.unlink()
+        recovered = get(url)
+        assert recovered['state'] == 'available' and not recovered['retryable']
+        assert 'readable sibling event' in recovered['events'][0]['text']
 
 
 def test_large_fingerprint_registry_returns_bounded_fresh_http_log_tails(dashboard):
@@ -1040,7 +1312,7 @@ def test_strict_json_preserves_structured_token_redaction(dashboard, cost, expec
     assert stage["tokens"] == "[REDACTED]"
     assert b"87654321012345" not in body
     assert stage["cost"] == expected
-    assert stage["model"] == "fake-default"
+    assert stage["model"] is None  # The fixture has not reported an effective model.
 
 
 def seed_review_retry(store):

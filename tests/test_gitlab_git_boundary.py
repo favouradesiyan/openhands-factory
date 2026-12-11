@@ -154,3 +154,25 @@ def test_delivery_does_not_save_unverified_base(delivery, monkeypatch):
     assert result["error_code"] == "CheckoutSourceUnverified"
     assert "base_sha" not in result and "checkout_source" not in result
     assert agents.calls == []
+
+
+def test_gitlab_fallback_baseline_and_reset_use_workspace_environment(delivery, tmp_path, monkeypatch):
+    from oh_factory.coordinator import Coordinator
+
+    cfg, store, _, agents, _ = delivery
+    cfg.projects["demo"].scm = "gitlab"
+    workspace, runner = tmp_path / "reset-work", tmp_path / "reset-runner"
+    expected = repository(workspace, "approved base")
+    runner_sha = repository(runner, "runner base")
+    monkeypatch.setenv("GIT_DIR", str(runner / ".git"))
+    coordinator = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    store.seed_job("reset", "demo", "fixture", [
+        {"stage": "implementer", "role": "implementer", "profile": "implementer", "model": "test"}])
+    coordinator._baseline("reset", "implementer", workspace, restore=False)
+    assert store.db.execute("SELECT sha FROM stage_baselines WHERE job_id='reset'").fetchone()[0] == expected
+    (workspace / "partial.txt").write_text("discard this failed attempt")
+    assert coordinator._baseline("reset", "implementer", workspace, restore=True)
+    assert not (workspace / "partial.txt").exists()
+    env = coordinator.project_environment("demo")
+    assert git(workspace, "rev-parse", "HEAD", env=env) == expected
+    assert git(runner, "rev-parse", "HEAD", env=env) == runner_sha
