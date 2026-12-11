@@ -245,9 +245,8 @@ class StateStore:
                             proven.setdefault(event["attempt"], [])
                     except (TypeError, ValueError, KeyError):
                         continue
-                discarded = self._discarded_review_attempt(job_id, row)
-
                 def reconcile(models, through):
+                    discarded = self._discarded_review_attempt(job_id, row, through)
                     ids = json.loads(models or ("[null]" if through else "[]"))
                     ids = list(dict.fromkeys(m if isinstance(m, str) and m.strip() else None for m in ids))
                     if discarded and through == discarded and models is None:
@@ -276,9 +275,9 @@ class StateStore:
                                     (reconcile(baseline["models"], baseline["captured_attempt"]),
                                      job_id, row["stage"]))
 
-    def _discarded_review_attempt(self, job_id, row):
+    def _discarded_review_attempt(self, job_id, row, through):
         """Recognize the old runner's explicit review-discard receipt, never author work."""
-        if row["stage"] != "diff_reviewer" or row["role"] != "diff_reviewer":
+        if through is None or row["stage"] != "diff_reviewer" or row["role"] != "diff_reviewer":
             return 0
         try:
             data = self.delivery(job_id) or {}
@@ -289,7 +288,7 @@ class StateStore:
                 receipt = data["feedback_receipts"][repair["receipt"]]
                 job, stage, attempt = repair["prior_review_evidence"].rsplit(":", 2)
                 if (job == job_id and stage == row["stage"] and receipt["status"] in ("confirmed", "repaired")
-                        and 0 < int(attempt) <= row["attempts"]):
+                        and 0 < int(attempt) <= min(through, row["attempts"])):
                     discarded = max(discarded, int(attempt))
             if discarded == row["attempts"] and row["models"] is None:
                 repair = data["repair"]

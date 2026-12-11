@@ -219,3 +219,24 @@ def test_baseline_proof_uses_only_history_through_capture(tmp_path):
     assert store.contributing_models("j", "implement") == ["old-alias", None]
     assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["old-alias"]
     assert store.attempt_log("j", "implement") == before and store.stages("j")[0].attempts == 2
+
+
+
+def test_future_review_discard_cannot_contaminate_an_earlier_baseline(tmp_path):
+    store = StateStore(tmp_path / "state.db")
+    seed(store, "diff_reviewer", "diff_reviewer")
+    for attempt, model in enumerate(("first", "second", "third"), 1):
+        store.start_attempt("j", "diff_reviewer")
+        store.stage_metadata("j", "diff_reviewer", {"model": model})
+        store.complete("j", "diff_reviewer", "approved", {"executor": "api:reviewer",
+                       "usage": {"model": model, "models": [model]}})
+        if attempt == 1:
+            with store.db:
+                store.db.execute("INSERT INTO stage_baselines VALUES ('j','diff_reviewer','saved-sha','[\"first\"]',1)")
+    store.save_delivery("j", {"repairs": [{"receipt": "r", "prior_review_evidence": "j:diff_reviewer:2"}],
+                              "feedback_receipts": {"r": {"status": "repaired"}}})
+    with store.db:
+        store.db.execute("UPDATE stages SET identity_version=0,models='[\"third\"]'")
+    store.reconcile_model_identity("j")
+    assert store.contributing_models("j", "diff_reviewer") == ["third"]
+    assert json.loads(store.db.execute("SELECT models FROM stage_baselines").fetchone()[0]) == ["first"]
