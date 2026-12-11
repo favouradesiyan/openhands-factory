@@ -263,7 +263,7 @@ def test_proven_no_contribution_can_retry_only_clean_owned_checkout(initial, ext
             (workspace / 'fixed.txt').write_text('repair')
     agents.hooks.update(implementer=implement, diff_reviewer=review)
     stopped = submit(d)
-    assert stopped['initial_repair']['clean_retry'] == {'stage': 'implementer', 'attempt': 2}
+    assert stopped['initial_repair']['clean_retry'] == {'proof_version': 1, 'stage': 'implementer', 'attempt': 2}
     if external_edit:
         (Path(stopped['workspace']) / 'unattributed.txt').write_text('external')
     calls = list(agents.calls)
@@ -354,7 +354,7 @@ def test_fallback_retry_requires_every_attempt_to_be_noncontributing(initial, pr
     c.executor_factory = with_fallback
     stopped = submit(d)
     p = stopped['initial_repair']
-    assert stopped['error_code'] == 'ACPAuthRequired'
+    assert stopped['error_code'] == ('WorkspaceDrainRequired' if primary_contributed else 'ACPAuthRequired')
     ws = Path(stopped['workspace'])
     assert git(ws, 'status', '--porcelain') == ''
     assert len(p['receipts']) == 1
@@ -367,7 +367,7 @@ def test_fallback_retry_requires_every_attempt_to_be_noncontributing(initial, pr
         assert result['error_code'] == 'WorkspaceDrainRequired' and not retry_entered.is_set()
         assert git(ws, 'rev-parse', 'HEAD') == head
     else:
-        assert p['clean_retry'] == {'stage': 'implementer', 'attempt': 3}
+        assert p['clean_retry'] == {'proof_version': 1, 'stage': 'implementer', 'attempt': 3}
         assert result['status'] == 'dry-run'
 
 def test_restart_of_proven_blocked_retry_before_new_attempt(initial, monkeypatch):
@@ -380,7 +380,7 @@ def test_restart_of_proven_blocked_retry_before_new_attempt(initial, monkeypatch
             raise StageBlocked('preflight refused before the next attempt', 'ApiKeyMissing')
     monkeypatch.setattr(coordinator, 'check_profile', preflight)
     stopped = submit(d)
-    assert stopped['initial_repair']['clean_retry'] == {'stage':'implementer','attempt':1}
+    assert stopped['initial_repair']['clean_retry'] == {'proof_version': 1, 'stage':'implementer','attempt':1}
     assert stopped['error_code'] == 'ApiKeyMissing'
     c.skip_preflight = True
     def implement(ws):
@@ -401,3 +401,81 @@ def test_restart_of_proven_blocked_retry_before_new_attempt(initial, monkeypatch
     result = submit(d)
     assert result['initial_repair']['receipts'] == before['initial_repair']['receipts']
     assert result['status'] == 'dry-run'
+
+
+@pytest.mark.parametrize('role', ['planner', 'plan_reviewer', 'implementer', 'diff_reviewer'])
+@pytest.mark.parametrize('failure_kind', ['retry', 'fallback'])
+def test_initial_uncertain_attempt_stops_before_another_executor(initial, role, failure_kind):
+    from oh_factory.fallback import ProviderFailure
+    d, _, _ = initial
+    cfg, store, scm, agents, coord = d
+    cfg.profiles[role] = AcpProfile(kind='acp', provider='codex', model=cfg.profiles[role].model,
+        fallback=['alternate'], num_retries=1 if failure_kind == 'retry' else 0, retry_backoff=0)
+    cfg.profiles['alternate'] = AcpProfile(kind='acp', provider='codex', model='alternate-model')
+    def uncertain(_):
+        raise ProviderFailure('provider failed during its turn', 'TransientError', transient=True)
+    agents.hooks[role] = uncertain
+    stopped = submit(d)
+    assert stopped['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls.count(role) == 1 and 'alternate' not in agents.calls
+    assert stopped['initial_repair']['drain_required']
+    assert 'clean_retry' not in stopped['initial_repair']
+    before = list(agents.calls)
+    assert submit(reopen(initial))['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls == before
+
+
+@pytest.mark.parametrize('role', ['planner', 'plan_reviewer', 'implementer', 'diff_reviewer'])
+def test_unfinished_dispatch_checks_all_role_attempts(initial, monkeypatch, role):
+    d = initial[0]
+    store, agents, coord = d[1], d[3], d[4]
+    original = coord.execute_stage
+    def historical_dispatch(project, job, stage, *args, **kwargs):
+        if stage == role:
+            # Reproduce a prior runner crashing after an uncertain turn and a no-turn fallback.
+            store.start_attempt(job, stage)
+            store.stage_metadata(job, stage, {'model': 'uncertain-writer'})
+            store.start_attempt(job, stage)
+            store.stage_metadata(job, stage, {'model': None, 'models': [], 'contributed': False})
+            raise KeyboardInterrupt
+        return original(project, job, stage, *args, **kwargs)
+    monkeypatch.setattr(coord, 'execute_stage', historical_dispatch)
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    saved = store.delivery('demo:issue-3')
+    row = next(r for r in store.stages('demo:issue-3') if r.stage == role)
+    assert row.status == 'pending' and row.attempts == 2
+    assert saved['initial_repair']['dispatch'] == {'stage': role, 'after_attempt': 0}
+    before = list(agents.calls)
+    stopped = submit(reopen(initial))
+    assert stopped['error_code'] == 'WorkspaceDrainRequired'
+    assert agents.calls == before
+    assert stopped['initial_repair']['receipts'] == saved['initial_repair']['receipts']
+
+
+@pytest.mark.parametrize('saved_intent', [False, True])
+def test_legacy_clean_retry_receipt_cannot_authorize_dispatch(initial, saved_intent):
+    d, _, original_factory = initial
+    def factory(name, profile, env):
+        agent = original_factory(name, profile, env)
+        if name == 'implementer':
+            def no_turn(*args, **kwargs):
+                error = StageBlocked('no inference', 'ApiAuthRequired')
+                error.stage_metadata = {'model': None, 'models': [], 'contributed': False}
+                raise error
+            agent.run_stage = no_turn
+        return agent
+    d[4].executor_factory = factory
+    stopped = submit(d)
+    proof = stopped['initial_repair']['clean_retry']
+    assert proof == {'proof_version': 1, 'stage': 'implementer', 'attempt': 1}
+    # Old draft receipts asserted only the last attempt and cannot prove the whole dispatch.
+    saved = d[1].delivery('demo:issue-3')
+    saved['initial_repair']['clean_retry'].pop('proof_version')
+    if saved_intent:
+        saved['initial_repair']['dispatch'] = {'stage': 'implementer', 'after_attempt': 1}
+    d[1].save_delivery('demo:issue-3', saved)
+    before = list(d[3].calls)
+    resumed = submit(reopen(initial))
+    assert resumed['error_code'] == 'WorkspaceDrainRequired'
+    assert d[3].calls == before

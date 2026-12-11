@@ -404,8 +404,20 @@ def test_unknown_author_and_original_reviewer_are_preserved(initial, monkeypatch
 
 
 def test_provider_retry_allowance_is_per_initial_revision(initial):
-    delivery = initial[0]
+    delivery, _, original_factory = initial
     cfg, store, scm, agents, coordinator = delivery
+    def factory(*args):
+        agent = original_factory(*args)
+        original_run = agent.run_stage
+        def run(*args, **kwargs):
+            try:
+                return original_run(*args, **kwargs)
+            except ProviderFailure as exc:
+                exc.stage_metadata = {"model": None, "models": [], "contributed": False}
+                raise
+        agent.run_stage = run
+        return agent
+    coordinator.executor_factory = factory
     cfg.profiles['planner'] = AcpProfile(kind='acp', provider='codex', model='plan-model',
         command=fixture_command(), num_retries=1, retry_backoff=0)
     def planner(_):

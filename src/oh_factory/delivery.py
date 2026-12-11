@@ -608,10 +608,10 @@ class Delivery:
                     or data.get("checks", {}).get("timed_out")):
                 raise StageBlocked("interrupted writer needs an explicit drain before retry", "WorkspaceDrainRequired")
             dispatch = policy.get("dispatch")
-            if dispatch and dispatch["stage"] == "implementer" and not policy.get("commit_intent"):
+            if dispatch and not (dispatch["stage"] == "implementer" and policy.get("commit_intent")):
                 row = rows[dispatch["stage"]]
                 no_start = row.status == "pending" or (row.status == "blocked" and
-                    policy.get("clean_retry") == {"stage": row.stage, "attempt": row.attempts})
+                    policy.get("clean_retry") == {"proof_version": 1, "stage": row.stage, "attempt": row.attempts})
                 if not no_start or row.attempts != dispatch["after_attempt"]:
                     raise StageBlocked("writer outcome lacks a saved artifact checkpoint", "WorkspaceDrainRequired")
         while True:
@@ -795,7 +795,7 @@ class Delivery:
             row = next(r for r in self.store.stages(job_id) if r.stage == stage)
             if policy and row.status != "completed":
                 self._initial_workspace(data)
-                if row.status == "blocked" and policy.get("clean_retry") != {"stage": stage, "attempt": row.attempts}:
+                if row.status == "blocked" and policy.get("clean_retry") != {"proof_version": 1, "stage": stage, "attempt": row.attempts}:
                     raise StageBlocked("blocked stage lacks a no-contribution retry checkpoint",
                                        "WorkspaceDrainRequired")
             if data.get("initial_repair"):
@@ -817,7 +817,7 @@ class Delivery:
                     current = next(r for r in self.store.stages(job_id) if r.stage == stage)
                     if (getattr(exc, "dispatch_no_contribution", False)
                             or current.attempts == row.attempts):
-                        policy["clean_retry"] = {"stage": stage, "attempt": current.attempts}
+                        policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": current.attempts}
                     else:
                         policy.pop("clean_retry", None)
                     policy.pop("dispatch", None)

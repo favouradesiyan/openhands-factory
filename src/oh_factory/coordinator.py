@@ -393,6 +393,9 @@ class Coordinator:
                     if not isinstance(exc, ProviderFailure) and getattr(exc, "code", None) not in FALLBACK_CODES:
                         raise
                     last_error = exc
+                    if delivery.get("initial_repair") and not delivery.get("draft_url") and not dispatch_no_contribution:
+                        raise StageBlocked("uncertain writer must drain before retry or fallback",
+                                           "WorkspaceDrainRequired") from exc
                     if lease:
                         lease.check()
                     if reset:
