@@ -1,0 +1,87 @@
+# Security and trust boundary
+
+[Documentation index](README.md) · [Usage](usage.md) · [Architecture](architecture.md)
+
+Run the factory only on a trusted, dedicated account or managed runner. Local agent
+execution can read and modify files available to that account, execute commands
+and use network access. A role prompt saying “do not push” is an instruction, not
+an OS permission boundary. Untrusted repository content, tests and issue text can
+influence model behavior; branch protection alone does not protect the host.
+
+## Credentials and environment
+
+Config contains credential-variable **names**. Load values through an approved
+secret manager into the trusted coordinator. Keep them out of repository config,
+prompts, recipes, issue bodies and CI. Do not embed tokens in Git remote URLs.
+
+| Process | Credentials/environment |
+| --- | --- |
+| Trusted coordinator/publisher | Configured tracker tokens for admission/publication; operator credentials |
+| Agent conversation | Model credentials/native provider login needed by the configured profile; publisher and Jira credential variables removed |
+| Local checks | Publisher/Jira credentials removed; still arbitrary code with the trusted OS account's filesystem access |
+| Autofix replay | Disposable Agent Server workspace with no provider keys for executing the reproducer |
+| Read-only dashboard | Reads persisted evidence; serves redacted/bounded presentation, not a secret vault |
+
+Scrubbing removes publisher variables from all configured projects, standard
+GitHub/GitLab token variables and aliases containing those values. Publisher/Jira
+variables cannot double as agent API-key variables. The SDK's ambient environment
+is scrubbed for the entire conversation lifetime; API terminals use fresh subprocesses.
+GitLab execution also strips inherited `GIT_*` overrides and disables global/system
+Git config so URL rewrites cannot redirect authenticated publication.
+
+Environment filtering is not filesystem isolation. An agent running as your user
+may still reach credential files, Keychain-accessible services or other same-user
+processes. Separate personal and company accounts/config/state/provider homes.
+Native provider credential storage and service-use rules remain upstream concerns:
+use [OpenHands ACP documentation](https://docs.openhands.dev/sdk) and your approved
+provider's current authentication guidance.
+
+## ACP permissions and host prompts
+
+The pinned SDK's native ACP provider presets use permissive agent modes intended
+for a trusted execution environment (`bypassPermissions` for Claude and `agent-full-access` for Codex). They can run commands without a human approving every tool.
+Inspect the actual pinned preset and any custom `command` argv before deployment;
+an adapter update can change its behavior. This factory does not turn those modes
+into a sandbox or selectively grant macOS permissions.
+
+If macOS says Agent Canvas was prevented from modifying applications, determine
+which tool installation/update attempted to write an application bundle. Install
+CLI tools in an operator-managed location and use their approved paths. Do not grant
+broad application-management/full-disk permissions merely to silence notifications.
+Pause the affected work and fix its install target; normal factory checkouts should
+not live inside `/Applications` or an application bundle.
+
+## Publisher isolation
+
+Only the trusted publisher should perform SCM writes. GitHub pushes use a temporary
+trusted repository, explicit expected remote SHA and owned-draft checks. GitLab
+uses bound numeric project API reads, verified source receipts, same-origin HTTPS
+clone URLs and verified project access tokens for writes. A personal/group token
+cannot authorize a GitLab push through this boundary. See [GitLab contract](delivery.md#gitlab-issue-to-draft-mr)
+for token scopes and live reassignment acceptance.
+
+Protect the default branch, require checks and independent approving review, and
+reserve bot branch prefixes. Publishing a draft does not authorize merging. Do not
+share the operator's broad account token with a model or implementation checkout.
+
+## Isolation, logs and recovery
+
+The local CLI is not a container boundary. Autofix discovery uses disposable Docker
+Agent Server workspaces, but that does not establish safe replacement of an abandoned
+delivery writer. An uncertain process must be drained before another writer takes
+over. [Issue #26](https://github.com/favouradesiyan/openhands-factory/issues/26) and
+the private-checkout/live runtime pilot remain required for unattended publication.
+The Automation wrapper currently fails closed for enabled publication.
+
+Keep config, installed code, DB and parent directories operator-owned. Review
+retention/access for raw conversation files: dashboard redaction is a presentation
+layer, not proof that persisted SDK logs contain no sensitive data. Keep the dashboard
+on loopback. `--allow-remote` deliberately widens exposure; there is no built-in
+user-authentication service. Use an approved authenticated access layer if remote
+viewing is required.
+
+Before maintenance, stop new intake and identify active workers. Back up the SQLite
+DB using SQLite's consistent backup mechanism and retain associated workspaces and
+evidence. Do not delete live locks, repair counters or rejected evidence to make a
+card green. [Troubleshooting](troubleshooting.md) distinguishes transient failures
+from ownership/identity conditions that need explicit reconciliation.

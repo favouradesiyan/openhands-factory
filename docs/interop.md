@@ -72,7 +72,7 @@ Status publishing is tracked in a follow-up issue.
 
 Published jobs now poll native PR-Agent review findings and CI failures through
 one [bounded feedback path](feedback-plan.md) shared with GitLab and feature
-workers. Configure immutable bot identities as described in the README. Verified
+workers. Configure immutable bot identities as described in the [configuration reference](configuration.md#feedback-policy-feedbackpolicy). Verified
 findings re-enter implementation and independent review on the same owned draft
 branch, with fresh exact-SHA checks. Receipts and repair budgets survive restarts.
 Unexpected upstream commits (including watchdog base updates) remain blocked;

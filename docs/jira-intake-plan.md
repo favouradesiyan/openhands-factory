@@ -120,7 +120,7 @@ New custom code is limited to the following, and each item is justified:
 
    **Reconciliation.** An interrupted receipt, whether the crash came before the POST or after Jira accepted it, is reconciled only by reading every comment page for the exact marker from the configured author. One match confirms delivery. No match, an ambiguous match or a read failure leaves an uncertain receipt visible to the operator. Expiry, an empty lookup and a restart never grant POST authority. Upstream error handling prints response bodies, so it is replaced at the trusted boundary. A failed comment leaves the graph resumable. With `jira_comments` off, polling and explicit import make zero Jira mutations. [Jira comment API](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/)
 
-   **Configuration lifecycle.** Like the existing CLI, each process loads its config once ([cli.py](/private/tmp/oh-self-9/src/oh_factory/cli.py:125)) and enforces that snapshot at every guarded check. The supported way to revoke `jira_comments`, change a route, or disable a site or hierarchy is:
+   **Configuration lifecycle.** Like the existing CLI, each process loads its config once ([cli.py](../src/oh_factory/cli.py)) and enforces that snapshot at every guarded check. The supported way to revoke `jira_comments`, change a route, or disable a site or hierarchy is:
    1. Stop the old senders and drain them until they exit. These are the poller and import processes, feature-tick workers and any launchd units that run them.
    2. Edit the config.
    3. Restart.

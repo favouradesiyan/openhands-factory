@@ -1,5 +1,7 @@
 # Live smoke procedure (trusted host, operator login required)
 
+[Documentation index](README.md) · [Operator guide](usage.md) · [Security](security.md)
+
 Hosted CI never holds provider credentials, so these checks are manual. Run them on a Mac or
 Linux host you trust, as the user that will run the coordinator. Record which of them you ran
 in the PR or issue; unrun checks are unverified.
@@ -42,8 +44,11 @@ Each stage shows its own conversation ID.
 
 To exercise Claude Code, swap the roles in the config and use a **new job ID** (for example
 `smoke-2`); rerunning `smoke-1` would skip its completed stages without starting Claude.
-Use `smoke-1` only for the resume check: interrupt with Ctrl-C mid-stage, rerun the same command,
-and confirm completed stages are not repeated and the interrupted stage shows `attempts=2`.
+Use `smoke-1` only for the supervised resume check. After interruption, first confirm
+the old agent and its child commands have stopped and preserve the workspace. Rerun
+the same command and check that completed stages are not repeated and interrupted
+attempt history is retained. Do not infer process termination from Ctrl-C alone;
+initial SCM deliveries may require explicit drain reconciliation under #26.
 
 ## 5. Optional pytest wrapper
 

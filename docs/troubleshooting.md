@@ -1,0 +1,183 @@
+# Troubleshooting
+
+[Documentation index](README.md) · [Usage](usage.md) · [Security](security.md)
+
+Start with `oh-factory status -c CONFIG --job-id ID` and the dashboard's last
+review/check evidence. Distinguish an unavailable provider from rejected work and
+from unsafe ownership. More retries cannot repair missing credentials, an unknown
+model identity, changed requirements or a still-running old writer.
+
+## First checks
+
+1. Run `validate`; fix the exact field/path it reports. `ConfigError` means missing
+   config, invalid TOML/schema, unknown project or another invalid CLI input.
+2. Run `doctor --project NAME`. It checks local credential presence and saved
+   cooldowns, not live model access or publisher scopes. `ready` is not a successful
+   inference call. A `Blocked` cooldown line shows when the saved circuit expires.
+3. Read the stage's final output, full chronological feedback and attempt history.
+   A `ReviewRejected` is not a provider outage. `ReviewFormat` means the protocol
+   verdict is malformed, not necessarily that the proposed code is wrong.
+4. Inspect checkout/lease/process ownership before retrying. Keep DB and workspace
+   together. Never delete state to obtain a new budget or manually mark a failed
+   review approved.
+
+### Dashboard and historical runs
+
+`Failed to fetch` in the log pane can mean the local server stopped, the request
+failed or artifacts are unavailable. Check the CLI server process and loopback URL,
+then the run's persisted state. A bounded/redacted output preview is intentional;
+full evidence remains in operator-controlled artifacts. An empty events list does
+not establish that nothing happened.
+
+When a replacement PR resolved an old run, archive the historical card explicitly:
+
+```sh
+oh-factory archive-run -c CONFIG --job-id ID \
+  --resolved-by https://github.com/OWNER/REPO/pull/NUMBER \
+  --reason 'Superseded by reviewed work'
+```
+
+`--state-db PATH` optionally selects the existing DB. This is an operator annotation,
+not cancellation, resume or approval. It retains original errors, stages, attempts
+and execution state and opens the existing database without normal state migrations.
+Active runs, live leases and running stages cannot be archived. The dashboard hides
+archived cards by default; open `http://127.0.0.1:8080/#history` to see them with the
+resolution link. Original direct run links still work. New activity/lease makes a
+run visible again. Do not archive unresolved work merely to clear the screen.
+
+## Readiness and provider failures
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `ApiKeyMissing` | Named model-key variable is absent. Load it securely into the actual coordinator environment, then retry. |
+| `ACPAuthRequired` | Native login is absent/expired. Sign in as the runner's OS user, or select approved key auth. |
+| `ApiAuthRequired` | Endpoint rejected credentials. Check the named key, endpoint and account permissions. |
+| `AuthConflict` | Native login would override requested key mode. Separate provider homes/login from the key-auth runner; do not erase a personal login blindly. |
+| `ACPSpawnError` | Adapter command could not launch. Install approved CLI/Node tools and fix trusted argv/PATH/permissions. |
+| `ACPStartupTimeout` | Adapter startup exceeded its bound. Inspect installation, transport and startup logs; retry only after ownership is safe. |
+| `ACPTimeout` | Prompt timed out. Inspect process/drain state before another writer starts. |
+| `UsageLimit` | Provider allowance exhausted. Eligible fallback candidates are tried and a cooldown is saved; wait for reset if no independent candidate remains. |
+| `ProviderUnavailable` | Recognized transient provider/transport failure. Bounded retry/fallback handles it; inspect service availability if all candidates fail. |
+| `ProfileUnavailable` | Saved circuit is still cooling down. Wait for expiry; do not reset counters manually. |
+| `NoUsableProfile` | Every candidate failed readiness, availability or independence. Read each attempt reason and configure a usable independent candidate. |
+| `FallbackConflict` | API chain repeats a model/endpoint pair. Use distinct valid profiles rather than aliases to the same execution target. |
+| `ModelIdentityMissing` | Server/history lacks independently verified model provenance. Update/verify the adapter protocol and reconcile old evidence; a requested model string is insufficient. |
+| `ModelMismatch` | Server/response identity differs or changed. Use its exact supported selector and obtain fresh evidence; do not accept an alias silently. |
+| `ModelConflict` | Reviewer overlaps retained author contributors or verification lacks independence. Add a genuinely distinct verified model or safely reconcile discarded work. |
+
+Native cooldown is persisted, so restarting does not immediately reuse a known
+exhausted primary. After expiry the primary is eligible again. Fallback cannot
+continue an initial delivery when an attempted writer's contribution/drain status
+is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
+
+## Review, checks and workspace ownership
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `ReviewRejected` | Reviewer found unresolved defects. Read and address the actual feedback; new eligible deliveries carry it through bounded repairs. |
+| `ReviewFormat` | Final verdict is missing, duplicated or malformed. Require one final `VERDICT: APPROVE` or `VERDICT: REJECT`; the repair loop retries only the reviewer. |
+| `ReviewLimit` | Historical runner exhausted its review rounds. Inspect preserved feedback and subsequent replacement work; current policy does not silently reset legacy runs. |
+| `CheckFailed` | A configured local check failed. Reproduce its command/output and fix the implementation or approved environment. |
+| `InitialRepairBudgetExhausted` | Five shared initial reservations are consumed. Diagnose recurring defects/scope or orchestration; do not increase beyond the three-plus-two cap or reset state. |
+| `RepairBudgetExhausted` | Persisted published-draft repair budget is consumed. Review the confirmed finding and explicitly plan recovery; config changes do not replenish it. |
+| `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
+| `InitialRepairHistoryTooLarge` | Complete feedback cannot fit the bounded prompt. Narrow the task or explicitly reconcile the history; do not silently omit earlier findings. |
+| `InitialRepairNoProgress` | Repair would repeat unchanged failed work. Diagnose why feedback was not applied before retrying. |
+| `WorkspaceDrainRequired` | A prior writer/check may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
+| `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
+| `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
+| `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
+| `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. |
+| `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved. Inspect ownership and obtain new checks/review for approved changes. |
+| `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. |
+| `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
+| `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
+| `GitFailed` | Local Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. |
+| `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
+| `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
+| `PersistentStateRequired` | Operation needs durable SQLite state. Configure a persistent DB and associated workspace, not an ephemeral/in-memory store. |
+
+## Admission and publication
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `SCMConfigInvalid` | Tracker configuration is unsupported/invalid. Correct repo, API root and token-variable mapping. |
+| `SCMAuthRequired` | Publisher credentials missing/rejected. Restore scoped access in the coordinator, not agent environments. |
+| `SCMFailed` | Tracker/API request failed. Inspect response details, permissions, connectivity and rate limits without exposing tokens. |
+| `IneligibleIssue` | Issue is closed, lacks the exact ready label or otherwise fails admission. Re-establish explicit admission only if the work is still intended. |
+| `RequirementsChanged` | Issue/spec changed after intake. Reconcile saved requirements and get fresh implementation/check/review evidence. |
+| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing. Use trusted historical numeric evidence; never infer ownership from a reused path. |
+| `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
+| `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. |
+| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
+| `DraftMismatch` | Existing draft differs in source, base, branch, state or SHA. Inspect the remote artifact and reconcile ownership explicitly. |
+| `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
+| `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. |
+| `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
+
+Unattended publication through the Automation wrapper currently exits **3** before
+CLI execution. Fixing credentials does not remove the #26/live-pilot gate. Wrapper
+exit **2** can indicate a blocked CLI delivery; inspect the returned evidence.
+CLI status/validate/doctor have their own exit meanings; do not treat every nonzero
+result as a code defect or automatically restart all jobs.
+
+## Features, dependencies and Jira
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `InvalidSpec` | Manifest shape or task references are invalid. Correct the [feature spec](features.md) and re-import the intended identity. |
+| `FeatureConflict` | Saved feature/membership differs from incoming content. Compare saved spec and intended ownership before reconciliation. |
+| `FeatureUnregistered` | Issue claims membership not registered in local state. Import/reconcile the approved feature first. |
+| `FeatureReconciliationRequired` | Legacy/failed feature state cannot prove membership or destination. Reconcile historical identity before admitting children. |
+| `ApprovalRequired` | Parent approval is absent. Obtain the configured human approval/label. |
+| `ApprovalPolicyChanged` | Saved approval contract differs from configuration. Reconcile it explicitly; changing config is not approval. |
+| `DependencyPending` | An ordinary GitHub prerequisite must be closed as completed. Registered feature members and GitLab dependencies require the owned change merged into its configured base. Finish the prerequisite; ordinary GitHub dependency blocks are rechecked on later polls. |
+| `DependencyUnavailable` | The GitHub prerequisite could not be read or its issue identity/type could not be verified. Check the reference, repository access and connectivity; later polls retry ordinary GitHub dependency blocks. |
+| `DependencyCycle` | Graph has a cycle. Correct dependencies in the approved source. |
+| `AmbiguousDependency` | Dependency cannot be uniquely mapped. Use an explicit configured repository/task reference. |
+| `RepoMappingMissing` | No configured repository route matches the work. Add the approved mapping. |
+| `RepoMappingAmbiguous` | Multiple routes/aliases match. Make mappings unique, including numeric GitLab aliases. |
+| `ReviewEvidenceMissing` | Saved dependency/delivery cannot prove exact reviewed head. Recover historical evidence or obtain fresh review; closure alone is insufficient. |
+| `MirrorCreateRejected` | Tracker rejected child mirror creation. Fix the actual request/permissions before retry. |
+| `MirrorCreateUncertain` | Creation may have succeeded before response loss. Inspect tracker receipts and use the documented explicit mirror reconciliation; do not blindly create again. |
+| `InvalidJiraKey` | Issue key format invalid. Use a real Jira key such as `PAY-123`. |
+| `JiraAuthRequired` | Dedicated Jira identity/token is unavailable or invalid. Restore approved reader access. |
+| `JiraSiteDisabled` | Intake site not enabled/accepted. Complete live acceptance and enable intentionally. |
+| `HierarchyIncomplete` | Jira hierarchy/revision cannot be proven complete. Restore read visibility or wait for a consistent snapshot. |
+| `DestinationUnsupported` | Intake route uses an unsupported destination (currently Jira requires GitHub mapping). Use a supported mapping or implement/accept that integration first. |
+| `UnsupportedWorkItems` | GitLab instance lacks required Work Item hierarchy schema. Use supported import/spec flow or upgrade the instance. |
+| `WorkItemNotFound` | Namespace/IID is absent or inaccessible. Check both namespace-local identity and token visibility. |
+| `WorkItemQueryFailed` | Work Item GraphQL read failed. Inspect schema/access/query diagnostics before retrying. |
+
+## Autofix discovery and verification
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `DiscoveryDisabled` | Project has not opted into discovery. Configure allowed paths and independent hunter/verifier before enabling. |
+| `DiscoveryBudget` | Candidate, verification, interval or outstanding budget reached. Inspect the relevant scan ledger; finish outstanding work or wait rather than resetting counters. |
+| `DiscoveryDeadline` | Scan exceeded its deadline. Inspect partial evidence and narrow the scan/runtime workload. |
+| `IsolationUnavailable` | Docker/Agent Server or expected isolation contract is unavailable. Restore compatible disposable runtime; do not replay untrusted reproducers on the host. |
+| `PathNotAllowed` | Finding/change escapes approved relative paths. Correct the candidate or deliberately review policy scope. |
+| `InvalidFinding` | Hunter output or source-bound reproducer is invalid. Inspect its contract and evidence; no promotion until valid. |
+| `InvalidVerification` | Verifier/replay output failed validation. Inspect the recorded verifier result and runtime error. |
+| `NotReproduced` | Independent replay disagreed with claimed behavior. Keep the finding rejected; correct/reproduce it before promotion. |
+| `ProbeTimeout` | Reproducer exceeded its execution bound. Inspect isolation/drain and reduce the reproducer; never infer correctness from timeout. |
+| `VerificationInterrupted` | Saved verification stopped mid-attempt. Preserve counted work and use the bounded recovery path. |
+| `VerificationRequired` | Linked finding needs fresh independent evidence for the current source. Reverify the exact source before delivery/promotion. |
+| `StaleVerification` | Proof no longer matches source/claim/receipt. Obtain new bound evidence rather than attaching an old proof. |
+| `FindingConflict` | Finding/scan/promotion identity conflicts. Compare saved source, harness and tracker ownership before reconciliation. |
+| `FindingUnregistered` | Requested finding is absent from this project's store. Use the correct finding/project/DB; do not fabricate a receipt. |
+| `PolicyChanged` | Saved allowed paths/policy differs from current configuration. Review the change and reconcile outstanding evidence explicitly. |
+
+## SDK and unexpected errors
+
+`ConversationRunError` may contain an upstream SDK error code. The runner also
+preserves provider JSON-RPC numeric codes (for example `-32603`), SDK event codes,
+the `Run` prefix (`Run<Status>`) for non-finished conversations and exception class names such as
+`TimeoutError`, `ConnectionError`, `EOFError`, `OSError` or `RuntimeError`. Their
+possible names are not a closed factory enum. Read the nested error and stage
+log; classify it as availability, task failure or uncertain writer ownership before
+retrying. Unknown errors must not be converted into an approval or unbounded retry.
+The tests inventory named factory block codes; upstream codes remain documented
+through this handling rule and the pinned SDK.

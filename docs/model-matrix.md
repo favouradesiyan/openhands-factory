@@ -1,6 +1,8 @@
 # Model matrix
 
-The standing configuration is [examples/factory.toml](../examples/factory.toml).
+[Documentation index](README.md) · [Configuration](configuration.md) · [Live smoke procedure](smoke-procedure.md)
+
+The manual self-build example is [examples/factory.toml](../examples/factory.toml).
 It requests Claude primaries and ordered, all-Codex fallback chains. Role selection
 skips any reviewer candidate used by its author, including contributors whose
 partial work was retained. This often selects a Codex reviewer even when Claude
@@ -39,7 +41,7 @@ retained contributors. Older stage rows without verified provenance cannot
 satisfy independent review.
 
 See [fallback behavior and evidence](fallback-sdk-prerequisites.md) for policy,
-SDK integration, retry ownership, and the remaining live-response evidence gap.
+SDK integration, retry ownership, recorded live evidence and remaining runtime gates.
 
 ## Native Codex client versions
 
@@ -75,3 +77,31 @@ erase older unknown contributors; only a verified discard/reset can do so.
 Proven API-only history is preserved, including when a profile's configuration
 has changed since the attempt. No existing database is reconciled merely by
 opening it for status.
+
+## Choose models for a new project
+
+1. Choose providers allowed to receive that repository's data. Use separate work
+   and personal credentials/configuration, even when the visible model name matches.
+2. Give planning and difficult review a model capable of the task; use an efficient
+   implementation model where it passes the project's checks. There is no universal
+   capability guarantee encoded in profile names such as `sol` or `astra`.
+3. Configure at least two distinct verified identities and enough spare capacity
+   for independent review after fallback. A third identity may be necessary when
+   two models contributed retained work to one implementation.
+4. Use exact server selectors and verify the installed adapter/client. This host's
+   raw-protocol native inference checks passed `opus`, `gpt-6.2-sol` and
+   `gpt-6.2-astra`; that is evidence for that installation, not account-wide access
+   on every machine. The example retains the older client-compatible IDs; replace
+   them only after validating your chosen client. A custom launcher belongs in the
+   trusted `command` argv, outside agent-controlled workspaces.
+5. Run a disposable live smoke, record requested/server/persisted identity, then
+   exercise fallback and cooldown recovery. Keep fixture-injected failures labelled
+   separately from an observed real provider limit.
+
+A real Claude usage-limit response on the operator host caused automatic fallback
+to Sol with a persisted cooldown and retained contributor history. A separate
+controlled smoke covered cooldown reuse, independent Astra review and return to
+Claude after expiry. These checks demonstrate provider fallback; they do not prove
+safe takeover from every interrupted writer. Newly enrolled deliveries stop at
+`WorkspaceDrainRequired` when an attempt may still contribute, even if a backup
+model is healthy. Unattended handoff remains gated by #26 and the deployment pilot.
