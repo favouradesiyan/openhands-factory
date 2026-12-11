@@ -113,3 +113,112 @@ Feature tracker creation currently supports GitHub. GitLab issue delivery uses
 the shared SCM and merge contracts; native Epic discovery and GitLab tracker
 creation remain separate work. Automated tests use local Git, fake SCM and the
 fixture ACP server.
+
+## Jira Cloud intake
+
+Jira intake imports a leaf Story, an Epic with direct Stories, or a Story with
+direct subtasks into the existing Feature scheduler. Submitting a Story that
+belongs to an Epic imports the owning Epic. The preflight verifies the entire
+hierarchy and all mappings before saving any source or feature.
+
+```bash
+oh-factory jira-import -c factory.toml --site work --key PAY-10
+oh-factory jira-poll -c factory.toml --site work
+oh-factory feature-status -c factory.toml --feature-id FEATURE_ID
+oh-factory feature-tick -c factory.toml --feature-id FEATURE_ID
+```
+
+Use the feature ID from the import or poll output. Both entry points accept
+`--state-db`. Poll is one shot and can use the same host scheduler as feature
+ticks. A poll without `--site` checks all enabled sites. First poll records an
+updated-time baseline. Submit older work explicitly. Poll requires a ready,
+open root, deduplicates by root, and caps new handoffs per site. Previously
+claimed roots can be checked again without using a new handoff slot.
+
+The route maps the Jira project key and optional component ID to the name of
+an existing factory project. A component match takes precedence over a project
+default. Multiple distinct matching targets, a missing mapping, and a GitLab
+target block the entire graph. GitLab Jira destinations are deferred under
+[#27](https://github.com/favouradesiyan/openhands-factory/issues/27). Existing
+GitLab deliveries use the shared publication guards.
+
+Add the following to the trusted config with your site's actual bindings.
+Keep the site disabled until its live acceptance is recorded.
+
+```toml
+[jira.work]
+origin = "https://example.atlassian.net"
+enabled = false
+live_acceptance = ""
+email_env = "JIRA_READER_EMAIL"
+token_env = "JIRA_READER_TOKEN"
+reader_account_id = "replace-with-reader-account-id"
+comment_author_account_id = "replace-with-reader-account-id"
+ready_label = "factory:ready"
+epic_type_id = "10000"
+story_type_id = "10001"
+subtask_type_id = "10002"
+hierarchy = "expression-child-issues"
+closing_read = "verified-updated-revision"
+acceptance_field = "customfield_10300" # or "description"
+dependency_links = { "10003" = "inward" } # use {} when no dependency links are configured
+max_new_per_run = 5
+
+[[jira.work.routes]]
+project_key = "PAY"
+project = "payments"
+
+[[jira.work.routes]]
+project_key = "PAY"
+component_id = "42"
+project = "ledger"
+```
+
+Jira dependency edges come from the configured link IDs and directions.
+An external Jira prerequisite needs an existing, bound GitHub delivery.
+Feature uses the root project's `parent-label` approval policy and each child
+project's ready label. Jira's ready label affects discovery only. The opt-in
+`feature.tracker_writes` controls GitHub mirror creation on each target, and
+the existing publication policy controls pushes and drafts.
+
+A parent prerequisite applies to its children. A prerequisite inside the same
+parent can run first and gate its siblings.
+
+A site's acceptance must cover all projects a child could belong to, including
+unmapped projects and issue-security permissions. Verify the reader account,
+independent relationship visibility and freshness, the configured type and
+field IDs, and dependency directions. Verify that each consumed field change
+advances Jira's `updated` revision and that the closing expression reports the
+same revision as the direct issue read. Verify comment visibility and authorship
+before opting in to Jira writes. The target-site checks are still open for this
+implementation.
+
+Resubmitting the key uses the same site-qualified issue IDs and keeps bindings
+and progress. A transient `HierarchyIncomplete` block clears only after a new
+complete read verifies the same graph. A changed requirement, route, or owning
+root needs operator reconciliation. Restarting or changing a Jira key does
+not create another feature.
+
+Jira comments default to off. To enable the single acknowledgment, set
+`jira_comments = true` on the owning project's table. The configured comment
+author must be the authenticated reader. `feature-status` shows the receipt
+status. A restarted sender can confirm an interrupted comment using its exact
+marker and author. An unconfirmed comment is kept for diagnosis and is never
+resent automatically.
+
+Config loads once per process. To revoke Jira comments, change a route, or
+disable a site, stop and drain the current import, poll, and feature workers.
+Edit the config and restart them with the updated snapshot.
+
+An uncertain GitHub mirror create keeps its attempt token. A later tick binds
+an exact existing marker when it becomes visible. If independent evidence
+confirms the request never left the sender, drain the scheduler and record the
+incident reference:
+
+```bash
+oh-factory feature-reconcile-mirror -c factory.toml --feature-id FEATURE_ID \
+  --task TASK_KEY --token TOKEN --confirmed-unsent INCIDENT_REFERENCE
+```
+
+Use `--task @parent` for a parent mirror. The command performs lookup only.
+An empty search or an expired lease cannot authorize a new create.

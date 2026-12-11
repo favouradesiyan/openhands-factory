@@ -134,12 +134,18 @@ def _cmd_feature(args) -> int:
             except (OSError, ValueError) as exc:
                 raise ConfigError(f"cannot read feature spec: {exc}") from exc
             result = factory.import_spec(args.feature_id, raw)
+        elif args.cmd == "feature-reconcile-mirror":
+            result = factory.reconcile_mirror(args.feature_id, args.task, args.token,
+                                              confirmed_unsent=args.confirmed_unsent)
         elif args.cmd == "feature-tick":
             result = factory.tick(args.feature_id)
         else:
             result = store.feature(args.feature_id)
             if result is None:
                 raise ConfigError(f"unknown feature {args.feature_id!r}")
+            source = result["spec"].get("jira")
+            if source and (receipt := store.jira_receipt(source["site"], source["root_id"])):
+                result["jira_receipt"] = {k: receipt[k] for k in ("status", "outcome", "updated_at")}
         print(json.dumps(result, indent=2))
         return 2 if result["status"] == "blocked" else 0
     finally:
@@ -165,6 +171,35 @@ def _cmd_autofix(args) -> int:
             result = factory.discover() if args.cmd == "discover" else factory.promote(args.finding, args.issue)
         print(json.dumps(result, indent=2))
         return 2 if isinstance(result, dict) and result.get("status") == "blocked" else 0
+    finally:
+        store.close()
+
+
+def _cmd_jira(args) -> int:
+    from .feature import FeatureFactory
+    from .jira import JiraIntake
+
+    cfg = load_config(args.config)
+    if args.site is not None and args.site not in cfg.jira:
+        raise ConfigError("unknown configured Jira site")
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        factory = FeatureFactory(Coordinator(cfg, store))
+        if args.cmd == "jira-import":
+            result = JiraIntake(factory, cfg.jira[args.site]).submit(args.key)
+            print(json.dumps({"key": args.key, "feature_id": result["feature_id"], "status": result["status"]}))
+            return 2 if result["status"] == "blocked" else 0
+        selected = ([args.site] if args.site is not None
+                    else [name for name, site in cfg.jira.items() if site.enabled])
+        results = {}
+        for name in selected:
+            try:
+                results[name] = JiraIntake(factory, cfg.jira[name]).poll()
+            except StageBlocked as exc:
+                results[name] = [{"error_code": exc.code, "error": str(exc)}]
+        print(json.dumps(results, indent=2))
+        return 2 if any(item.get("error_code") or item.get("status") == "blocked"
+                        for items in results.values() for item in items) else 0
     finally:
         store.close()
 
@@ -206,12 +241,24 @@ def main(argv: list[str] | None = None) -> int:
         if name == "submit":
             sp.add_argument("--issue", required=True, type=int)
 
-    for name in ("feature-import", "feature-tick", "feature-status"):
+    for name in ("feature-import", "feature-tick", "feature-status", "feature-reconcile-mirror"):
         sp = add(name, _cmd_feature, "import, advance or inspect a persistent feature graph")
         sp.add_argument("--feature-id", required=True)
         sp.add_argument("--state-db")
         if name == "feature-import":
             sp.add_argument("--spec", required=True)
+
+        if name == "feature-reconcile-mirror":
+            sp.add_argument("--task", required=True, help="task key, or @parent")
+            sp.add_argument("--token", required=True)
+            sp.add_argument("--confirmed-unsent", required=True, metavar="INCIDENT")
+
+    for name in ("jira-import", "jira-poll"):
+        sp = add(name, _cmd_jira, "verify and import Jira stories or epics")
+        sp.add_argument("--site", required=name == "jira-import")
+        sp.add_argument("--state-db")
+        if name == "jira-import":
+            sp.add_argument("--key", required=True)
 
     for name, help_text in (
         ("discover", "run one bounded functional defect scan"),

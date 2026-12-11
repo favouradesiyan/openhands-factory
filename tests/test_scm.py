@@ -191,7 +191,7 @@ def test_child_issue_creation_and_marker_reconciliation(github, monkeypatch):
         if method == "POST":
             assert data == {"title": "Child", "body": "checks\n<!-- marker -->"}
             assert "labels" not in data
-            return issue_json(body=data["body"], labels=[])
+            return issue_json(title=data["title"], body=data["body"], labels=[])
         assert kwargs["pages"]
         return [[issue_json(body="<!-- marker -->"), issue_json(4, body="unrelated")]]
     monkeypatch.setattr(github, "_api", api)
@@ -229,3 +229,22 @@ def test_authenticated_push_classifies_access_only(github, monkeypatch, tmp_path
     with pytest.raises(StageBlocked) as error:
         github._push(tmp_path, "push", "never-contact-a-provider", env=github._git_env())
     assert error.value.code == code and "sentinel" not in str(error.value)
+@pytest.mark.parametrize("outcome,code", [
+    ("validation", "MirrorCreateRejected"),
+    ("timeout", "MirrorCreateUncertain"),
+    ("unknown-exit", "MirrorCreateUncertain"),
+])
+def test_mirror_create_classifies_provider_outcome(github, monkeypatch, outcome, code):
+    def run(command, **kwargs):
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command, 120)
+        if outcome == "validation":
+            assert "--include" in command
+            return subprocess.CompletedProcess(command, 1, 'HTTP/2.0 422 Unprocessable Entity\r\n\r\n{}', '')
+        return subprocess.CompletedProcess(command, 1, "", "untrusted sentinel (HTTP 422)")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(StageBlocked) as error:
+        github.create_issue("Child", "Acceptance checks")
+    assert error.value.code == code
+    assert "sentinel" not in str(error.value)

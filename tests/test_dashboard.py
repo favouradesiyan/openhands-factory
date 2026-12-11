@@ -10,6 +10,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 import pytest
@@ -20,6 +21,7 @@ from openhands.sdk.event import MessageEvent
 from openhands.sdk.io import LocalFileStore
 from openhands.sdk.llm.utils.metrics import Metrics
 
+import oh_factory.redaction as redaction_module
 from oh_factory.config import load_config
 from oh_factory.coordinator import Coordinator
 from oh_factory.dashboard import Dashboard, Notifications, make_server, notify_macos
@@ -549,6 +551,9 @@ def test_old_database_served_without_migration_and_migration_preserves_attempts(
     migrated.close()
     reopened = StateStore(path)
     assert len(reopened.stages('old')) == 1
+    old = legacy.snapshot('old')[0]
+    assert old['source']['kind'] == 'unknown'
+    assert [row['outcome'] for row in old['stages'][0]['attempt_history']] == ['completed']
     reopened.close()
 
 
@@ -556,7 +561,8 @@ def test_dashboard_mixed_acp_api_run(mixed_config, fake_env, monkeypatch):
     monkeypatch.setattr('oh_factory.dashboard.os.environ', {})
     cfg = load_config(mixed_config)
     store = StateStore(cfg.state_db)
-    rows = Coordinator(cfg, store, _factory, env=fake_env).run_job('demo', 'mixed', 'work')
+    coordinator = Coordinator(cfg, store, _factory, env=fake_env)
+    rows = coordinator.run_job('demo', 'mixed', 'work')
     assert all(r.status == 'completed' for r in rows)
     dash = Dashboard(cfg, cfg.state_db)
     result = dash.snapshot('mixed')[0]
@@ -566,6 +572,19 @@ def test_dashboard_mixed_acp_api_run(mixed_config, fake_env, monkeypatch):
     assert dash.tail('mixed', 'implement')['available']
     assert all(r['evidence_id'] for r in result['stages'])
     assert [r['event'] for r in result['stages'][0]['events']] == ['started', 'finished']
+    store.seed_job('feedback-verification', 'demo', 'fixture verification', [])
+    with http(dash) as base:
+        assert get(base + '/api/run?id=mixed')['source']['kind'] == 'brief'
+        assert {r['job_id']: r['source']['kind'] for r in get(base + '/api/runs')} == {
+            'feedback-verification': 'unknown', 'mixed': 'brief',
+        }
+        # A resume cannot give an old brief provenance the database never recorded.
+        with store.db:
+            store.db.execute("UPDATE runs SET source_kind='brief' WHERE job_id='mixed'")
+        coordinator.run_job('demo', 'mixed', 'work')
+        resumed = get(base + '/api/run?id=mixed')
+        assert resumed['source']['kind'] == 'unknown'
+        assert resumed['stages'][0]['attempt_history'] == result['stages'][0]['attempt_history']
     store.close()
 
 
@@ -891,3 +910,379 @@ def test_large_fingerprint_registry_returns_bounded_fresh_http_log_tails(dashboa
             role='assistant', content=[TextContent(text='fresh after cache refresh')])))
         assert 'fresh after cache refresh' in get(
             base + '/api/log?id=fixture&stage=implement')['events'][-1]['text']
+
+
+
+def read_run(base, detail):
+    path = "/api/run?id=fixture" if detail else "/api/runs"
+    with urlopen(base + path, timeout=10) as response:
+        body = response.read()
+
+    def reject(token):
+        raise ValueError(f"Nonstandard JSON number {token}")
+
+    value = json.loads(body, parse_constant=reject)
+    return body, value if detail else next(run for run in value if run["job_id"] == "fixture")
+
+
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("location", ["issue", "draft", "project"])
+def test_encoded_navigation_credential(dashboard, detail, location):
+    dash, store = dashboard
+    seed(store)
+    secret = "probe#credential"
+    encoded = quote(secret, safe="")
+    store.capture_environment({"FIXTURE_VALUE": secret})
+    project = "https://gitlab.example/group/repo"
+    if location == "project":
+        project += "/" + encoded
+    issue = project + "/-/issues/3"
+    draft = project + "/-/merge_requests/7"
+    if location == "issue":
+        issue += "/" + encoded
+    if location == "draft":
+        draft += "/" + encoded
+    store.save_delivery("fixture", {
+        "status": "published", "branch": "topic", "repo": "42",
+        "issue": issue, "draft_url": draft,
+    })
+    with http(dash) as base:
+        body, run = read_run(base, detail)
+    assert encoded.encode() not in body and secret.encode() not in body
+    if location in ("issue", "project"):
+        assert run["source"]["ref"] is None
+    if location in ("draft", "project"):
+        assert run["draft_url"] is None
+    if location == "project":
+        assert run["branch_url"] is None
+
+
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+@pytest.mark.parametrize("location", ["issue", "draft"])
+@pytest.mark.parametrize("value", ["fixture scoped value", "timeline"], ids=["form-credential", "benign"])
+def test_query_bearing_scm_link_is_omitted(dashboard, detail, location, value):
+    dash, store = dashboard
+    seed(store)
+    store.capture_environment({"FIXTURE_VALUE": "fixture scoped value"})
+    project = "https://gitlab.example/group/repo"
+    fields = {
+        "issue": project + "/-/issues/3",
+        "draft_url": project + "/-/merge_requests/7",
+        "status": "published", "repo": "42", "branch": "topic",
+    }
+    field = "issue" if location == "issue" else "draft_url"
+    query = urlencode({"view": value})
+    fields[field] += "?" + query
+    store.save_delivery("fixture", fields)
+    with http(dash) as base:
+        body, run = read_run(base, detail)
+    assert query.encode() not in body
+    if value == "fixture scoped value":
+        assert b"fixture+scoped+value" not in body and value.encode() not in body
+    assert run["source"]["ref"] == (None if location == "issue" else fields["issue"])
+    assert run["draft_url"] == (None if location == "draft" else fields["draft_url"])
+    if location == "draft":
+        assert run["branch_url"] is None
+
+
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("migrate", [False, True])
+def test_ambiguous_legacy_source(dashboard, tmp_path, migrate, detail):
+    dash, _ = dashboard
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE jobs(job_id TEXT PRIMARY KEY, project TEXT, task TEXT, created_at REAL)")
+        db.execute("INSERT INTO jobs VALUES ('fixture','demo','an old task',100)")
+    if migrate:
+        StateStore(path).close()
+    before = path.read_bytes()
+    with http(Dashboard(dash.config, path)) as base:
+        _, run = read_run(base, detail)
+    assert path.read_bytes() == before
+    assert run["source"]["kind"] == "unknown" and run["source"]["ref"] is None
+
+
+@pytest.mark.parametrize("detail", [False, True])
+@pytest.mark.parametrize("start,end,expected", [
+    (-1e308, 1e308, None), (0, 0, 0), ("invalid", 50, None), (0, "invalid", None),
+    (0, None, 100), (0, -1e308, None),
+])
+def test_strict_run_and_stage_duration(dashboard, monkeypatch, detail, start, end, expected):
+    dash, store = dashboard
+    seed(store)
+    seed(store, "healthy-neighbor")
+    monkeypatch.setattr("oh_factory.dashboard.time.time", lambda: 100)
+    with store.db:
+        store.db.execute("UPDATE runs SET created_at=?, finished_at=? WHERE job_id='fixture'", (start, end))
+        store.db.execute("UPDATE stages SET started_at=?, finished_at=? WHERE job_id='fixture'", (start, end))
+    with http(dash) as base:
+        _, run = read_run(base, detail)
+    assert run["elapsed_seconds"] == expected
+    assert run["started_at"] == (0 if start == 0 else None)
+    if detail:
+        assert run["stages"][0]["duration_seconds"] == expected
+
+
+@pytest.mark.parametrize("cost,expected", [(0.25, 0.25), (float("-inf"), None)])
+def test_strict_json_preserves_structured_token_redaction(dashboard, cost, expected):
+    dash, store = dashboard
+    seed(store)
+    tokens = {"prompt_tokens": float("inf"), "completion_tokens": 87654321012345}
+    store.capture_environment({"FIXTURE_USAGE": json.dumps(tokens, sort_keys=True)})
+    with store.db:
+        store.db.execute(
+            "UPDATE stages SET tokens=?, cost=? WHERE job_id=? AND stage=?",
+            (json.dumps(tokens), cost, "fixture", "implement"),
+        )
+    with http(dash) as base:
+        body, run = read_run(base, detail=True)
+    stage = run["stages"][0]
+    assert stage["tokens"] == "[REDACTED]"
+    assert b"87654321012345" not in body
+    assert stage["cost"] == expected
+    assert stage["model"] == "fake-default"
+
+
+def seed_review_retry(store):
+    store.begin_run("fixture", "demo")
+    stage = "diff_reviewer"
+    store.seed_job("fixture", "demo", "review fixture", [
+        {"stage": stage, "role": stage, "profile": "codex", "model": "fake-default"}
+    ])
+    secret = "disposable-review-marker"
+    store.capture_environment({"FIXTURE_REVIEW": secret})
+    for sha, tokens in [("a" * 40, 17), ("b" * 40, 39)]:
+        store.start_attempt("fixture", stage)
+        store.complete("fixture", stage, "reviewed", {
+            "input_sha": sha, "usage": {"prompt_tokens": tokens},
+            "note": secret, "last_field": "end of evidence " + sha[:1],
+        })
+
+
+def test_prior_review_evidence_survives_retry(dashboard):
+    dash, store = dashboard
+    seed_review_retry(store)
+    with http(dash) as base:
+        body, run = read_run(base, detail=True)
+    assert b"disposable-review-marker" not in body
+    history = run["stages"][0]["attempt_history"]
+    assert [a["attempt"] for a in history] == [1, 2]
+    for row, sha, tokens in zip(history, ["a" * 40, "b" * 40], [17, 39], strict=True):
+        assert json.loads(row["detail"]) == {
+            "input_sha": sha, "usage": {"prompt_tokens": tokens},
+            "note": "[REDACTED]", "last_field": "end of evidence " + sha[:1],
+        }
+
+NAV_HOST = "nav-host.example"
+NAV_BRANCH = "nav-branch-q7"
+
+
+def seed_review_retry_with_links(store):
+    seed_review_retry(store)
+    project = f"https://{NAV_HOST}/group/repo"
+    store.save_delivery("fixture", {
+        "status": "published", "repo": "42", "branch": NAV_BRANCH,
+        "issue": project + "/-/issues/3", "draft_url": project + "/-/merge_requests/7",
+    })
+    return project
+
+
+def test_navigation_checks_spend_only_budget_left_after_evidence(dashboard, monkeypatch):
+    dash, store = dashboard
+    # A fixed clock makes every timing field, and so the text budget, deterministic.
+    monkeypatch.setattr("oh_factory.dashboard.time.time", lambda: 1_700_000_000.0)
+    project = seed_review_retry_with_links(store)
+    calls, original = [], Redactor._string
+
+    def spy(self, value, mode, sanitize):
+        calls.append((value, self.remaining_text))
+        return original(self, value, mode, sanitize)
+
+    monkeypatch.setattr(Redactor, "_string", spy)
+    run = dash.snapshot("fixture")[0]
+    monkeypatch.setattr(Redactor, "_string", original)
+    # Positive control: an ample budget keeps every link.
+    assert run["source"]["ref"] == project + "/-/issues/3"
+    assert run["draft_url"] == project + "/-/merge_requests/7"
+    assert run["branch_url"] == project + "/-/tree/" + NAV_BRANCH
+    nav = [i for i, (v, _) in enumerate(calls) if NAV_HOST in v or NAV_BRANCH in v]
+    evidence = [i for i, (v, _) in enumerate(calls) if "end of evidence" in v]
+    assert nav and evidence and nav[0] > evidence[-1]
+    # Leave too little budget for any link once the evidence has been processed.
+    spent = redaction_module.MAX_RESPONSE_TEXT - calls[nav[0]][1]
+    monkeypatch.setattr(redaction_module, "MAX_RESPONSE_TEXT", spent + 16)
+    # The ample-budget control cached some nested detail. Start both polls cold.
+    store.capture_environment({"FIXTURE_COLD_POLL": "first cold cache value"})
+    with http(dash) as base:
+        polls = [read_run(base, detail=True)]
+        store.capture_environment({"FIXTURE_ROTATED": "fresh cold cache value"})
+        polls.append(read_run(base, detail=True))
+    for body, run in polls:
+        assert NAV_HOST.encode() not in body
+        assert run["source"]["ref"] is None and run["draft_url"] is None
+        assert run["branch_url"] is None
+        history = run["stages"][0]["attempt_history"]
+        for row, sha, tokens in zip(history, ["a" * 40, "b" * 40], [17, 39], strict=True):
+            assert json.loads(row["detail"]) == {
+                "input_sha": sha, "usage": {"prompt_tokens": tokens},
+                "note": "[REDACTED]", "last_field": "end of evidence " + sha[:1],
+            }
+
+
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+def test_recorded_publication_links_survive_blocked_repair(dashboard, detail):
+    dash, store = dashboard
+    seed(store)
+    project = "https://github.com/owner/repo"
+    issue = project + "/issues/3"
+    draft = project + "/pull/7"
+    fields = {
+        "status": "blocked", "issue": issue, "repo": "owner/repo", "branch": "topic/fix#3",
+        "error_code": "CheckoutFailed", "reviewed_sha": "a" * 40,
+        "publication_intent": {"expected": None, "sha": "a" * 40},
+    }
+    with http(dash) as base:
+        for status in ("blocked", "dry-run", "published"):
+            store.save_delivery("fixture", {**fields, "status": status})
+            store.finish_run("fixture", status)
+            before = disk_snapshot(dash.path.parent)
+            _, run = read_run(base, detail)
+            assert run["source"]["ref"] == issue
+            assert run["branch"] == "topic/fix#3"
+            assert run["branch_url"] is None and run["draft_url"] is None
+            assert disk_snapshot(dash.path.parent) == before
+
+        store.save_delivery("fixture", {**fields, "draft_url": draft, "error_code": "CheckFailed"})
+        store.finish_run("fixture", "blocked", "CheckFailed")
+        _, run = read_run(base, detail)
+        assert run["status"] == "blocked"
+        assert run["draft_url"] == draft
+        assert run["branch_url"] == project + "/tree/topic/fix%233"
+
+        store.save_delivery("fixture", {**fields, "draft_url": draft, "repo": "other/repo"})
+        _, run = read_run(base, detail)
+        assert run["draft_url"] == draft
+        assert run["branch_url"] is None
+
+
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+def test_run_only_and_delivery_only_issue_source(dashboard, detail):
+    dash, store = dashboard
+    issue = "https://github.com/owner/repo/issues/3"
+    with http(dash) as base:
+        store.begin_run("fixture", "demo", "issue", issue)
+        _, run = read_run(base, detail)
+        assert run["source"] == {"kind": "issue", "ref": issue, "parent": None}
+
+        # Present a delivery record predating the separate runs table.
+        store.save_delivery("fixture", {"issue": issue, "status": "blocked", "branch": "topic"})
+        with store.db:
+            store.db.execute("DELETE FROM runs WHERE job_id='fixture'")
+        _, run = read_run(base, detail)
+        assert run["source"]["ref"] == issue
+        assert run["branch"] == "topic" and run["branch_url"] is None
+        if detail:
+            assert run["stages"] == []
+
+
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+@pytest.mark.parametrize("invalid", [
+    "javascript:alert(1)",
+    "//example.test/group/repo",
+    "https://user:password@example.test/group/repo",
+    "https://example.test/group/%5crepo",
+    "https://example.test/group/%2e%2e/repo",
+    "https://example.test/group/%GG/repo",
+    "https://example.test/group/%2523repo",
+    "https://example.test/group/%5BREDACTED%5D",
+    "https://example.test/group/repo?",
+])
+def test_unsafe_navigation_is_never_returned(dashboard, detail, invalid):
+    dash, store = dashboard
+    seed(store)
+    store.begin_run("fixture", "demo", "issue", "https://example.test/older")
+    store.save_delivery("fixture", {"issue": invalid, "draft_url": invalid, "branch": "topic", "repo": "42"})
+    with store.db:
+        store.db.execute("UPDATE runs SET source_ref='https://example.test/older'")
+    with http(dash) as base:
+        body, run = read_run(base, detail)
+    assert run["source"]["kind"] == "issue"
+    assert run["source"]["ref"] is None
+    assert run["draft_url"] is None and run["branch_url"] is None
+    assert invalid.encode() not in body
+
+
+def test_delivery_without_issue_does_not_infer_source_from_untyped_reference(dashboard):
+    dash, store = dashboard
+    store.save_delivery("fixture", {"status": "blocked", "branch": "topic"})
+    store.begin_run("fixture", "demo", "brief", "https://example.test/untyped")
+    with http(dash) as base:
+        for detail in (False, True):
+            _, run = read_run(base, detail)
+            assert run["source"] == {"kind": "issue", "ref": None, "parent": None}
+
+
+@pytest.mark.parametrize("detail", [False, True], ids=["list", "detail"])
+@pytest.mark.parametrize("encoded", [False, True], ids=["raw", "encoded"])
+def test_redacted_branch_is_text_only(dashboard, detail, encoded):
+    dash, store = dashboard
+    seed(store)
+    secret = "branch#credential"
+    branch = "topic/" + (quote(secret, safe="") if encoded else secret)
+    store.capture_environment({"FIXTURE_CREDENTIAL": secret})
+    store.save_delivery("fixture", {
+        "issue": "https://github.com/owner/repo/issues/3",
+        "draft_url": "https://github.com/owner/repo/pull/7",
+        "repo": "owner/repo", "branch": branch,
+    })
+    with http(dash) as base:
+        body, run = read_run(base, detail)
+    assert "[REDACTED]" in run["branch"]
+    assert run["draft_url"] and run["branch_url"] is None
+    assert secret.encode() not in body and quote(secret, safe="").encode() not in body
+
+
+def test_attempt_handles_are_ordered_distinct_and_stable(dashboard):
+    dash, store = dashboard
+    seed(store)
+    store.mark_interrupted("fixture", "implement")
+    store.reassign("fixture", "implement", "claude", "fake-review")
+    with store.db:
+        store.db.execute("UPDATE attempts SET at = 0")
+    with http(dash) as base:
+        _, first = read_run(base, detail=True)
+        store.start_attempt("fixture", "implement")
+        store.complete("fixture", "implement", "done", {})
+        _, second = read_run(base, detail=True)
+    history = first["stages"][0]["attempt_history"]
+    assert [(row["attempt"], row["outcome"], row["at"]) for row in history] == [
+        (1, "interrupted", 0), (1, "reassigned", 0),
+    ]
+    keys = [row["attempt_key"] for row in second["stages"][0]["attempt_history"]]
+    assert keys[:2] == [row["attempt_key"] for row in history]
+    assert len(keys) == len(set(keys)) == 3
+
+
+def test_invalid_activity_and_nested_nonfinite_values_are_ignored(dashboard, monkeypatch):
+    dash, store = dashboard
+    seed(store)
+    seed(store, "healthy-neighbor")
+    monkeypatch.setattr("oh_factory.dashboard.time.time", lambda: 120)
+    with store.db:
+        store.db.execute("UPDATE jobs SET created_at='bad' WHERE job_id='fixture'")
+        store.db.execute("UPDATE runs SET updated_at='bad' WHERE job_id='fixture'")
+        store.db.execute("UPDATE stages SET updated_at=0 WHERE job_id='fixture'")
+        store.db.execute("UPDATE stage_events SET at='bad', data=? WHERE job_id='fixture'", (json.dumps({
+            "started_at": "bad", "finished_at": 0, "cost": float("inf"),
+            "tokens": json.dumps({"prompt_tokens": 98, "completion_tokens": float("nan")})
+        }),))
+    with http(dash) as base:
+        _, run = read_run(base, detail=True)
+        assert get(base + '/api/runs')[1]['job_id'] == 'healthy-neighbor'
+    assert run["last_activity"] == 0 and run["inactive_seconds"] == 120 and run["status"] == "stale"
+    event = run["stages"][0]["events"][0]
+    assert event["at"] is None
+    assert event["data"] == {
+        "started_at": None, "finished_at": 0, "cost": None,
+        "tokens": {"prompt_tokens": 98, "completion_tokens": None},
+    }

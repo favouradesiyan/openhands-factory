@@ -45,6 +45,9 @@ See [dashboard safety, JSON API and Canvas reuse](docs/dashboard.md).
 
 ## GitHub issue to draft
 
+See the [pinned OpenHands Automation recipes](docs/automation.md) for polling and GitHub
+issue events against the same coordinator in dry-run mode.
+
 See [OpenHands station interoperability](docs/interop.md) for triage, review and
 watchdog integration, current handoff limits and revision ownership.
 
@@ -243,6 +246,10 @@ writes are opt-in. Dependencies wait for owned PRs merged into the configured ba
 including across restarts. Ordinary delivery shares approval and capacity gates.
 See [feature configuration, manifest format and recovery](docs/features.md) and
 [the upstream reuse survey](docs/feature-plan.md).
+
+Jira Cloud intake supports GitHub-mapped Stories and Epic children through the
+same scheduler. Use `jira-import` for one key or `jira-poll` for ready work.
+See [Jira configuration and live acceptance](docs/features.md#jira-cloud-intake).
 
 ## PR-Agent and CI feedback
 

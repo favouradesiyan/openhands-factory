@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from .errors import StageBlocked
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
@@ -158,8 +158,10 @@ class GitHub(GitRemote):
         self.env["GH_PROMPT_DISABLED"] = "1"
         self.remote = f"https://github.com/{repo}.git"
 
-    def _api(self, path, method="GET", data=None, pages=False, raw=False):
+    def _api(self, path, method="GET", data=None, pages=False, raw=False, issue_create=False):
         command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
+        if issue_create:
+            command.append("--include")
         if pages:
             command += ["--paginate", "--slurp"]
         if data is not None:
@@ -175,8 +177,29 @@ class GitHub(GitRemote):
                     output.seek(max(0, size - DIAGNOSTIC_LIMIT - 1))
                     return diagnostic_text(output.read().decode("utf-8", errors="replace"), self.token,
                                            truncated=size > DIAGNOSTIC_LIMIT)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            if issue_create:
+                raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain") from None
             raise StageBlocked("GitHub request could not run; check gh and connectivity", "SCMFailed") from None
+        if issue_create:
+            output = result.stdout.replace("\r\n", "\n")
+            # gh may print multiple HTTP header blocks before the response body.
+            statuses = []
+            while output.startswith("HTTP/"):
+                header, separator, output = output.partition("\n\n")
+                status = re.fullmatch(r"HTTP/[0-9.]+ ([0-9]{3})(?: [^\n]*)?", header.split("\n", 1)[0])
+                if not status or not separator:
+                    statuses.clear()
+                    break
+                statuses.append(int(status[1]))
+            if statuses and statuses[-1] == 422:
+                raise StageBlocked("GitHub issue create rejected (HTTP 422)", "MirrorCreateRejected")
+            if statuses and statuses[-1] == 201 and not result.returncode:
+                try:
+                    return json.loads(output)
+                except ValueError:
+                    pass
+            raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain")
         if result.returncode:
             stderr = result.stderr or ""
             status = re.search(r"\(HTTP (401|403)\)", stderr)
@@ -228,7 +251,19 @@ class GitHub(GitRemote):
 
     def create_issue(self, title, body):
         # Created children are deliberately unlabeled until a maintainer admits them.
-        return self._issue(self._api(f"repos/{self.repo}/issues", "POST", {"title": title, "body": body}))
+        try:
+            data = self._api(f"repos/{self.repo}/issues", "POST", {"title": title, "body": body},
+                             issue_create=True)
+            issue = self._issue(data)
+            url = urlsplit(issue.url)
+            if (type(issue.number) is not int or issue.number < 1 or url.netloc != "github.com"
+                    or url.scheme != "https" or url.path.lower() != f"/{self.repo}/issues/{issue.number}".lower()
+                    or url.query or url.fragment or "pull_request" in data or not issue.open or issue.labels
+                    or issue.title != title or issue.body != body):
+                raise ValueError
+        except (ValueError, KeyError, AttributeError, TypeError):
+            raise StageBlocked("GitHub returned an invalid issue create response", "MirrorCreateUncertain") from None
+        return issue
 
     @staticmethod
     def _draft(p):

@@ -1,0 +1,29 @@
+{
+  "name": "Factory sandbox github-issue",
+  "visibility": "private",
+  "plugin": {
+    "source": "https://github.com/favouradesiyan/openhands-factory.git",
+    "ref": "REPLACE_WITH_REVIEWED_40_HEX_SHA",
+    "repo_path": "plugins/oh-factory"
+  },
+  "config": {
+    "mode": "github-issue",
+    "cli_path": "/absolute/runner-venv/bin/oh-factory",
+    "config_path": "/absolute/github.toml",
+    "project": "sandbox",
+    "state_db": "/absolute/state/state.db",
+    "workspace": "/absolute/work",
+    "repo": "owner/sandbox",
+    "ready_label": "factory:ready",
+    "pass_env": [
+      "REVIEWER_API_KEY"
+    ]
+  },
+  "trigger": {
+    "type": "event",
+    "source": "github",
+    "on": "issues.labeled",
+    "filter": "repository.full_name == 'owner/sandbox' && contains(issue.labels[].name || `[]`, 'factory:ready')"
+  },
+  "timeout": 1800
+}

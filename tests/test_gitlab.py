@@ -816,3 +816,37 @@ def test_legacy_merged_delivery_without_valid_evidence_blocks(unprepared_deliver
     with pytest.raises(StageBlocked) as exc:
         FeatureFactory(c)._merged(c.issue_identity("demo", 3))
     assert exc.value.code == "ReviewEvidenceMissing"
+
+
+@pytest.mark.skip(reason="Pending #27: Jira-to-GitLab targets are rejected before claim until the "
+                         "shared immutable GitLab destination exists; not current #9 coverage")
+@pytest.mark.parametrize("operation", ["lookup", "create"])
+@pytest.mark.parametrize("returned_project", [81, 82])
+def test_mirror_address_and_response_use_verified_project(gitlab, monkeypatch, operation, returned_project):
+    path = gitlab._path()
+    marker = "<!-- oh-factory feature-task: abc -->"
+    response = issue_json(project_id=returned_project, description=marker, labels=[])
+    calls = []
+
+    def request(method, route, params=None, **kwargs):
+        calls.append((method, route))
+        if route == path:
+            # The old path now belongs to a different project on this instance.
+            return {**PROJECT, "id": 81 if len(calls) == 1 else 82}
+        assert route == "/projects/81/issues"
+        return [response] if method == "GET" else response
+
+    monkeypatch.setattr(gitlab.transport, "request", request)
+    assert gitlab.canonical_repo == API + "/projects/81"
+
+    def mirror():
+        if operation == "lookup":
+            return gitlab.find_issue(marker)
+        return gitlab.create_issue("Title", marker)
+
+    if returned_project == 81:
+        assert mirror().number == 3
+    else:
+        with pytest.raises(StageBlocked):
+            mirror()
+    assert calls == [("GET", path), ("GET" if operation == "lookup" else "POST", "/projects/81/issues")]

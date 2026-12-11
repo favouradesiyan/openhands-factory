@@ -16,7 +16,20 @@ missing historical timing, usage and default models remain unknown.
 The page refreshes every three seconds. It shows runs from manual CLI jobs,
 `tick`, `submit`, and scheduler invocations sharing the same database. Select a
 run for output, checks, evidence, attempts, stage events and a tail of the last
-200 SDK events. The agents view uses the same credential preflight as `doctor`;
+200 SDK events. The run header shows the current stage and completed stage
+count alongside the overall status. Open an attempt's evidence to see its
+recorded detail. Polling preserves open and closed panels, keyboard focus, and
+scroll position on the current page.
+
+The run list and details link recorded issue sources when the URL passes
+dashboard validation and redaction. New manual jobs show “Manual brief”.
+Historical jobs with ambiguous provenance show “Source unknown”, including after
+migration. Known local branch names appear as text before publication. “Last
+confirmed draft” and “Last confirmed branch” describe persisted publication
+evidence, which can outlast a blocked repair and become stale on the remote.
+Links can be unavailable when metadata is incomplete or fails redaction.
+
+The agents view uses the same credential preflight as `doctor`;
 readiness is local preflight, not a live provider health probe. Configured models
 are shown there; completed stage records show the model reported by ACP when
 available, including provider defaults. Usage is null when the SDK has not
@@ -64,6 +77,8 @@ Use each summary's opaque `run_key` for navigation and the stage's opaque
 or sequence numbers are redacted. Original job IDs, stage names and numeric stage
 sequences are also accepted for local scripts.
 Times are Unix seconds; durations are seconds; costs are SDK-reported USD.
+Missing or unusable times appear as a dash. Both run endpoints emit strict JSON
+and return unusable numeric response values as null after redaction.
 
 ## Safety
 
@@ -112,8 +127,27 @@ Capturing new fingerprints invalidates earlier cache entries.
 Fingerprinting environment values intentionally favors
 privacy and may also mask ordinary words or paths. The on-disk database and SDK
 artifacts remain trusted local data, not sanitized exports; protect their access.
+Navigation checks use the remaining response budget after ordinary evidence
+has been redacted. SCM URLs with query strings are omitted. Other links must
+pass redaction in both their original and percent-decoded forms.
 Log reads are restricted to the recorded conversation's events directory beside
 the database and reject symlinks and paths outside that directory.
+
+## Browser verification
+
+Serve a disposable SQLite fixture and inspect it in Chrome at 1280×800 and
+375×812. Compare link labels and destinations on the list and detail with the
+read-only API. Include a source-unknown run, an unpublished branch, and a run
+with zero and invalid timestamps.
+
+In a run with two reviews, use Tab and Enter to open the earlier attempt and
+compare its evidence to the API. Open another panel, close a running log, and
+scroll both the page and an open log. Append an attempt and a stage, then allow
+two polls. Check the new status, focus, disclosure states and both scroll
+positions. Close the earlier evidence with Space and check the next poll.
+Repeat with a reduced redaction budget and a rotated fingerprint. Missing links
+should render as text while the open review evidence remains readable. Change
+runs during a pending refresh to check that only the selected run renders.
 
 ## Reuse assessment and implementation scope
 

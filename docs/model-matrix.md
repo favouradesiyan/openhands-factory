@@ -31,3 +31,16 @@ profile if you want it for planning.
 
 The effective model is recorded on every stage row (`oh-factory status`). A provider rejects an
 unsupported override, which blocks that stage with the provider's error.
+
+## Native Codex client versions
+
+In the operator installation, ACP adapter 2.2.2 bundles Codex CLI 0.160.1,
+whose registry omits the 6.2 IDs. The trusted native launcher sets `CODEX_PATH`
+in its command argv to the installed CLI 0.175.0. The operator verified ACP model
+selection for `gpt-6.2-sol` and `gpt-6.2-astra` with exact effective IDs and
+zero inference prompts. Subsequent explicit native repair and review handoffs
+used those 6.2 models for inference with effective-model checks. Earlier native
+tests covered `gpt-6.1-sol` and `gpt-6-astra`.
+
+These checks do not establish unattended delivery or automatic fallback acceptance;
+the runtime ownership and desktop pilot gates in `docs/automation.md` still apply.
