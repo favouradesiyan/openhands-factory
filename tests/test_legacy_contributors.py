@@ -113,8 +113,12 @@ def test_explicit_repair_discards_only_previous_reviewer_contributions(tmp_path)
         store.start_attempt('j', stage)
         store.stage_metadata('j', stage, {'model': model})
     store.save_delivery('j', {'feedback_pending': 'receipt', 'repairs': []})
+    store.bind_input('j', 'diff_reviewer', 'reviewed-sha')
+    evidence = store.complete('j', 'diff_reviewer', 'VERDICT: APPROVE', {})
     assert store.claim('j', 'owner', 60)
-    store.start_repair('j', {'repair': {'receipt': 'receipt'}, 'repairs': [{'receipt': 'receipt'}]}, 'owner')
+    store.start_repair('j', {'repair': {'receipt': 'receipt', 'from_sha': 'reviewed-sha',
+                                      'prior_review_evidence': evidence},
+                             'repairs': [{'receipt': 'receipt'}]}, 'owner')
     store.close()
     store = StateStore(path)
     assert store.contributing_models('j', 'implementer') == ['author']

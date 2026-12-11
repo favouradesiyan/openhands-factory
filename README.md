@@ -74,6 +74,53 @@ the same files. Losing ownership stops the worker before it can publish. Blocked
 issues remain for operator attention while `tick` can select other admitted issues;
 `submit` can retry a transient check or authentication failure.
 
+### Functional defect discovery
+
+Run `discover` as a one-shot OpenHands Automation or scheduled command. Add
+`hunter` and `verifier` role assignments to the delivery project's roles,
+using separate model IDs supported by your configured providers. Discovery
+supports API profiles and ACP profiles with API-key authentication and the
+provider command available inside the OpenHands Agent Server image.
+
+```toml
+[projects.sandbox.autofix]
+enabled = true
+allowed_paths = ["src", "tests"]
+max_candidates = 5
+max_verifications = 3
+max_outstanding = 10
+min_interval = 3600
+deadline_seconds = 600
+```
+
+```bash
+oh-factory discover -c examples/github.toml --project sandbox
+oh-factory finding-status -c examples/github.toml --project sandbox
+oh-factory finding-promote -c examples/github.toml --project sandbox --finding FINDING_ID --issue 3
+oh-factory tick -c examples/github.toml --project sandbox
+```
+
+Discovery needs a running Docker daemon and uses fresh Agent Server workspaces
+with read-only source and disposable scratch. Use `server_image` to select
+a compatible image when the default image lacks the project's runtime or ACP
+adapter. The hunter reports a Python function call with literal arguments,
+such as `from calculator import add; print(add(2, 2))`, and its expected and
+observed output. The independent verifier must reproduce that call and agree
+with the expected result. The factory executes the call in a fresh workspace
+without provider keys. SQLite stores findings by call and expected output, as
+well as scan budgets.
+
+Promotion attaches verified evidence to an existing issue. With
+`tracker_writes = true`, omitting `--issue` creates an unlabeled issue if the
+base still matches the verified source and the outstanding limit permits it.
+The issue needs the configured ready label for delivery. If the base advances
+before draft publication, discovery can reverify an open linked issue in its
+existing slot. Delivery then runs the stages, checks, and review on the new
+base before publishing. Changes, including feedback repairs, must satisfy both
+the allowed paths recorded at promotion and the current project policy.
+
+### Delivery stages
+
 Delivery projects default to `planner`, `plan_reviewer`, `implementer`, and
 `diff_reviewer` stages. The spec, conversation IDs, model IDs, check output, and
 review evidence are persisted. Each reviewer must use a known, different model

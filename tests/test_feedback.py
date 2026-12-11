@@ -432,7 +432,8 @@ def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
     saved = store.delivery(job)
     old_review = store.stages(job)[-1]
     assert store.claim(job, "worker", 60)
-    data.update(repair={"receipt": f.key}, repairs=[{"receipt": f.key}])
+    data.update(repair={"receipt": f.key, "from_sha": old_review.input_sha,
+                        "prior_review_evidence": old_review.evidence_id}, repairs=[{"receipt": f.key}])
     data.pop("feedback_pending")
     with store.db:
         store.db.execute("CREATE TEMP TRIGGER fail_admission BEFORE UPDATE ON deliveries "
@@ -664,3 +665,78 @@ def test_successful_feedback_retry_clears_error_across_delivery_run_and_dashboar
     assert shown['status'] == 'published' and shown['error'] is shown['error_code'] is None
     assert not result.get('repairs') and scm.pushes == 1
     store.close()
+
+
+def interrupted_repair(delivery, monkeypatch):
+    publish(delivery)
+    cfg, store, scm, agents, c = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    original = store.start_repair
+    def interrupted(*args):
+        original(*args)
+        raise RuntimeError("interrupted after durable repair reservation")
+    with monkeypatch.context() as m:
+        m.setattr(store, "start_repair", interrupted)
+        blocked = submit(delivery)
+    assert blocked["error_code"] == "RuntimeError" and len(blocked["repairs"]) == 1
+    return restart(delivery), blocked
+
+
+def test_tick_resumes_committed_repair_once_without_new_reservation(delivery, monkeypatch):
+    delivery, blocked = interrupted_repair(delivery, monkeypatch)
+    cfg, store, scm, agents, c = delivery
+    calls = []
+    from oh_factory.delivery import Delivery
+    original = Delivery.submit
+    def observe(self, *args, **kwargs):
+        calls.append(args)
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Delivery, "submit", observe)
+    monkeypatch.setattr(store, "start_repair", lambda *args: pytest.fail("receipt must not be consumed twice"))
+    result = c.tick("demo", scm)
+    assert result["status"] == "published" and len(result["repairs"]) == 1
+    assert result["repairs"][0]["receipt"] == blocked["repair"]["receipt"]
+    assert result["repairs"][0]["attempt"] == blocked["repair"]["attempt"]
+    assert result["feedback_receipts"][blocked["repair"]["receipt"]]["status"] == "repaired"
+    assert scm.pushes == 2 and scm.creates == scm.updates == 1
+    assert result["checks"]["sha"] == result["reviewed_sha"] == scm.draft.sha
+    assert store.stages(result["job_id"])[-1].input_sha == scm.draft.sha
+    assert len(calls) == 1
+    agents_before = list(agents.calls)
+    assert c.tick("demo", scm) is None
+    assert agents.calls == agents_before and len(calls) == 1
+    assert scm.pushes == 2
+
+
+@pytest.mark.parametrize("reason", ["HeadMismatch", "ValueError", "KeyError", "AssertionError", "counter", "malformed"])
+def test_tick_does_not_retry_nonresumable_or_malformed_repairs(delivery, monkeypatch, reason):
+    delivery, blocked = interrupted_repair(delivery, monkeypatch)
+    cfg, store, scm, agents, c = delivery
+    data = store.delivery(blocked["job_id"])
+    if reason == "counter":
+        data["repairs"][-1]["resume_attempts"] = 3
+    elif reason == "malformed":
+        data["feedback_receipts"] = []
+    else:
+        data["error_code"] = reason
+    store.save_delivery(blocked["job_id"], data)
+    before = list(agents.calls)
+    from oh_factory.delivery import Delivery
+    monkeypatch.setattr(Delivery, "submit", lambda *args, **kwargs: pytest.fail("nonresumable repair must be skipped"))
+    assert c.tick("demo", scm) is None
+    assert agents.calls == before and scm.pushes == 1 and len(store.delivery(blocked["job_id"])["repairs"]) == 1
+
+
+def test_tick_releases_reserved_slot_when_resume_save_fails(delivery, monkeypatch):
+    delivery, blocked = interrupted_repair(delivery, monkeypatch)
+    cfg, store, scm, agents, c = delivery
+    save = store.save_delivery
+    def fail(*args, **kwargs):
+        if kwargs.get("owner"):
+            raise StageBlocked("lost while saving resume counter", "LeaseLost")
+        return save(*args, **kwargs)
+    monkeypatch.setattr(store, "save_delivery", fail)
+    assert c.tick("demo", scm) is None
+    assert not store.db.execute("SELECT 1 FROM leases WHERE job_id=?", (blocked["job_id"],)).fetchone()
+    assert scm.pushes == 1

@@ -188,13 +188,17 @@ class Coordinator:
         return rows
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
-                      independent_from=None, require_independent=False, lease=None):
+                      independent_from=None, require_independent=False, lease=None,
+                      executor_factory=None, require_effective_model=False, discovery_retry=False,
+                      independent_conversation=None, discovery_metadata=None):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
         self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
         try:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
-                                       independent_from, require_independent, lease)
+                                       independent_from, require_independent, lease,
+                                       executor_factory, require_effective_model, discovery_retry,
+                                       independent_conversation, discovery_metadata)
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
             if code == "LeaseLost":
@@ -207,7 +211,9 @@ class Coordinator:
             raise
 
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
-                       independent_from=None, require_independent=False, lease=None):
+                       independent_from=None, require_independent=False, lease=None,
+                       executor_factory=None, require_effective_model=False, discovery_retry=False,
+                       independent_conversation=None, discovery_metadata=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -220,6 +226,16 @@ class Coordinator:
         if require_independent and (not forbidden or any(not isinstance(m, str) or not m.strip() for m in forbidden)):
             raise StageBlocked("author has missing effective-model evidence", "ModelIdentityMissing")
         if row.status == "completed":
+            if require_effective_model:
+                from .discovery import model_proof
+                attempts = [a for a in self.store.attempt_log(job_id, stage) if a["outcome"] == "completed"
+                            and f"{job_id}:{stage}:{a['attempt']}" == row.evidence_id]
+                proof = model_proof(json.loads(attempts[-1]["detail"]).get("usage", {}), row.conversation_id) if attempts else None
+                if (not proof or proof["model"] != row.model or require_independent and (
+                        any(proof["model"].rsplit("/", 1)[-1].lower() ==
+                            model.rsplit("/", 1)[-1].lower() for model in forbidden)
+                        or row.conversation_id == independent_conversation)):
+                    raise StageBlocked("cached discovery lacks independent runtime provenance", "ModelConflict")
             models = self.store.contributing_models(job_id, stage)
             if any(not isinstance(m, str) or not m.strip() for m in models):
                 raise StageBlocked("saved stage lacks verified effective-model evidence", "ModelIdentityMissing")
@@ -238,7 +254,10 @@ class Coordinator:
         primary = self.config.profiles[assignment.profile]
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
-        reset = isinstance(primary, AcpProfile) and primary.partial_work == "reset"
+        reset = (executor_factory is None and isinstance(primary, AcpProfile)
+                 and primary.partial_work == "reset")
+        defer_assignment = (discovery_retry and stage == "verifier" and executor_factory
+                            and require_effective_model and independent_conversation)
         if lease:
             lease.check()
         no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
@@ -247,7 +266,8 @@ class Coordinator:
         for name in chain:
             profile = self.config.profiles[name]
             model = requested[1] if name == assignment.profile else profile.model
-            if require_independent and conflicts(model, forbidden, api=True):
+            if (require_independent and not defer_assignment
+                    and conflicts(model, forbidden, api=True)):
                 last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
                 self.store.fallback(job_id, stage, name, str(last_error))
                 continue
@@ -272,11 +292,11 @@ class Coordinator:
                 executor = None
                 entered = False
                 try:
-                    if not self.skip_preflight:
+                    if not self.skip_preflight and executor_factory is None:
                         check_profile(name, profile, self.env)
                     self.store.start_attempt(job_id, stage, profile=name)
                     no_retained_work = False
-                    executor = self.executor_factory(name, profile, self.agent_env)
+                    executor = (executor_factory or self.executor_factory)(name, profile, self.agent_env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
                     if isinstance(executor, AcpExecutor):
@@ -302,6 +322,21 @@ class Coordinator:
                     entered = False
                     if lease:
                         lease.check()
+                    if require_effective_model:
+                        from .discovery import model_proof
+                        proof = model_proof(result.metadata, result.conversation_id)
+                        if discovery_metadata is not None:
+                            discovery_metadata.update(model_proof=proof, conversation_id=result.conversation_id)
+                        if not proof:
+                            raise StageBlocked("discovery requires a reported effective model", "ModelConflict")
+                        result.metadata["configured_model"] = result.metadata.get("model")
+                        result.metadata["model"] = proof["model"]
+                        if require_independent and (
+                            any(proof["model"].rsplit("/", 1)[-1].lower() ==
+                                author.rsplit("/", 1)[-1].lower() for author in forbidden)
+                            or result.conversation_id == independent_conversation
+                        ):
+                            raise StageBlocked("effective verifier model and conversation must be independent", "ModelConflict")
                     self._record_metadata(job_id, stage, name, result.metadata)
                     actual_models = self.store.contributing_models(job_id, stage)
                     if require_independent and (not actual_models or

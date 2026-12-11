@@ -1,3 +1,6 @@
+AUTH_ERRORS = ("ApiKeyMissing", "ApiAuthRequired", "ACPAuthRequired")
+
+
 class FactoryError(Exception):
     """Base class for operator-facing errors."""
 
