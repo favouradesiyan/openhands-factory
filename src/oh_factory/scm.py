@@ -241,6 +241,22 @@ class GitHub(GitRemote):
             raise StageBlocked("source must be an issue", "IneligibleIssue")
         return self._issue(data)
 
+    def completed_dependency(self, number):
+        try:
+            data = self._api(f"repos/{self.repo}/issues/{number}")
+        except (StageBlocked, ValueError):
+            raise StageBlocked(f"cannot verify GitHub prerequisite #{number}; check repository access "
+                               "and connectivity, then retry", "DependencyUnavailable") from None
+        expected = f"https://github.com/{self.repo}/issues/{number}"
+        if (not isinstance(data, dict) or type(data.get("number")) is not int
+                or data["number"] != number or "pull_request" in data
+                or not isinstance(data.get("html_url"), str)
+                or data["html_url"].casefold() != expected.casefold()
+                or data.get("state") not in ("open", "closed")):
+            raise StageBlocked(f"GitHub prerequisite #{number} did not return the expected issue; "
+                               "check the reference and repository", "DependencyUnavailable")
+        return data["state"] == "closed" and data.get("state_reason") == "completed"
+
     def find_issue(self, marker):
         pages = self._api(f"repos/{self.repo}/issues?state=all&per_page=100", pages=True)
         matches = [self._issue(i) for page in pages for i in page

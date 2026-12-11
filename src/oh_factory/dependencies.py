@@ -13,6 +13,11 @@ def dependency_numbers(body):
     if re.search(r"^Depends on:\s*[^\n]*(?:[\w./-]#\d+|https?://)", body, re.MULTILINE | re.IGNORECASE):
         raise StageBlocked("qualified textual dependency is ambiguous; use manifest depends_on",
                            "AmbiguousDependency")
+    for line in re.findall(r"^Depends on:([^\r\n]*)", body, re.MULTILINE | re.IGNORECASE):
+        if not re.fullmatch(r"[ \t]*#[1-9][0-9]*(?:(?:[ \t]*,[ \t]*|[ \t]+(?:and[ \t]+)?)#[1-9][0-9]*)*[ \t]*",
+                            line, re.IGNORECASE):
+            raise StageBlocked("malformed Depends on line; use positive same-repository references "
+                               "such as Depends on: #42, #43", "AmbiguousDependency")
     numbers = []
     def capture(number):
         numbers.append(int(number))
