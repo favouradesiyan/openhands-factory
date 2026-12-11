@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS stage_events (
 CREATE TABLE IF NOT EXISTS redactions (
     length INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(length, digest)
 );
+CREATE TABLE IF NOT EXISTS prompt_redactions (
+    length INTEGER NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(length, digest)
+);
 
 
 
@@ -346,11 +349,17 @@ class StateStore:
             if outcome == "retry":
                 self._stage_event(job_id, stage, "retry")
 
-    def capture_environment(self, *environments):
-        from .redaction import fingerprints
+    def capture_environment(self, *environments, credential_vars=()):
+        from .redaction import fingerprints, is_secret_key
         with self.db:
             self.db.executemany("INSERT OR IGNORE INTO redactions VALUES (?,?)",
                                 fingerprints(environments))
+            # Agent feedback must preserve ordinary settings that happen to match evidence.
+            self.db.executemany("INSERT OR IGNORE INTO prompt_redactions VALUES (?,?)",
+                                fingerprints([{f"credential:{k}" if k in credential_vars else k: v
+                                               for k, v in env.items()
+                                               if k in credential_vars or is_secret_key(k)}
+                                              for env in environments]))
 
     def begin_run(self, job_id, project, source_kind="brief", source_ref=None, parent=None):
         now = time.time()
@@ -667,7 +676,7 @@ class StateStore:
             self._check_owner((job_id, owner))
             data = self.delivery(job_id)
             policy = data.get("initial_repair")
-            if not policy or policy.get("version") != 1 or data.get("draft_url") or data.get("repair"):
+            if not policy or policy.get("version") != 2 or data.get("draft_url") or data.get("repair"):
                 raise StageBlocked("initial repair requires an enrolled unpublished delivery", "InitialRepairConflict")
             if not source_snapshot or data.get("issue_snapshot") != source_snapshot:
                 raise StageBlocked("validated source snapshot changed before repair admission", "RequirementsChanged")

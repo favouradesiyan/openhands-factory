@@ -134,6 +134,9 @@ planner and its reviewer; check or diff rejection reruns implementation, checks,
 and diff review against a new commit. A malformed verdict retries only the
 reviewer against the same input. Both author and reviewer receive the complete,
 chronological feedback history, with its original input and model attribution.
+Feedback masks configured credentials and secret-like environment values, including
+previous values after rotation, while preserving ordinary settings such as worker
+counts. The dashboard retains its broader presentation redaction policy.
 Before reserving a repair, the coordinator rereads the issue and rechecks its
 saved requirements and admission. Changed requirements, withdrawn admission, or
 an unavailable source leave the existing evidence and repair budget untouched.

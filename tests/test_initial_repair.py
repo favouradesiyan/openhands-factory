@@ -18,6 +18,7 @@ from oh_factory.errors import StageBlocked
 from oh_factory.fallback import ProviderFailure
 from oh_factory.scm import git
 from oh_factory.state import StateStore
+from oh_factory.redaction import Redactor
 
 
 @pytest.fixture
@@ -69,6 +70,95 @@ def test_plan_reject_repairs_author_and_preserves_history(initial):
     completed = [a for a in store.attempt_log(result['job_id'], 'plan_reviewer') if a['outcome'] == 'completed']
     assert [a['attempt'] for a in completed] == [1, 2, 3]
     assert store.contributing_models(result['job_id'], 'planner') == ['plan-model']
+
+
+@pytest.mark.parametrize('reviewer,author', [('plan_reviewer', 'planner'), ('diff_reviewer', 'implementer')])
+def test_repair_history_keeps_numbers_and_redacts_rotated_credentials(initial, monkeypatch, reviewer, author):
+    delivery, prompts, factory = initial
+    cfg, store, scm, agents, _ = delivery
+    cfg.projects['demo'].token_env = 'PUBLISHER_VALUE'
+    cfg.profiles['planner'].api_key_env = 'MODEL_VALUE'
+    old = {'PUBLISHER_VALUE': 'opaque-publisher-before', 'MODEL_VALUE': 'opaque-model-before',
+           'PRIVATE_SECRET': 'opaque-secret-before'}
+    new = {name: value.replace('before', 'after') for name, value in old.items()}
+    monkeypatch.setenv('WORKERS', '2')
+    monkeypatch.setenv('TIMEOUT', '30')
+    for name, value in old.items():
+        monkeypatch.setenv(name, value)
+    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    delivery = cfg, store, scm, agents, coordinator
+    if reviewer == 'diff_reviewer':
+        agents.hooks['implementer'] = lambda workspace: (workspace / 'revision.txt').write_text(
+            str(agents.calls.count('implementer')))
+    sha = '1234567890abcdef' * 4
+    evidence = f'finding-2: expected 42, got 32; timeout 30; commit {sha}'
+    def feedback(values):
+        return (evidence + '\n' + ' '.join(values.values())
+                + '\nhttps://user:url-password@example.invalid/path\n'
+                'Authorization: Bearer header-credential\nVERDICT: REJECT')
+    agents.replies[reviewer] = feedback(old)
+    original = store.start_initial_repair
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(store, 'start_initial_repair', crash)
+    with pytest.raises(KeyboardInterrupt):
+        submit(delivery)
+    # The dashboard deliberately keeps its stricter presentation policy.
+    assert Redactor(store.db.execute('SELECT length,digest FROM redactions')).text('finding-2') != 'finding-2'
+    for name, value in new.items():
+        monkeypatch.setenv(name, value)
+    continued = reopen((delivery, prompts, factory))
+    def review(_):
+        agents.replies[reviewer] = feedback(new) if agents.calls.count(reviewer) == 2 else 'VERDICT: APPROVE'
+    agents.hooks[reviewer] = review
+    result = submit(continued)
+    assert result['status'] == 'dry-run', (result.get('error_code'), result.get('error'))
+    assert result['initial_repair']['version'] == 2
+    assert len(result['initial_repair']['receipts']) == 2
+    for role in (author, reviewer):
+        text = [prompt for name, prompt in prompts if name == role][-1]
+        assert evidence in text
+        for secret in [*old.values(), *new.values(), 'url-password', 'header-credential']:
+            assert secret not in text
+        assert '[REDACTED]' in text
+    # Evidence remains intact in the archive; only the outgoing prompt is redacted.
+    assert next(iter(old.values())) in json.dumps(result['initial_repair']['receipts'])
+
+
+def test_unclassified_legacy_repair_history_cannot_resume(initial, monkeypatch):
+    delivery = initial[0]
+    store, agents = delivery[1], delivery[3]
+    agents.replies['plan_reviewer'] = 'old feedback\nVERDICT: REJECT'
+    original = store.start_initial_repair
+    def crash(*args, **kwargs):
+        original(*args, **kwargs)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(store, 'start_initial_repair', crash)
+    with pytest.raises(KeyboardInterrupt):
+        submit(delivery)
+    saved = store.delivery('demo:issue-3')
+    saved['initial_repair']['version'] = 1
+    store.save_delivery('demo:issue-3', saved)
+    calls = list(agents.calls)
+    continued = reopen(initial)
+    result = submit(continued)
+    assert result['error_code'] == 'InitialRepairConflict'
+    assert agents.calls == calls
+    assert result['initial_repair']['receipts'] == saved['initial_repair']['receipts']
+    # Published deliveries also carry their history into later repair prompts.
+    with pytest.raises(StageBlocked) as error:
+        Delivery(continued[-1], 'demo', continued[2])._initial_history(saved)
+    assert error.value.code == 'InitialRepairConflict'
+
+
+def test_explicit_credential_names_override_public_env_exemptions(tmp_path):
+    store = StateStore(tmp_path / 'state.db')
+    store.capture_environment({'CI': '1', 'WORKERS': '2'}, credential_vars={'CI'})
+    redactor = Redactor(store.db.execute('SELECT length,digest FROM prompt_redactions'))
+    assert redactor.text('1') == '[REDACTED]'
+    assert redactor.text('2') == '2'
+    store.close()
 
 
 def test_malformed_verdict_retries_only_reviewer(initial):

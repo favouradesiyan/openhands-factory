@@ -59,7 +59,11 @@ class Coordinator:
                           if k not in publisher_vars and v not in secrets and not k.startswith("GIT_CONFIG_")}
         self.agent_env.update(self.env)
         self.skip_preflight = skip_preflight
-        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env)
+        credential_vars = publisher_vars | {profile.api_key_env for profile in config.profiles.values()}
+        credential_vars |= {profile.effective_api_key_env for profile in config.profiles.values()
+                            if isinstance(profile, AcpProfile)}
+        self.store.capture_environment(os.environ, self.publisher_env, self.agent_env,
+                                       credential_vars=credential_vars)
 
 
         jira_values = {self.publisher_env[k] for k in config.jira_credential_vars if self.publisher_env.get(k)}

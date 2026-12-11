@@ -452,7 +452,7 @@ class Delivery:
                     if initial_repair:
                         data["initial_repair"] = initial_repair
                     elif not self.store.job(job_id) and p.initial_max_repairs:
-                        data["initial_repair"] = {"version": 1, "limit": p.initial_max_repairs,
+                        data["initial_repair"] = {"version": 2, "limit": p.initial_max_repairs,
                                                   "commands": list(p.checks), "receipts": []}
                     if finding:
                         data["autofix_fingerprint"] = finding["fingerprint"]
@@ -550,7 +550,7 @@ class Delivery:
     def _deliver(self, job_id, issue, data, lease):
         policy = data.get("initial_repair")
         if policy and not data.get("draft_url"):
-            if policy.get("version") != 1 or policy.get("commands") != self.project.checks:
+            if policy.get("version") != 2 or policy.get("commands") != self.project.checks:
                 raise StageBlocked("initial repair policy or check commands changed", "InitialRepairConflict")
             if (any(r.status == "running" for r in self.store.stages(job_id))
                     or data.get("checks", {}).get("status") == "running"
@@ -598,15 +598,19 @@ class Delivery:
         raise InitialRevision
 
     def _initial_history(self, data):
-        receipts = data.get("initial_repair", {}).get("receipts", [])
+        policy = data.get("initial_repair", {})
+        receipts = policy.get("receipts", [])
         if not receipts:
             return ""
+        if policy.get("version") != 2:
+            raise StageBlocked("saved repair history lacks classified credential protection",
+                               "InitialRepairConflict")
         history = json.dumps(receipts, ensure_ascii=False)
         if len(history) > 200_000:
             raise StageBlocked("complete repair history exceeds the prompt budget; split the task explicitly",
                                "InitialRepairHistoryTooLarge")
         from .redaction import Redactor
-        redactor = Redactor(self.store.db.execute("SELECT length,digest FROM redactions"), max_text=200_000)
+        redactor = Redactor(self.store.db.execute("SELECT length,digest FROM prompt_redactions"), max_text=200_000)
         redactor.remaining_text = 2_000_000
         redactor.remaining_windows = 8_000_000
         history = json.dumps(redactor.clean(receipts, redact_keys=False), ensure_ascii=False)
