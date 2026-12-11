@@ -33,20 +33,30 @@ def _cmd_doctor(args) -> int:
         raise ConfigError(
             f"unknown project {args.project!r}; configured: {', '.join(cfg.projects)}"
         )
-    used = {
-        a.profile
-        for pname, proj in cfg.projects.items()
-        if args.project in (None, pname)
-        for a in proj.roles.values()
-    }
+    store = StateStore(cfg.state_db)
     bad = 0
-    for name in sorted(used):
-        try:
-            check_profile(name, cfg.profiles[name])
-            print(f"ready    {name}")
-        except StageBlocked as exc:
-            bad += 1
-            print(f"BLOCKED  {name}: {exc}")
+    try:
+        for pname, project in cfg.projects.items():
+            if args.project not in (None, pname):
+                continue
+            for role, assignment in project.roles.items():
+                ready = False
+                chain = cfg.profile_chain(assignment.profile, assignment.fallback)
+                print(f"{pname}.{role}: {' -> '.join(chain)}")
+                for name in chain:
+                    try:
+                        circuit = store.circuit(name)
+                        if circuit:
+                            raise StageBlocked(f"unavailable until {circuit['unavailable_until']}: {circuit['reason']}")
+                        check_profile(name, cfg.profiles[name])
+                        ready = True
+                        print(f"ready    {name}")
+                    except StageBlocked as exc:
+                        print(f"BLOCKED  {name}: {exc}")
+                if not ready:
+                    bad += 1
+    finally:
+        store.close()
     return 1 if bad else 0
 
 
@@ -79,7 +89,15 @@ def _cmd_status(args) -> int:
             print(f"[{delivery['error_code']}] {delivery['error']}")
     for r in rows:
         print(f"{r.stage:<12} {r.status:<10} attempts={r.attempts} profile={r.profile}"
+              f" model={r.model} requested={r.configured_profile}/{r.configured_model}"
               f" conversation={r.conversation_id} evidence={r.evidence_id}")
+        if r.fallback_reason:
+            print(f"  fallback: {r.fallback_reason}")
+        for attempt in store.attempt_log(args.job_id, r.stage):
+            if attempt["outcome"] in ("fallback", "retry"):
+                print(f"  {attempt['outcome']}: {attempt['detail']}")
+    for circuit in store.circuits():
+        print(f"circuit {circuit['profile']} unavailable_until={circuit['unavailable_until']} {circuit['reason']}")
     store.close()
     return 0 if rows or delivery else 1
 

@@ -87,7 +87,7 @@ def test_http_refresh_read_only_and_static_bundle(dashboard):
         before = disk_snapshot(dash.path.parent)
         assert get(base + '/api/runs')[0]['status'] == 'running'
         detail = get(base + '/api/run?id=fixture')
-        assert detail['stages'][0]['model'] == 'fake-default'
+        assert detail['stages'][0]['model'] is None  # no executor-reported identity yet
         assert detail['elapsed_seconds'] >= 0
         assert detail['stages'][0]['duration_seconds'] >= 0
         assert detail['stages'][0]['events'][0]['event'] == 'started'
@@ -552,7 +552,8 @@ def test_old_database_served_without_migration_and_migration_preserves_attempts(
     assert legacy.snapshot('orphan')[0]['error_code'] == 'CheckoutFailed'
     assert path.read_bytes() == before
     migrated = StateStore(path)
-    assert migrated.stages('old')[0].model == 'old-model'
+    assert migrated.stages('old')[0].model is None
+    assert migrated.stages('old')[0].configured_model == 'old-model'
     assert [r['outcome'] for r in migrated.attempt_log('old', 'implement')] == ['completed']
     migrated.close()
     reopened = StateStore(path)
@@ -748,10 +749,10 @@ def test_default_acp_model_retry_does_not_reassign_or_force_reported_default(mix
     second = c.run_job('demo', 'retry', 'work')[0]
     assert second.status == 'completed' and second.model == 'fake-default'
     assert second.attempts == 2
-    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['blocked', 'completed']
+    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['fallback', 'blocked', 'completed']
     events = [dict(r) for r in store.db.execute('SELECT * FROM stage_events ORDER BY at')]
-    assert [r['event'] for r in events] == ['started', 'blocked', 'started', 'finished']
-    assert json.loads(events[2]['data'])['model'] is None
+    assert [r['event'] for r in events] == ['started', 'fallback', 'blocked', 'started', 'finished']
+    assert json.loads(events[-2]['data'])['model'] is None
     assert json.loads(events[-1]['data'])['model'] == 'fake-default'
     store.close()
 
@@ -1311,7 +1312,7 @@ def test_strict_json_preserves_structured_token_redaction(dashboard, cost, expec
     assert stage["tokens"] == "[REDACTED]"
     assert b"87654321012345" not in body
     assert stage["cost"] == expected
-    assert stage["model"] == "fake-default"
+    assert stage["model"] is None  # The fixture has not reported an effective model.
 
 
 def seed_review_retry(store):

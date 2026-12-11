@@ -24,10 +24,14 @@ class Scripted:
                 on_conversation(f"conv-{len(outer.calls)}")
                 step = outer.script.get(name, ["ok"]).pop(0)
                 if step == "interrupt":
-                    raise KeyboardInterrupt  # simulates the coordinator dying mid-turn
+                    error = KeyboardInterrupt()  # verified identity before an interrupted turn
+                    error.stage_metadata = {"model": model or "fake-default"}
+                    raise error
                 if isinstance(step, Exception):
+                    if getattr(step, "code", None) == "ACPAuthRequired":
+                        step.stage_metadata = {"model": None, "contributed": False}
                     raise step
-                return StageResult(f"conv-{len(outer.calls)}", f"{name}-output", {"n": 1})
+                return StageResult(f"conv-{len(outer.calls)}", f"{name}-output", {"n": 1}, {"model": model or "fake-default"})
 
         return _Ex()
 
@@ -122,6 +126,7 @@ def test_blocked_stage_persists_error_and_stops(mixed_config, fake_env):
     assert [r.status for r in rows] == ["completed", "blocked", "pending"]
     assert rows[1].error_code == "ACPAuthRequired" and "sign in" in rows[1].error
     assert "internal" not in calls
+    assert store.contributing_models("j", "review") == []
 
     rows = Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert [r.status for r in rows] == ["completed"] * 3
@@ -191,7 +196,7 @@ def test_changed_stage_sequence_requires_a_new_job(mixed_config, fake_env):
         c.run_job("demo", "j", "t")
 
 
-def test_reassigning_clears_the_old_conversation_but_keeps_it_in_the_log(mixed_config, fake_env):
+def test_reassigning_preserves_last_attempt_until_a_new_one_starts(mixed_config, fake_env):
     cfg, store = _setup(mixed_config)
     s = Scripted([], {"claude": [StageBlocked("no login")]})
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
@@ -201,5 +206,6 @@ def test_reassigning_clears_the_old_conversation_but_keeps_it_in_the_log(mixed_c
     # The API key is missing, so preflight blocks before any new conversation starts.
     env = {k: v for k, v in fake_env.items() if k != "INTERNAL_LLM_API_KEY"}
     rows = Coordinator(cfg, store, s.factory, env=env).run_job("demo", "j", "t")
-    assert rows[1].profile == "internal" and rows[1].conversation_id is None
+    assert rows[1].profile == "claude" and rows[1].conversation_id is not None
+    assert rows[1].configured_profile == "internal"
     assert "reassigned" in [a["outcome"] for a in store.attempt_log("j", "review")]

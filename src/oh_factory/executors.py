@@ -6,10 +6,12 @@ Both return the conversation id so state can record it.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Protocol
 
 from acp.exceptions import RequestError
@@ -21,10 +23,13 @@ from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
-from pydantic import SecretStr
+from pydantic import SecretStr, Field
 
 from .config import AcpProfile, ApiProfile
 from .errors import StageBlocked
+from .fallback import acp_failure, conflicts
+from .api_fallback import RuntimeFallbackStrategy, selected_api_profile
+from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from .environment import agent_environment
 
 
@@ -47,11 +52,33 @@ class Executor(Protocol):
     ) -> StageResult: ...
 
 
+class VerifiedACPAgent(ACPAgent):
+    required_model: str | None = Field(default=None, exclude=True)
+    forbidden_models: set[str] = Field(default_factory=set, exclude=True)
+    turn: dict = Field(default_factory=dict, exclude=True, repr=False)
+    identity_callback: object = Field(default=None, exclude=True, repr=False)
+
+    @property
+    def turn_started(self):
+        return self.turn.get("started", False)
+
+    def step(self, conversation, on_event, on_token=None):
+        actual = self.current_model_id
+        if self.required_model and actual != self.required_model:
+            raise StageBlocked(f"requested {self.required_model!r}, effective {actual!r}", "ModelMismatch")
+        if self.forbidden_models and (not actual or actual in self.forbidden_models):
+            raise StageBlocked("independent review requires a verified different model", "ModelConflict")
+        self.turn["started"] = True
+        if self.identity_callback:
+            self.identity_callback({"model": actual})
+        return super().step(conversation, on_event, on_token)
+
+
 def _persist(d: Path | None) -> str | None:
     return str(d) if d else None
 
 
-def _classify(exc: BaseException, label: str) -> Exception:
+def _classify(exc: BaseException, label: str, *, in_turn=False) -> Exception:
     """Turn auth/launch/timeout failures into actionable StageBlocked errors.
 
     ``Conversation.run()`` wraps in-turn failures in ``ConversationRunError``, so
@@ -59,10 +86,13 @@ def _classify(exc: BaseException, label: str) -> Exception:
     """
     if isinstance(exc, ConversationRunError):
         if isinstance(exc.original_exception, Exception):
-            return _classify(exc.original_exception, label)
+            return _classify(exc.original_exception, label, in_turn=True)
         err = exc.conversation_error
         return StageBlocked(f"{label}: {err.detail if err else exc}",
                             err.code if err else "ConversationRunError")
+    failure = acp_failure(exc, label, in_turn=in_turn) if label.startswith("acp:") else None
+    if failure:
+        return failure
     if isinstance(exc, RequestError) and exc.code == -32000:
         return StageBlocked(
             f"{label}: the provider reports it is not signed in ({exc}). Sign in on "
@@ -87,12 +117,14 @@ def _classify(exc: BaseException, label: str) -> Exception:
     return exc if isinstance(exc, Exception) else RuntimeError(str(exc))
 
 
-def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist: str | None) -> StageResult:
+def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist: str | None, before_run=None) -> StageResult:
     """Send one message, run to completion, and map any non-success to StageBlocked."""
     cid = str(conversation.id)
     on_conversation(cid)
     try:
         conversation.send_message(prompt)
+        if before_run:
+            before_run()
         conversation.run()
     except Exception as exc:
         raise _classify(exc, label) from exc
@@ -107,7 +139,8 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
         raise StageBlocked(
             f"{label}: run ended as {status.value!r}, not finished. Last output: "
             f"{output[:500]!r}",
-            f"Run{status.value.title()}",
+            "ACPTimeout" if label.startswith("acp:") and status == ConversationExecutionStatus.ERROR
+                and output.startswith("ACP prompt timed out") else f"Run{status.value.title()}",
         )
     return StageResult(
         conversation_id=cid,
@@ -116,30 +149,56 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
     )
 
 
-def _metadata(conversation):
+def _metadata(conversation, models=None, contributed=True, rejected=False):
     agent = getattr(conversation, "agent", None)
     model = getattr(agent, "current_model_id", None)
-    if model is None and not isinstance(agent, ACPAgent):
-        model = getattr(getattr(agent, "llm", None), "model", None)
+    contributed = getattr(agent, "turn_started", contributed)
+    api_models = models is not None
     stats = getattr(conversation, "conversation_stats", None)
     metrics = stats.get_combined_metrics() if stats is not None else None
+    if api_models:
+        # Every successful SDK call records a response latency, including auxiliary calls.
+        if metrics is not None and len(metrics.response_latencies) > len(models):
+            models = [*models, None]
+        # A credential rejection before any response proves the provider never started a turn.
+        contributed = contributed and not (rejected and not models)
+        model = models[-1] if models else None
+        if not models and contributed:
+            models = [None]
+    else:
+        models = [model] if contributed else []
     usage = metrics.accumulated_token_usage if metrics is not None and metrics.token_usages else None
-    return {
-        "model": model,
-        "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
-                   "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
-        "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None,
-    }
+    return {"model": model, "models": list(dict.fromkeys(models)), "contributed": contributed,
+            "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
+                "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
+            "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None}
 
 
-def _drive(conversation, prompt, on_conversation, label, persist):
+def _drive(conversation, prompt, on_conversation, label, persist, *, models=None,
+           requested=None, forbidden=()):
+    contributed = False
+
+    def before_run():
+        nonlocal contributed
+        if label.startswith("acp:") and not isinstance(conversation.agent, VerifiedACPAgent):
+            actual = getattr(conversation.agent, "current_model_id", None)
+            if requested and actual != requested:
+                raise StageBlocked(f"{label}: requested {requested!r}, effective {actual!r}", "ModelMismatch")
+            if forbidden and (not actual or actual in forbidden):
+                raise StageBlocked("independent review requires a verified different model", "ModelConflict")
+        contributed = True
+
     try:
-        result = _drive_turn(conversation, prompt, on_conversation, label, persist)
+        result = _drive_turn(conversation, prompt, on_conversation, label, persist, before_run)
     except BaseException as exc:
-        # Snapshot before executor finally blocks close the SDK conversation.
-        exc.stage_metadata = _metadata(conversation)
+        exc.stage_metadata = _metadata(conversation, models, contributed,
+                                       rejected=getattr(exc, "code", None) == "ApiAuthRequired")
         raise
-    result.metadata = _metadata(conversation)
+    result.metadata = _metadata(conversation, models, contributed)
+    if label.startswith("acp:") and requested and result.metadata["model"] != requested:
+        error = StageBlocked("effective ACP model changed during the stage", "ModelMismatch")
+        error.stage_metadata = result.metadata
+        raise error
     return result
 
 
@@ -154,18 +213,74 @@ class ApiExecutor:
         self.name, self.profile = name, profile
         self.env = os.environ if env is None else env
         self._factory = conversation_factory
+        self.independent_models = set()
+        self.response_models = []
+        self.fallback_profiles = {}
+        self.effective_profile = name
+        self.fallback_reason = None
+        self.profile_store_dir = None
+        self.identity_error = False
+        self.api_fallbacks = []
+        self.conversation = self.outcome = None
+
+    def record_response(self, filename, data, usage_id=None, configured_model=None):
+        try:
+            payload = json.loads(data)
+            if "error" in payload and "response" not in payload:
+                return
+            actual = payload.get("response", {}).get("model")
+            actual = actual if isinstance(actual, str) and actual.strip() else None
+            selected = selected_api_profile.get()
+            requested = selected[1] if selected else payload.get("kwargs", {}).get("model") or configured_model
+            self.response_models.append(actual)
+            self.effective_profile = selected[0] if selected else self.name
+            if self.independent_models and (conflicts(actual, self.independent_models, api=True)
+                    or not requested or actual not in (requested, requested.split("/", 1)[-1])):
+                self.identity_error = True
+        except Exception:
+            self.response_models.append(None)
+            self.identity_error = True
+
+    def record_fallback(self, name, error):
+        self.fallback_reason = (f"{error.code}: {error}" if isinstance(error, StageBlocked)
+                                else f"{type(error).__name__}: SDK per-call fallback")
+        self.api_fallbacks.append({"profile": name, "reason": self.fallback_reason})
 
     def build_agent(self, model: str | None):
         from openhands.tools.preset.default import get_default_agent
 
         key = self.env.get(self.profile.api_key_env) if self.profile.api_key_env else None
         llm = LLM(
+            log_completions_to_file=True,
             model=model or self.profile.model,
             base_url=self.profile.base_url,
             api_key=SecretStr(key) if key else None,
             usage_id=f"oh-factory-{self.name}",
         )
+        if self.fallback_profiles:
+            store = LLMProfileStore(self.profile_store_dir)
+            runtime = {}
+            names = []
+            for index, (name, profile) in enumerate(self.fallback_profiles.items()):
+                if conflicts(profile.model, self.independent_models, api=True):
+                    continue
+                key = (profile.model, profile.base_url)
+                if key in runtime:
+                    raise StageBlocked("API fallback profiles must have distinct model/endpoint pairs", "FallbackConflict")
+                runtime[key] = (name, profile, self.env, self.record_fallback)
+                disk_name = f"candidate-{index}"
+                store.save(disk_name, LLM(model=profile.model, base_url=profile.base_url, api_key=None,
+                                          log_completions_to_file=True))
+                names.append(disk_name)
+            llm.fallback_strategy = RuntimeFallbackStrategy(fallback_llms=names,
+                profile_store_dir=store.base_dir, runtime=runtime)
+        llm.telemetry.set_log_completions_callback(
+            lambda filename, data: self.record_response(filename, data, configured_model=llm.telemetry.model_name))
         agent = get_default_agent(llm=llm, cli_mode=True)
+        for agent_llm in agent.get_all_llms():
+            agent_llm.telemetry.set_log_completions_callback(
+                lambda filename, data, telemetry=agent_llm.telemetry:
+                    self.record_response(filename, data, configured_model=telemetry.model_name))
         from openhands.tools.terminal import TerminalTool
         for tool in agent.tools:
             if tool.name == TerminalTool.name:
@@ -175,18 +290,56 @@ class ApiExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
-        with agent_environment(self.env):
-            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+        self.conversation = self.outcome = None
+        self.response_models, self.api_fallbacks = [], []
+        self.effective_profile, self.fallback_reason = self.name, None
+        try:
+            with TemporaryDirectory(prefix="oh-factory-api-") as directory, agent_environment(self.env):
+                self.profile_store_dir = directory
+                return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+        except BaseException as exc:
+            if not hasattr(exc, "stage_metadata"):
+                # Setup, cleanup or exit failures keep the attempt's established evidence; before
+                # a conversation exists no provider turn can have happened.
+                exc.stage_metadata = self.outcome or {
+                    **_metadata(self.conversation, self.response_models, contributed=self.conversation is not None),
+                    "profile": self.effective_profile, "fallback_reason": self.fallback_reason,
+                    "fallbacks": self.api_fallbacks}
+            raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
+        self.response_models = []
+        self.identity_error = False
+        self.api_fallbacks = []
+        self.effective_profile = self.name
+        self.fallback_reason = None
         agent = self.build_agent(model)
         factory = self._factory or Conversation
-        conversation = factory(agent=agent, workspace=str(workspace),
-                               persistence_dir=_persist(persistence_dir))
+        conversation = self.conversation = factory(agent=agent, workspace=str(workspace),
+                                                   persistence_dir=_persist(persistence_dir))
+        if hasattr(conversation, "llm_registry"):
+            conversation.llm_registry.set_log_completions_callback(self.record_response)
         try:
-            return _drive(conversation, prompt, on_conversation, f"api:{self.name}",
-                          _persist(persistence_dir))
+            result = _drive(conversation, prompt, on_conversation, f"api:{self.name}",
+                            _persist(persistence_dir), models=self.response_models)
+            result.metadata.update(profile=self.effective_profile, fallback_reason=self.fallback_reason,
+                                   fallbacks=self.api_fallbacks)
+            self.outcome = result.metadata
+            if self.identity_error and self.independent_models:
+                error = StageBlocked("API responses lack verified independent model identity", "ModelMismatch")
+                error.stage_metadata = result.metadata
+                raise error
+            return result
+        except BaseException as exc:
+            metadata = getattr(exc, "stage_metadata", {})
+            metadata.update(profile=self.effective_profile, fallback_reason=self.fallback_reason,
+                            fallbacks=self.api_fallbacks)
+            if self.identity_error and self.independent_models:
+                # The failed identity check stays with the retained review work, whatever a retry reports.
+                metadata["models"] = list(dict.fromkeys([*metadata.get("models", []), None]))
+            exc.stage_metadata = self.outcome = metadata
+            raise
         finally:
             conversation.close()
 
@@ -195,10 +348,15 @@ class AcpExecutor:
     def __init__(self, name: str, profile: AcpProfile, env: Mapping[str, str] | None = None):
         self.name, self.profile = name, profile
         self.env = os.environ if env is None else env
+        self.independent_models = set()
+        self.on_metadata = None
+        self.conversation = self.outcome = None
 
     def build_agent(self, model: str | None) -> ACPAgent:
         p = self.profile
-        return ACPAgent(
+        return VerifiedACPAgent(
+            required_model=model or p.model, forbidden_models=self.independent_models,
+            identity_callback=self.on_metadata,
             acp_command=p.argv,
             acp_server=p.provider,
             acp_model=model or p.model,
@@ -226,22 +384,40 @@ class AcpExecutor:
 
     def run_stage(self, prompt, workspace, model, on_conversation,
                   persistence_dir=None) -> StageResult:
-        with agent_environment(self.env):
-            return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+        self.conversation = self.outcome = None
+        try:
+            with agent_environment(self.env):
+                return self._run_stage(prompt, workspace, model, on_conversation, persistence_dir)
+        except BaseException as exc:
+            if not hasattr(exc, "stage_metadata"):
+                exc.stage_metadata = self.outcome or _metadata(self.conversation,
+                                                               contributed=self.conversation is not None)
+            raise
 
     def _run_stage(self, prompt, workspace, model, on_conversation,
                    persistence_dir=None) -> StageResult:
         agent = self.build_agent(model)
         conversation = None
         try:
-            conversation = Conversation(
+            conversation = self.conversation = Conversation(
                 agent=agent, workspace=str(workspace), secrets=self.secrets() or None,
                 persistence_dir=_persist(persistence_dir),
             )
-            return _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
-                          _persist(persistence_dir))
+            result = _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
+                            _persist(persistence_dir), requested=model or self.profile.model,
+                            forbidden=self.independent_models)
+            self.outcome = result.metadata
+            return result
+        except Exception as exc:
+            classified = _classify(exc, f"acp:{self.name}")
+            if hasattr(exc, "stage_metadata") and not hasattr(classified, "stage_metadata"):
+                classified.stage_metadata = exc.stage_metadata
+            self.outcome = getattr(classified, "stage_metadata", self.outcome)
+            raise classified from exc
         finally:
             # Closing the conversation also unregisters its atexit hook.
-            if conversation is not None:
-                conversation.close()
-            agent.close()
+            try:
+                if conversation is not None:
+                    conversation.close()
+            finally:
+                agent.close()

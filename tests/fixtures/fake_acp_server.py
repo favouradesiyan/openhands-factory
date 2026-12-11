@@ -33,6 +33,7 @@ def log(entry):
 
 def main():
     model = "fake-default"
+    prompts = 0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -56,12 +57,15 @@ def main():
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32000, "message": "Authentication required"}})
             else:
-                if "--delivery" in sys.argv:
+                if "--delivery" in sys.argv or "--partial-work" in sys.argv:
                     os.chdir(params["cwd"])
                 send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "fake-session-1",
                     "models": {"currentModelId": model, "availableModels": [
                         {"modelId": model, "name": "Fixture default"}]}}})
         elif method in ("session/set_model", "session/set_config_option"):
+            if "--ignore-model" in sys.argv:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "Invalid params"}})
+                continue
             if "--reject-model" in sys.argv:
                 send({"jsonrpc": "2.0", "id": mid, "error": {
                     "code": -32602, "message": "Unknown fixture model"}})
@@ -73,6 +77,25 @@ def main():
                 b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text"
             )
             log({"prompt": text, "model": model})
+            prompts += 1
+            if "--partial-work" in sys.argv:
+                Path("partial.txt").write_text("retained partial work\n")
+            if "--usage-limit" in sys.argv or "--claude-usage-limit" in sys.argv:
+                # Source-derived shapes, NOT captured exhausted-provider responses.
+                data = {"message": "source fixture: quota exhausted", "codexErrorInfo": "usageLimitExceeded"}
+                message = "Internal error"
+                if "--claude-usage-limit" in sys.argv:
+                    data = {"errorKind": "rate_limit"}
+                    message = "You're out of usage credits"
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": message, "data": data}})
+                continue
+            if "--transient" in sys.argv or ("--transient-once" in sys.argv and prompts == 1):
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "Internal error",
+                    "data": {"message": "source fixture", "codexErrorInfo": "serverOverloaded"}}})
+                continue
+            if "--unknown-error" in sys.argv:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown fixture error"}})
+                continue
             if HANG:
                 continue
             if PROMPT_AUTH_ERROR:

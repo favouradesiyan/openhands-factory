@@ -101,11 +101,15 @@ class Agents:
                 outer.calls.append(name)
                 on_conversation(f"conversation-{len(outer.calls)}")
                 if name in outer.hooks:
-                    outer.hooks[name](workspace)
+                    try:
+                        outer.hooks[name](workspace)
+                    except BaseException as exc:
+                        exc.stage_metadata = {"model": model}
+                        raise
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
                 output = outer.replies.get(name, "Spec" if name == "planner" else "VERDICT: APPROVE")
-                return StageResult(f"conversation-{len(outer.calls)}", output, {})
+                return StageResult(f"conversation-{len(outer.calls)}", output, {}, {"model": model})
 
         return Agent()
 
@@ -639,6 +643,75 @@ def test_existing_runner_database_migrates_without_losing_stages(tmp_path):
     assert migrated.claim("new", "owner", 1)
     migrated.release("new", "owner")
     migrated.close()
+
+
+def test_pr_discloses_effective_fallback_profiles_and_retained_models(delivery):
+    # Real SDK and ACP fixture, with publication confined to FakeSCM.
+    cfg, store, scm, agents, coordinator = delivery
+    from oh_factory.config import AcpProfile
+    from oh_factory.coordinator import default_executor_factory
+    from conftest import fixture_command
+    from unittest.mock import patch
+    for role, profile in list(cfg.profiles.items()):
+        cfg.profiles[role] = AcpProfile(kind="acp", provider="codex", model=profile.model,
+                                       command=fixture_command("--delivery"))
+    cfg.profiles["implementer"].command = fixture_command("--delivery", "--usage-limit", "--partial-work")
+    cfg.profiles["implementer"].fallback = ["implementation-fallback"]
+    cfg.profiles["implementation-fallback"] = AcpProfile(kind="acp", provider="codex", model="fallback-implementation-model",
+                                                         command=fixture_command("--delivery"))
+    coordinator.executor_factory = default_executor_factory
+    enable(delivery)
+    with patch("time.sleep", lambda delay: None):
+        result = submit(delivery)
+    assert result["status"] == "published", result
+    row = store.stages(result["job_id"])[2]
+    assert row.profile == "implementation-fallback"
+    assert '"implementation-model", "fallback-implementation-model"' in row.models
+    assert "profile implementation-fallback" in scm.draft.body
+    assert "fallback-implementation-model" in scm.draft.body and "UsageLimit" in scm.draft.body
+
+
+def test_requirements_error_preserves_interrupted_unknown_author(delivery):
+    cfg, store, scm, agents, _ = delivery
+    enable(delivery)
+    original_issue = scm.issues[3]
+    original_author = cfg.profiles["implementer"].model
+    interrupted = False
+
+    def factory(name, profile, env):
+        nonlocal interrupted
+        if name == "implementer" and not interrupted:
+            class UnknownAuthor:
+                def run_stage(self, prompt, workspace, *unused):
+                    nonlocal interrupted
+                    interrupted = True
+                    (workspace / "partial.txt").write_text("uncheckpointed author work")
+                    raise KeyboardInterrupt
+            return UnknownAuthor()
+        return agents.factory(name, profile, env)
+
+    with pytest.raises(KeyboardInterrupt):
+        Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
+    # The entered executor gave no evidence, so the unknown author is checkpointed immediately.
+    assert store.contributing_models("demo:issue-3", "implementer") == [None]
+    store.close()
+    store = StateStore(cfg.state_db)
+    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    scm.issues[3] = replace(original_issue, body="Changed requirements")
+    assert coordinator.submit("demo", 3, scm)["error_code"] == "RequirementsChanged"
+    assert store.contributing_models("demo:issue-3", "implementer") == [None]
+    store.close()
+    store = StateStore(cfg.state_db)
+    scm.issues[3] = original_issue
+    cfg.profiles["implementer"].model = "replacement-author"
+    cfg.profiles["diff_reviewer"].model = original_author
+    result = Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
+    assert result["error_code"] == "ModelIdentityMissing"
+    assert store.contributing_models("demo:issue-3", "implementer") == [None, "replacement-author"]
+    assert (Path(result["workspace"]) / "partial.txt").exists()
+    assert "diff_reviewer" not in agents.calls
+    assert scm.pushes == scm.creates == 0
+    store.close()
 
 
 def test_first_targeted_submit_publishes_before_replay(delivery):

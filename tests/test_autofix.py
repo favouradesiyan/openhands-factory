@@ -140,7 +140,7 @@ def autofix(delivery, tmp_path):
                     agents.hooks[name](workspace)
                 if not (workspace / "calculator.py").is_dir():
                     (workspace / "calculator.py").write_text(Sandbox.implementation)
-                return StageResult("implementation", "Fixed addition", {})
+                return StageResult("implementation", "Fixed addition", {}, {"model": model})
         return Implementer()
 
     c.executor_factory = factory

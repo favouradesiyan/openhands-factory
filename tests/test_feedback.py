@@ -446,6 +446,10 @@ def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
         store.db.execute("DROP TRIGGER fail_admission")
     store.start_repair(job, data, "worker")
     assert store.stages(job)[-1].status == "pending"
+    reopened = StateStore(cfg.state_db)
+    assert reopened.contributing_models(job, "diff_reviewer") == []
+    assert reopened.contributing_models(job, "implementer") == ["implementation-model"]
+    reopened.close()
     with pytest.raises(StageBlocked, match="already consumed"):
         store.start_repair(job, data, "worker")
     assert len(store.delivery(job)["repairs"]) == 1
@@ -477,6 +481,59 @@ def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch,
     result = submit(restart(delivery))
     assert result["status"] == "published" and len(result["repairs"]) == 1
     assert scm.pushes == 2
+
+
+@pytest.mark.parametrize("old_status,receipt_matches,after_binding,proof_matches", [
+    ("pending", True, False, True), ("pending", False, False, True),
+    ("running", True, False, True), ("pending", True, True, True),
+    ("pending", True, True, False), ("pending", True, False, False),
+])
+def test_parent_admitted_repair_restarts_with_discarded_review_only(
+    delivery, monkeypatch, old_status, receipt_matches, after_binding, proof_matches,
+):
+    publish(delivery)
+    cfg, store, scm, agents, _ = delivery
+    job = "demo:issue-3"
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    admit = store.start_repair
+    bind = store.bind_input
+    def parent_admission(*args):
+        admit(*args)
+        # Exact persisted difference in 56dfeb5: discarded review ledger was SQL NULL.
+        with store.db:
+            store.db.execute("UPDATE stages SET models=NULL,status=? WHERE job_id=?"
+                             " AND stage='diff_reviewer'", (old_status, job))
+        if not after_binding:
+            raise RuntimeError("parent runner stopped after admission")
+    def parent_binding(bound_job, stage, sha):
+        bind(bound_job, stage, sha)
+        if after_binding and bound_job == job and stage == "diff_reviewer":
+            raise RuntimeError("parent runner stopped after binding replacement SHA")
+    with monkeypatch.context() as m:
+        m.setattr(store, "start_repair", parent_admission)
+        m.setattr(store, "bind_input", parent_binding)
+        result = submit(delivery)
+    assert result["status"] == "blocked" and len(result["repairs"]) == 1
+    if not receipt_matches:
+        result["repair"]["receipt"] = "not-the-admitted-receipt"
+    if not proof_matches:
+        if after_binding:
+            result["checks"]["sha"] = "not-the-checked-replacement"
+        else:
+            result["repair"]["prior_review_evidence"] = "not-the-discarded-review"
+    if not receipt_matches or not proof_matches:
+        store.save_delivery(job, result)
+    resumed = restart(delivery)
+    contributors = resumed[1].contributing_models(job, "diff_reviewer")
+    assert resumed[1].contributing_models(job, "implementer") == ["implementation-model"]
+    if old_status != "pending" or not receipt_matches or not proof_matches:
+        assert contributors == [None]
+    else:
+        assert contributors == []
+        result = submit(resumed)
+        assert result["status"] == "published" and len(result["repairs"]) == 1
+        assert scm.pushes == 2 and scm.creates == 1
 
 
 def test_zero_budget_records_the_confirmed_blocker_without_editing(delivery):
@@ -521,6 +578,33 @@ def test_repair_publication_preparation_recovers_without_rebuilding(delivery, mo
     assert "repair" not in resumed and len(resumed["repairs"]) == 1
     assert next(iter(resumed["feedback_receipts"].values()))["status"] == "repaired"
     assert agents.calls == calls and scm.pushes == 2 and scm.creates == 1
+
+
+def test_repair_preserves_prior_authors_in_independence_checks(delivery):
+    old = publish(delivery)
+    cfg, store, scm, agents, coordinator = delivery
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    cfg.profiles["implementer"].model = "new-repair-author"
+    original_hook = agents.hooks["implementer"]
+    def edit_then_change_reviewer(ws):
+        original_hook(ws)
+        cfg.profiles["diff_reviewer"].model = "implementation-model"
+    agents.hooks["implementer"] = edit_then_change_reviewer
+    result = submit(delivery)
+    assert result["error_code"] == "ModelConflict"
+    assert store.contributing_models(result["job_id"], "implementer") == ["implementation-model", "new-repair-author"]
+    assert scm.remote == old["reviewed_sha"] and len(result["repairs"]) == 1
+
+
+def test_saved_unverified_model_cannot_pass_publication_or_feedback_gate(delivery):
+    publish(delivery)
+    cfg, store, scm, agents, coordinator = delivery
+    with store.db:
+        store.db.execute("UPDATE stages SET models=NULL, model=NULL WHERE stage='diff_reviewer'")
+    result = submit(delivery)
+    assert result["error_code"] == "ModelConflict"
+    assert not result.get("repairs") and scm.pushes == 1 and scm.updates == 0
 
 
 def test_timestamp_only_published_poll_reaches_next_issue_after_restart(delivery, monkeypatch):
