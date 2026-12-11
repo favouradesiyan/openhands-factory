@@ -74,6 +74,9 @@ lines in child bodies. Bare numbers always refer to the child's own repository;
 issue 42 in another repository is a different prerequisite. Qualified textual
 references such as `owner/api#42` or URLs on a Depends-on line are blocked because
 upstream discards their repository identity. Express these edges in the manifest.
+Empty or malformed declarations are rejected rather than silently ignored. Feature
+dependencies still require the owned PR/MR to merge into the configured base;
+ordinary GitHub issues outside a feature use [closed-as-completed intake](interop.md).
 
 Created parents and children contain stable ownership markers, are reconciled on
 retry after an interrupted write, and receive no ready/approval labels. Feature

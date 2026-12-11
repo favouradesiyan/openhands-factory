@@ -20,10 +20,18 @@ ready_label = "ready-for-dev"
 The default remains `factory:ready`. The planner already receives the complete
 saved issue body, including triage acceptance criteria. `Depends on: #N` references
 are parsed through the pinned upstream adapter and resolved in the source repository.
-Delivery requires an owned PR merged into the configured base, rather than a closed
-issue. Cross-repository edges use the [feature manifest](features.md); lossy qualified
-textual references are blocked. Feature membership and parent approval apply even
-to ordinary submit/tick calls.
+Ordinary GitHub issues follow the upstream convention: every prerequisite must be
+closed with reason `completed`. A closed `not_planned` issue, a PR reference, or an
+unavailable prerequisite does not admit work. These states are rechecked before
+subsequent stages and publication; polling retries when the prerequisite becomes
+available or completed. Use positive same-repository references, for example
+`Depends on: #42, #43`; empty or malformed declarations are blocked.
+
+Feature members, references to feature members, and GitLab issues retain their
+stronger requirement for an owned PR/MR merged into the configured base. GitLab does not expose GitHub's
+`state_reason=completed` convention. Cross-repository edges use the
+[feature manifest](features.md); lossy qualified textual references are blocked.
+Feature membership and parent approval apply even to ordinary submit/tick calls.
 
 Intake binds a hash of the issue title and body. A changed title or body blocks
 publication with `RequirementsChanged`; reconcile the saved task, spec and

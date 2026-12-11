@@ -203,8 +203,11 @@ class Delivery:
                               and data.get("error_code") in {"ReviewRejected", "ReviewFormat", "CheckFailed"})
             checkout_interrupted = (data and not data.get("base_sha") and data.get("interrupted_error")
                                     and (data.get("checkout_install") or "restart_checkout_sha" in data))
+            dependency_retry = (data and self.project.scm == "github"
+                                and data.get("error_code") in {"DependencyPending", "DependencyUnavailable"}
+                                and not self.store.feature_member(self.c.issue_identity(self.name, issue.number)))
             if (data and data["status"] == "blocked" and data.get("error_code") not in {"MRNotReady", "HierarchyIncomplete"}
-                    and not (resume or checkout_interrupted or initial_resume)):
+                    and not (resume or checkout_interrupted or initial_resume or dependency_retry)):
                 if not self.can_refresh_finding(data, job_id):
                     continue
                 if data.get("error_code") in RESTART_WITH_FRESH_EVIDENCE and not self._finding_changed(
@@ -272,9 +275,23 @@ class Delivery:
         if "<!-- oh-factory feature-task:" in issue.body:
             raise StageBlocked("feature issue awaits durable membership reconciliation", "FeatureUnregistered")
         for number in dependency_numbers(issue.body):
-            if not factory._merged(self.c.issue_identity(self.name, number)):
-                raise StageBlocked("prerequisite has not merged into configured base", "DependencyPending")
+            reference = self.c.issue_identity(self.name, number)
+            if self.project.scm == "github" and not self.store.feature_member(reference):
+                if not self.scm.completed_dependency(number):
+                    raise StageBlocked(f"GitHub prerequisite #{number} must be closed as completed",
+                                       "DependencyPending")
+            elif not factory._merged(reference):
+                raise StageBlocked(f"prerequisite #{number} has not merged into configured base", "DependencyPending")
         return None
+
+    def _check_dependency_admission(self, issue, data):
+        from .dependencies import dependency_numbers
+        if (self.project.scm == "github"
+                and not self.store.feature_member(self.c.issue_identity(self.name, issue.number))
+                and dependency_numbers(issue.body)):
+            fresh = self.scm.get_issue(issue.number)
+            self._check_requirements(fresh, data)
+            self._admit(fresh, check_source=not data.get("repair"), delivery_base=data["base_sha"])
 
     def _publication_members(self, issue):
         from .dependencies import dependency_numbers
@@ -799,6 +816,7 @@ class Delivery:
 
         def run(stage, prompt, peer=None):
             self._check_stage_publication(job_id, stage, lease)
+            self._check_dependency_admission(issue, data)
             member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
             if member:
                 from .feature import FeatureFactory
@@ -1103,6 +1121,7 @@ class Delivery:
             "model": assignment.model or self.c.config.profiles[assignment.profile].model,
         }])
         self.store.bind_input(verification_job, "diff_reviewer", sha)
+        self._check_dependency_admission(issue, data)
         self._check_stage_publication(verification_job, "diff_reviewer", lease)
         self.store.begin_run(verification_job, self.name)
         verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer",
