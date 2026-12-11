@@ -254,6 +254,7 @@ class Delivery:
              "model": p.roles[s.role].model or self.c.config.profiles[p.roles[s.role].profile].model}
             for s in p.stages
         ])
+        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner))
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
@@ -572,6 +573,7 @@ class Delivery:
 
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
+        self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
         if self._head(workspace) != sha or review.input_sha != sha or checks["sha"] != sha:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
         if review.status != "completed" or not approved(review.output or "") or checks["status"] != "passed":

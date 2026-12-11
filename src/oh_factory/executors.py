@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from acp.exceptions import RequestError
 from litellm.exceptions import AuthenticationError
 from openhands.sdk import LLM, Conversation
 from openhands.sdk.agent import ACPAgent
+from openhands.sdk.agent.acp_contracts import extract_session_models
 from openhands.sdk.conversation.response_utils import get_agent_final_response
 from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.conversation.state import ConversationExecutionStatus
@@ -32,6 +34,7 @@ from .api_fallback import RuntimeFallbackStrategy, selected_api_profile
 from openhands.sdk.llm.llm_profile_store import LLMProfileStore
 from .environment import agent_environment
 
+ACP_IDENTITY_SOURCE = "acp_config_option_response"
 
 @dataclass
 class StageResult:
@@ -62,16 +65,96 @@ class VerifiedACPAgent(ACPAgent):
     def turn_started(self):
         return self.turn.get("started", False)
 
-    def step(self, conversation, on_event, on_token=None):
-        actual = self.current_model_id
+    @property
+    def verified_model_id(self):
+        return self.turn.get("model")
+
+    def _check_identity(self, actual):
+        if not actual or not actual.strip():
+            raise StageBlocked("ACP server did not report its selected model", "ModelIdentityMissing")
         if self.required_model and actual != self.required_model:
-            raise StageBlocked(f"requested {self.required_model!r}, effective {actual!r}", "ModelMismatch")
-        if self.forbidden_models and (not actual or actual in self.forbidden_models):
+            raise StageBlocked(f"requested {self.required_model!r}, server reported {actual!r}", "ModelMismatch")
+        if actual in self.forbidden_models:
             raise StageBlocked("independent review requires a verified different model", "ModelConflict")
+
+    def _observe_identity_updates(self):
+        # SDK 1.67 has no model-update callback. Wrap only this session's handler;
+        # retain the SDK handler for all normal tool, text, and usage processing.
+        if self.turn.get("observing"):
+            return
+        updates = getattr(self._conn, "_session_updates", None)
+        original = getattr(updates, "_session_update", None)
+        if not callable(original) or getattr(updates, "_legacy_session_update", True):
+            raise StageBlocked("ACP model updates cannot be verified", "ModelIdentityMissing")
+
+        async def observe(session_id, update, **kwargs):
+            if session_id == self._session_id and getattr(update, "session_update", None) == "config_option_update":
+                actual = extract_session_models(update).current_model_id
+                self.turn["model"] = actual
+                if self.turn.get("selection_started"):
+                    self.turn.setdefault("models", []).append(actual)
+                    try:
+                        self._check_identity(actual)
+                        if actual != self.turn.get("selected_model", self.turn["selection_request"]):
+                            raise StageBlocked("ACP server changed model during the turn", "ModelMismatch")
+                    except StageBlocked as exc:
+                        self.turn["identity_error"] = exc
+            return await original(session_id, update, **kwargs)
+
+        updates._session_update = observe
+        self.turn["observing"] = True
+
+    def step(self, conversation, on_event, on_token=None):
+        # A successful SDK model switch can echo the requested alias. Only the
+        # protocol response's currentValue is evidence of the server's selection.
+        requested = self.required_model or self.current_model_id
+        if not requested or not self._model_via_config_option or not self.has_live_acp_session:
+            raise StageBlocked("ACP server cannot verify its selected model", "ModelIdentityMissing")
+        self._observe_identity_updates()
+        self.turn["selection_request"] = requested
+        self.turn["selection_started"] = True
+        try:
+            response = self._executor.run_async(
+                self._conn.set_config_option(config_id="model", value=requested, session_id=self._session_id),
+                timeout=self.acp_prompt_timeout,
+            )
+        except RequestError as exc:
+            if exc.code in (-32601, -32602):
+                raise StageBlocked("ACP server cannot report its selected model", "ModelIdentityMissing") from exc
+            raise
+        actual = extract_session_models(response).current_model_id
+        self.turn["model"] = actual
+        self._check_identity(actual)
+        if self.turn.get("identity_error"):
+            raise self.turn["identity_error"]
+        self.turn["selected_model"] = actual
         self.turn["started"] = True
+        self.turn.setdefault("models", []).append(actual)
         if self.identity_callback:
-            self.identity_callback({"model": actual})
-        return super().step(conversation, on_event, on_token)
+            self.identity_callback({"model": actual, "models": list(dict.fromkeys(self.turn["models"])),
+                                    "model_identity_source": ACP_IDENTITY_SOURCE})
+        try:
+            result = super().step(conversation, on_event, on_token)
+        except Exception as exc:
+            if self.turn.get("identity_error"):
+                raise self.turn["identity_error"] from exc
+            raise
+        finally:
+            # Notifications arrive on the SDK's async thread; checkpoint their
+            # evidence back on the coordinator thread, including failed turns.
+            if self.identity_callback:
+                primary_error = sys.exception()
+                try:
+                    self.identity_callback({"model": self.verified_model_id,
+                                            "models": list(dict.fromkeys(self.turn["models"])),
+                                            "model_identity_source": ACP_IDENTITY_SOURCE})
+                except Exception as exc:
+                    if primary_error is None or getattr(exc, "code", None) == "LeaseLost":
+                        raise
+                    primary_error.add_note(f"Final identity checkpoint also failed: {type(exc).__name__}")
+        if self.turn.get("identity_error"):
+            raise self.turn["identity_error"]
+        return result
 
 
 def _persist(d: Path | None) -> str | None:
@@ -151,7 +234,8 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
 
 def _metadata(conversation, models=None, contributed=True, rejected=False):
     agent = getattr(conversation, "agent", None)
-    model = getattr(agent, "current_model_id", None)
+    model = (agent.verified_model_id if isinstance(agent, VerifiedACPAgent)
+             else getattr(agent, "current_model_id", None))
     contributed = getattr(agent, "turn_started", contributed)
     api_models = models is not None
     stats = getattr(conversation, "conversation_stats", None)
@@ -166,9 +250,12 @@ def _metadata(conversation, models=None, contributed=True, rejected=False):
         if not models and contributed:
             models = [None]
     else:
-        models = [model] if contributed else []
+        models = (agent.turn.get("models", [model]) if isinstance(agent, VerifiedACPAgent)
+                  else [model]) if contributed else []
     usage = metrics.accumulated_token_usage if metrics is not None and metrics.token_usages else None
     return {"model": model, "models": list(dict.fromkeys(models)), "contributed": contributed,
+            **({"model_identity_source": ACP_IDENTITY_SOURCE}
+               if isinstance(agent, VerifiedACPAgent) and contributed else {}),
             "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
                 "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
             "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None}
@@ -406,6 +493,7 @@ class AcpExecutor:
             result = _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
                             _persist(persistence_dir), requested=model or self.profile.model,
                             forbidden=self.independent_models)
+            result.evidence["model_identity_source"] = "acp_config_option_response"
             self.outcome = result.metadata
             return result
         except Exception as exc:
