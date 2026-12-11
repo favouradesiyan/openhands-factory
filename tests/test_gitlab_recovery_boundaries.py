@@ -124,4 +124,3 @@ def test_enable_while_install_pending(delivery, monkeypatch):
     assert error.value.code == "GitLabPublicationUnverified"
     assert seen == [[]]
     assert not c.store.delivery("demo:issue-3").get("base_sha")
-
