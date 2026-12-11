@@ -23,6 +23,10 @@ from oh_factory.feedback import FeedbackSnapshot
 
 
 class FakeSCM:
+    def require_safe_publication(self):
+        # Local fake has no mutable provider URL; real GitLab publication stays guarded.
+        pass
+
     def __init__(self):
         self.issues = {3: Issue(3, "Add answer", "Create answer.txt containing 42.",
                                 "https://github.com/owner/repo/issues/3", ("factory:ready",))}
@@ -52,6 +56,9 @@ class FakeSCM:
         git(workspace, "add", ".")
         git(workspace, "commit", "-m", "Base")
         git(workspace, "switch", "-c", branch)
+        if getattr(self, "canonical_repo", None):
+            return {"destination": self.canonical_repo, "base": base,
+                    "sha": git(workspace, "rev-parse", "HEAD")}
 
     def find_draft(self, branch):
         return self.draft

@@ -121,12 +121,15 @@ class AutofixFactory:
         self.delivery = delivery or Delivery(coordinator, project)
         self.p, self.scm = self.delivery.project, self.delivery.scm
         self.policy, self.sandbox_factory = self.p.autofix, sandbox_factory
+        self.env = self.c.project_environment(project)
 
     def _repo(self):
         return self.c.issue_identity(self.name, 1).rsplit("#", 1)[0]
 
     def _check(self, lease, scan):
         lease.check()
+        if scan.get("repo") != self._repo() or scan.get("base") != self.p.base_branch:
+            raise StageBlocked("discovery repository or base changed during scan", "SourceMismatch")
         if time.time() >= scan["deadline"]:
             raise StageBlocked("discovery deadline exhausted", "DiscoveryDeadline")
 
@@ -139,7 +142,7 @@ class AutofixFactory:
         self._check(lease, scan)
         self._seed(job, prompt, role)
         self.store.bind_input(job, role, scan["source_hash"])
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         metadata = {}
         try:
             row = self.c.execute_stage(self.name, job, role, prompt, Path(scan["source"]),
@@ -173,13 +176,13 @@ class AutofixFactory:
         pinned = scan.get("pinned")
         if pinned:
             checkout.mkdir(parents=True)
-            git(checkout, "init", env=self.c.agent_env)
-            git(checkout, "fetch", "--no-tags", pinned["workspace"], pinned["sha"], env=self.c.agent_env)
-            git(checkout, "switch", "--detach", "FETCH_HEAD", env=self.c.agent_env)
+            git(checkout, "init", env=self.env)
+            git(checkout, "fetch", "--no-tags", pinned["workspace"], pinned["sha"], env=self.env)
+            git(checkout, "switch", "--detach", "FETCH_HEAD", env=self.env)
         else:
             self.scm.checkout(checkout, self.p.base_branch, f"{self.p.branch_prefix}scan-{scan['id']}")
         self._check(lease, scan)
-        inputs = source_inputs(checkout, self.c.agent_env)
+        inputs = source_inputs(checkout, self.env)
         source.mkdir()
         for name in inputs:
             src, dst = checkout / name, source / name
@@ -188,9 +191,8 @@ class AutofixFactory:
                 dst.symlink_to(src.readlink())
             else:
                 shutil.copy2(src, dst)
-        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.c.agent_env),
-                    source_hash=exported_hash(source, inputs), inputs=inputs,
-                    repo=self._repo(), base=self.p.base_branch)
+        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.env),
+                    source_hash=exported_hash(source, inputs), inputs=inputs)
         if pinned and (scan["source_sha"] != pinned["sha"] or scan["source_hash"] != pinned["hash"]
                        or inputs != self.store.finding(pinned["fingerprint"])["inputs"]):
             raise StageBlocked("saved source differs from the pinned export", "SourceMismatch")
@@ -355,6 +357,9 @@ class AutofixFactory:
             lease.check()
             if finding["fingerprint"] == exclude:
                 continue
+            if finding["repo"] != self._repo() or finding["base"] != self.p.base_branch:
+                outstanding += bool(finding.get("issue_number") or finding.get("promotion_intent"))
+                continue
             number = finding.get("issue_number")
             if (not number and finding.get("promotion_intent") == "create"
                     and (finding["source_sha"] != current_sha or not self._complete(finding))):
@@ -443,6 +448,7 @@ class AutofixFactory:
                 previous = scan or {}
                 now = time.time()
                 scan = {"id": uuid.uuid4().hex, "status": "running", "deadline": now + self.policy.deadline_seconds,
+                        "repo": self._repo(), "base": self.p.base_branch,
                         "next_scan": now + self.policy.min_interval, "policy": self.policy.model_dump(),
                         "max_new": None,
                         "candidates": None, "hunter_started": False, "attempts": 0, "index": 0, "findings": []}
@@ -520,6 +526,8 @@ class AutofixFactory:
         saved_work = isinstance(item, str)
         if saved_work:
             finding = self.store.finding(item)
+            if finding["repo"] != scan["repo"] or finding["base"] != scan["base"]:
+                raise StageBlocked("saved finding differs from discovery source", "SourceMismatch")
             if scan.get("pinned"):
                 data = self.store.delivery(finding["delivery_job"])
                 if not data or not self.delivery.can_reacquire(self.scm.get_issue(finding["issue_number"]),
@@ -711,7 +719,7 @@ class AutofixFactory:
         peers = [finding for finding in self.store.findings(self.name)
                  if finding["repo"] == scan["repo"] and finding["base"] == scan["base"]
                  and finding["candidate"]["expected"] == candidate["expected"]]
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         parameters = cache(partial(sandbox.parameters, script, candidate["paths"]))
         try:
             for finding in peers:
@@ -811,7 +819,7 @@ class AutofixFactory:
                 or verification.actual_stdout == verification.expected_stdout
                 or (not stale_actual and verification.actual_stdout != submitted["actual"])):
             raise StageBlocked("verifier did not reproduce a functional mismatch", "NotReproduced")
-        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.c.agent_env)
+        sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         paths = self._matching_paths(finding, scan) if refresh else candidate["paths"]
         scripts = self._replay_scripts(candidate, submitted, verification.reproducer)
         for harness in scripts.values():
@@ -1093,7 +1101,7 @@ class AutofixFactory:
         command = ["diff", "--no-renames", "--name-only", "-z", base]
         if head:
             command.append(head)
-        env = self.c.agent_env
+        env = self.env
         names = git(workspace, *command, "--", env=env).split("\0")
         if not head:
             names += git(workspace, "ls-files", "--others", "--exclude-standard", "-z", env=env).split("\0")

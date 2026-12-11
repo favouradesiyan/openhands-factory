@@ -135,6 +135,8 @@ class Delivery:
                     else code in ("RuntimeError", "TimeoutError", "ConnectionError", "OSError", "EOFError")))
 
     def can_reacquire(self, issue, data, finding):
+        self._check_destination(issue.number)
+        self._check_checkout_source(data)
         if (not self._eligible(issue) or data.get("autofix_fingerprint") != finding["fingerprint"]
                 or finding.get("delivery_job") != self._job_id(issue.number)
                 or finding.get("issue_identity") != self.c.issue_identity(self.name, issue.number)
@@ -185,6 +187,10 @@ class Delivery:
     def tick(self):
         for issue in self.scm.eligible_issues(self.project.ready_label):
             if not self._eligible(issue):
+                continue
+            try:
+                self._check_destination(issue.number)
+            except StageBlocked:
                 continue
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
@@ -310,15 +316,43 @@ class Delivery:
                 "RequirementsChanged",
             )
 
+    def _check_destination(self, number):
+        saved = self.store.delivery(self._job_id(number))
+        if (self.project.scm == "gitlab" and saved is not None
+                and saved.get("destination") != self.scm.canonical_repo):
+            raise StageBlocked("saved GitLab destination is missing or differs from the resolved "
+                               "numeric project; reconcile explicitly without changing local work",
+                               "SourceMismatch")
+
     def _intake(self, number):
         if not isinstance(number, int) or number < 1:
             raise ConfigError("issue number must be a positive integer")
+        self._check_destination(number)
         issue = self.scm.get_issue(number)
         if not self._eligible(issue):
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
         data = self.store.delivery(self._job_id(number)) or {}
         # Feedback and repairs operate on the owned draft and its saved base.
         return issue, self._admit(issue, check_source=not data.get("draft_url"), polling=self._legacy_poll(issue, data))
+
+    def _check_checkout_source(self, data):
+        if (self.project.scm == "gitlab" and (not data.get("base_sha") or
+                data.get("checkout_source") != {"destination": self.scm.canonical_repo,
+                    "base": self.project.base_branch, "sha": data["base_sha"]})):
+            raise StageBlocked("saved GitLab checkout lacks matching numeric project/base/SHA evidence; "
+                               "reconcile explicitly without resetting work or review history",
+                               "CheckoutSourceUnverified")
+
+    def _check_stage_publication(self, job_id, stage, lease):
+        if (self.project.scm == "gitlab" and self.project.publication == "enabled"
+                and not any(row.stage == stage and row.status == "completed"
+                            for row in self.store.stages(job_id))):
+            try:
+                self.scm.require_safe_publication()
+            except Exception as exc:
+                self.store.block_run(job_id, stage, getattr(exc, "code", type(exc).__name__), str(exc),
+                                     lease=(lease.job_id, lease.owner))
+                raise
 
     def reserve(self, number):
         """Reserve shared capacity before a feature worker is dispatched."""
@@ -369,6 +403,8 @@ class Delivery:
                 data = self.store.delivery(job_id)
                 identity = {"repo": p.repo, "base": p.base_branch,
                             "branch": f"{p.branch_prefix}issue-{number}", "issue": issue.url}
+                if p.scm == "gitlab":
+                    identity["destination"] = self.scm.canonical_repo
                 issue_identity = self.c.issue_identity(self.name, issue.number)
                 finding = self.store.finding_for_issue(issue_identity)
                 evidence_id = finding.get("evidence", {}).get("evidence_id") if finding else None
@@ -388,6 +424,9 @@ class Delivery:
                             raise StageBlocked("checkout identity changed", "SourceMismatch")
                         self._check_requirements(issue, data)
                         self._check_restart_checkout(root / key, data["branch"], next(iter(heads)))
+                        self._check_checkout_source({**data, "base_sha": next(iter(heads))})
+                        if p.scm == "gitlab" and p.publication == "enabled":
+                            self.scm.require_safe_publication()
                         data["base_sha"] = next(iter(heads))
                         data.pop("restart_checkout_sha")
                         self.store.save_delivery(job_id, data, owner=owner)
@@ -416,8 +455,12 @@ class Delivery:
                     expected = None
                     recovering = False
                     restart_checkout_sha = None
+                    restart_source = None
                     previous_checkouts = data.get("previous_checkouts", []) if data else []
                     if restart:
+                        restart_source = data.get("restart_source") or {
+                            "base_sha": data.get("base_sha"), "checkout_source": data.get("checkout_source")}
+                        self._check_checkout_source(restart_source)
                         self._check_requirements(issue, data)
                         workspace = root / key
                         if Path(data["workspace"]) != workspace:
@@ -446,6 +489,8 @@ class Delivery:
                         data["restart_remote_sha"] = expected
                     if restart:
                         data["restart_checkout_sha"] = restart_checkout_sha
+                        if p.scm == "gitlab":
+                            data["restart_source"] = restart_source
                         data["previous_checkouts"] = previous_checkouts
                     if recovering:
                         data["auth_recovery"] = True
@@ -458,7 +503,8 @@ class Delivery:
                     self.store.save_delivery(job_id, data, owner=owner)
                 try:
                     self.store.run_phase(job_id, "checkout")
-                    if any(data[k] != v for k, v in identity.items()):
+                    if any(data.get(k) != v for k, v in identity.items()
+                           if not (p.scm == "gitlab" and k == "repo")):
                         raise StageBlocked("delivery repository, base, branch or source changed", "SourceMismatch")
                     self._check_requirements(issue, data)
                     self._deliver(job_id, issue, data, lease)
@@ -491,6 +537,8 @@ class Delivery:
         return {"job_id": job_id, **data}
 
     def _install_checkout(self, workspace, data, lease):
+        if self.project.scm == "gitlab" and self.project.publication == "enabled":
+            self.scm.require_safe_publication()
         branch = data["branch"]
         old_sha = data.get("restart_checkout_sha")
         install = data.get("checkout_install")
@@ -501,15 +549,21 @@ class Delivery:
                 raise StageBlocked("move the existing checkout aside before retrying", "CheckoutRecoveryRequired")
             staged = workspace.with_name(f"{workspace.name}-checkout-{uuid.uuid4().hex}")
             lease.check()
-            self.scm.checkout(staged, data["base"], branch)
+            source = self.scm.checkout(staged, data["base"], branch)
             self._check_workspace_branch(staged, branch)
             self._clean(staged)
             install = {"name": staged.name, "sha": self._head(staged)}
+            if self.project.scm == "gitlab":
+                install["checkout_source"] = source
+            self._check_checkout_source({"base_sha": install["sha"],
+                                         "checkout_source": install.get("checkout_source")})
             if fingerprint := data.get("autofix_fingerprint"):
                 self._autofix().check_source(self.store.finding(fingerprint), install["sha"])
             data["checkout_install"] = install
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
 
+        self._check_checkout_source({"base_sha": install["sha"],
+                                     "checkout_source": install.get("checkout_source")})
         staged = workspace.with_name(install["name"])
         backup = staged.with_name(f"{staged.name}-previous")
         sha = install["sha"]
@@ -530,7 +584,10 @@ class Delivery:
         if backup.exists():
             data.setdefault("previous_checkouts", []).append(str(backup))
         data["base_sha"] = sha
+        if self.project.scm == "gitlab":
+            data["checkout_source"] = install["checkout_source"]
         data.pop("restart_checkout_sha", None)
+        data.pop("restart_source", None)
         data.pop("checkout_install")
         self.store.save_delivery(lease.job_id, data, owner=lease.owner)
 
@@ -538,6 +595,7 @@ class Delivery:
         p, workspace = self.project, Path(data["workspace"])
         if not data.get("base_sha"):
             self._install_checkout(workspace, data, lease)
+        self._check_checkout_source(data)
         if self._git(workspace, "branch", "--show-current") != data["branch"]:
             raise StageBlocked("workspace is on a different branch", "HeadMismatch")
         finding = self.store.finding(data["autofix_fingerprint"]) if data.get("autofix_fingerprint") else None
@@ -591,6 +649,7 @@ class Delivery:
             self._owned_remote(issue, data, self._repair_heads(data))
 
         def run(stage, prompt, peer=None):
+            self._check_stage_publication(job_id, stage, lease)
             member = self.store.feature_member(self.c.issue_identity(self.name, issue.number))
             if member:
                 from .feature import FeatureFactory
@@ -649,7 +708,8 @@ class Delivery:
             for command in p.checks:
                 lease.check()
                 try:
-                    process = subprocess.Popen(command, shell=True, cwd=workspace, env=self.c.agent_env,
+                    process = subprocess.Popen(command, shell=True, cwd=workspace,
+                                               env=self.c.project_environment(self.name),
                                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                                start_new_session=True)
                     stdout, stderr = process.communicate(timeout=p.check_timeout)
@@ -841,6 +901,7 @@ class Delivery:
             "model": assignment.model or self.c.config.profiles[assignment.profile].model,
         }])
         self.store.bind_input(verification_job, "diff_reviewer", sha)
+        self._check_stage_publication(verification_job, "diff_reviewer", lease)
         self.store.begin_run(verification_job, self.name)
         verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer",
             "Independently verify this finding against the current code, issue and check evidence. "
@@ -903,7 +964,7 @@ class Delivery:
 
     def _git(self, workspace, *args):
         try:
-            return git(workspace, *args, env=self.c.agent_env)
+            return git(workspace, *args, env=self.c.project_environment(self.name))
         except (FileNotFoundError, NotADirectoryError):
             raise StageBlocked("owned workspace is unavailable", "GitFailed") from None
 
