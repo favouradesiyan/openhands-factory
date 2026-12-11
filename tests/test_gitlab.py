@@ -33,7 +33,7 @@ PROJECT = {"id": 42, "path_with_namespace": REPO,
 
 def issue_json(**extra):
     return {"iid": 3, "title": "Title", "description": "Body", "web_url": SOURCE,
-            "labels": ["factory:ready"], "state": "opened", "issue_type": "issue", **extra}
+            "labels": ["factory:ready"], "state": "opened", "issue_type": "issue", "project_id": 42, **extra}
 
 
 def draft_json(**extra):
@@ -45,8 +45,10 @@ def draft_json(**extra):
 
 @pytest.fixture
 def gitlab():
-    return GitLab(REPO, "PUBLISHER_SECRET", API,
-                  env={"PUBLISHER_SECRET": "sentinel", "ALIAS": "sentinel", "GITLAB_TOKEN": "other"})
+    adapter = GitLab(REPO, "PUBLISHER_SECRET", API,
+                     env={"PUBLISHER_SECRET": "sentinel", "ALIAS": "sentinel", "GITLAB_TOKEN": "other"})
+    adapter._project_data = PROJECT
+    return adapter
 
 
 class Response(io.BytesIO):
@@ -70,7 +72,7 @@ def test_upstream_transport_url_encoding_pagination_and_credentials(gitlab, monk
     monkeypatch.setattr(upstream.urllib.request, "build_opener", lambda *a: Opener())
     assert [i.number for i in gitlab.eligible_issues("factory:ready")][-1] == 4
     assert len(calls) == 2
-    assert calls[0].full_url.startswith(API + "/projects/group%2Fteam%2Frepo/issues?")
+    assert calls[0].full_url.startswith(API + "/projects/42/issues?")
     assert parse_qs(urlsplit(calls[0].full_url).query)["labels"] == ["factory:ready"]
     assert "sentinel" not in gitlab.agent_env.values()
     assert "GITLAB_TOKEN" not in gitlab.agent_env
@@ -85,7 +87,7 @@ def test_job_trace_uses_hardened_transport_with_bounded_redacted_tail(gitlab, mo
             return super().read(size)
     class Opener:
         def open(self, req, timeout):
-            assert req.full_url == API + "/projects/group%2Fteam%2Frepo/jobs/9/trace"
+            assert req.full_url == API + "/projects/42/jobs/9/trace"
             assert req.get_method() == "GET" and req.get_header("Private-token") == "sentinel"
             assert timeout == 30
             return Trace(b"setup\n" * DIAGNOSTIC_LIMIT + b"\xff\nAssertionError: broken sentinel\n")
@@ -156,11 +158,13 @@ def test_same_origin_redirect_still_works(monkeypatch):
                                  "https://gitlab.example:sentinel/repo.git", "https://[sentinel/repo.git"])
 @pytest.mark.parametrize("operation", ["checkout", "push"])
 def test_unsafe_clone_urls_block_before_git(gitlab, monkeypatch, tmp_path, url, operation):
+    gitlab._project_data = None
     monkeypatch.setattr(gitlab, "_api", lambda *a, **kw: {**PROJECT, "http_url_to_repo": url})
     def forbidden(*a, **kw):
         pytest.fail("must reject clone URL before invoking Git")
     monkeypatch.setattr("oh_factory.scm.git", forbidden)
-    with pytest.raises(StageBlocked, match="configured instance origin"):
+    with pytest.raises(StageBlocked, match="configured instance origin" if operation == "checkout"
+                       else "branch publication is disabled"):
         if operation == "checkout":
             gitlab.checkout(tmp_path / "checkout", "main", BRANCH)
         else:
@@ -185,6 +189,7 @@ def test_checkout_scopes_credentials_and_disables_git_redirects(gitlab, monkeypa
 
 def test_numeric_project_id_and_exact_branch_match(monkeypatch):
     adapter = GitLab("42", "TOKEN", API, env={"TOKEN": "sentinel"})
+    adapter._project_data = PROJECT
     calls = []
     def api(path, **kwargs):
         calls.append(path)
@@ -335,7 +340,7 @@ def test_ci_discussions_and_replies_use_pinned_transport(gitlab, monkeypatch):
     gitlab.discussions(3, "issues")
     gitlab.add_discussion(7, "hello")
     gitlab.add_discussion(7, "reply", discussion_id="a/b")
-    assert [c[0].rsplit("/projects/group%2Fteam%2Frepo/", 1)[-1] for c in calls] == [
+    assert [c[0].rsplit("/projects/42/", 1)[-1] for c in calls] == [
         "merge_requests/7/pipelines", "merge_requests/7/discussions", "issues/3/discussions",
         "merge_requests/7/discussions", "merge_requests/7/discussions/a%2Fb/notes"]
     assert all(c[3]["pages"] for c in calls[:3])
@@ -433,42 +438,20 @@ def test_delivery_constructs_gitlab_adapter(delivery, monkeypatch):
     assert "sentinel" not in c.agent_env.values()
 
 
-def test_gitlab_single_issue_internal_roles_reconcile_after_create(delivery, monkeypatch):
+def test_gitlab_enabled_delivery_blocks_before_checkout_or_agent_work(delivery, monkeypatch):
     cfg, store, local, agents, _ = delivery
     p = cfg.projects["demo"]
     p.scm, p.repo, p.gitlab_api_url, p.publication = "gitlab", REPO, API, "enabled"
     adapter = GitLab(REPO, "TOKEN", API, env={"TOKEN": "sentinel"})
     adapter._project_data = PROJECT
-    monkeypatch.setattr(adapter, "checkout", local.checkout)
-    monkeypatch.setattr(adapter, "push", local.push)  # no push is ever executed
-    monkeypatch.setattr(adapter, "remote_head", local.remote_head)
-    writes, records, crash = [], [], [True]
-    def api(path, method="GET", data=None, **kw):
-        if path.endswith("/issues/3"):
-            return issue_json()
-        if kw.get("pages"):
-            return [{"iid": 7}] if records else []
-        if method in ("POST", "PUT"):
-            writes.append(method)
-            records[:] = [draft_json(description=data["description"], sha=local.remote)]
-            if crash[0]:
-                crash[0] = False
-                raise KeyboardInterrupt
-        return records[0]
-    monkeypatch.setattr(adapter, "_api", api)
-    c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
-    with pytest.raises(KeyboardInterrupt):
-        c.submit("demo", 3, adapter)
-    store.close()
-    store = StateStore(cfg.state_db)
+    monkeypatch.setattr(adapter, "_api", lambda *a, **kw: issue_json())
+    monkeypatch.setattr(adapter, "checkout", lambda *a: pytest.fail("checkout must not start"))
     c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
     result = c.submit("demo", 3, adapter)
-    assert result["status"] == "published"
-    assert writes == ["POST", "PUT"] and local.pushes == 1 and len(agents.calls) == 4
-    assert SOURCE in records[0]["description"] and "Closes " + SOURCE in records[0]["description"]
-    assert result["reviewed_sha"] == records[0]["sha"]
-    assert all(row.model for row in store.stages(result["job_id"]))
-    store.close()
+    assert result["status"] == "blocked"
+    assert result["error_code"] == "GitLabPublicationUnverified"
+    assert result["destination"] == API + "/projects/42"
+    assert agents.calls == [] and local.pushes == 0
 
 
 def test_gitlab_mixed_sdk_acp_and_internal_api_isolates_publisher(delivery, monkeypatch, acp_log):
@@ -506,25 +489,11 @@ def test_gitlab_mixed_sdk_acp_and_internal_api_isolates_publisher(delivery, monk
     assert any(r.model == "fixture-implementation-model" for r in store.stages(result["job_id"]))
 
 
-def test_gitlab_trusted_staging_preserves_sha_without_push(gitlab, monkeypatch, tmp_path):
-    from test_delivery import FakeSCM
-    gitlab._project_data = PROJECT
-    workspace = tmp_path / "workspace"
-    FakeSCM().checkout(workspace, "main", BRANCH)
-    sha, calls = git(workspace, "rev-parse", "HEAD"), []
-    def run(path, *args, env):
-        if args[0] == "push":
-            assert path != workspace and git(path, "rev-parse", "FETCH_HEAD") == sha
-            assert args == ("push", f"--force-with-lease=refs/heads/{BRANCH}:",
-                            PROJECT["http_url_to_repo"], f"{sha}:refs/heads/{BRANCH}")
-            assert env["GIT_CONFIG_VALUE_1"] == "false"
-            calls.append(args)
-            return ""
-        assert "sentinel" not in env.values() and "GIT_CONFIG_VALUE_0" not in env
-        return git(path, *args, env=env)
-    monkeypatch.setattr("oh_factory.scm.git", run)
-    gitlab.push(workspace, BRANCH, sha, None)
-    assert len(calls) == 1
+def test_gitlab_direct_push_blocks_before_bundle_or_git(gitlab, monkeypatch, tmp_path):
+    monkeypatch.setattr("oh_factory.scm.git", lambda *a, **kw: pytest.fail("Git must not execute"))
+    with pytest.raises(StageBlocked) as exc:
+        gitlab.push(tmp_path, BRANCH, "reviewed", None)
+    assert exc.value.code == "GitLabPublicationUnverified"
 
 
 @pytest.mark.parametrize("url", ["http://gitlab.example/api/v4", "https://sentinel@gitlab.example/api/v4",
@@ -717,6 +686,15 @@ def unprepared_delivery(delivery, monkeypatch):
     monkeypatch.setattr(adapter, "_api", api)
     monkeypatch.setattr(adapter, "eligible_issues", lambda label: [adapter.get_issue(3)])
     c = Coordinator(cfg, store, agents.factory, skip_preflight=True, scms={"demo": adapter})
+    # Restore a previously reviewed/pushed record, without making a new GitLab push.
+    p.publication = "dry-run"
+    saved = c.submit("demo", 3)
+    local.remote = saved["reviewed_sha"]
+    state["record"] = draft_json(sha=local.remote)
+    state["writes"] = ["POST"]  # Historical creation receipt, not a new API operation.
+    saved.update(status="waiting", error_code="MRNotReady")
+    store.save_delivery(saved["job_id"], saved)
+    p.publication = "enabled"
     return cfg, store, adapter, agents, c, state
 
 

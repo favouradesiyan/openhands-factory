@@ -23,6 +23,10 @@ from oh_factory.feedback import FeedbackSnapshot
 
 
 class FakeSCM:
+    def require_safe_publication(self):
+        # Local fake has no mutable provider URL; real GitLab publication stays guarded.
+        pass
+
     def __init__(self):
         self.issues = {3: Issue(3, "Add answer", "Create answer.txt containing 42.",
                                 "https://github.com/owner/repo/issues/3", ("factory:ready",))}

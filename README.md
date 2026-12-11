@@ -154,9 +154,26 @@ The project API's HTTPS clone URL must use the configured instance origin
 before Git runs. API redirects cannot change origin or downgrade HTTPS; Git
 redirects are disabled. Publisher credentials remain transient and origin-scoped.
 
-Publication defaults to `dry-run`. Enabled publication creates a `Draft: ` MR
-linking the source and reviewed commit, then reconciles retries to that same MR.
-A response without an MR head SHA is re-read up to three times before returning
+Publication defaults to `dry-run`. **New enabled GitLab deliveries currently block
+with `GitLabPublicationUnverified` before checkout or agent work.** Numeric REST
+routes prevent project-path reassignment from retargeting issue and MR operations,
+but the supported HTTPS Git remote still uses a mutable namespace path. A REST
+preflight cannot guarantee that receive-pack writes to the same project. Direct
+`GitLab.push` therefore also stops before any Git or bundle operation. Local work,
+review evidence and prior drafts are retained; GitHub publication is unaffected.
+This is an interim safety restriction for [#27](https://github.com/favouradesiyan/openhands-factory/issues/27),
+not completion of normal GitLab publication support. A supported server-enforced
+project destination and live reassignment acceptance are still required.
+
+Every delivery records its normalized instance API root and numeric project ID.
+Restarted deliveries with a different destination, or legacy records without that
+binding, require explicit reconciliation before project issue reads. Do not backfill
+a legacy binding from the current occupant of an old namespace path. A known numeric
+binding survives display-path renames. Project REST redirects, including same-origin
+redirects, are rejected before credentials or request bodies can be forwarded.
+
+Already reviewed and pushed draft records can still reconcile through numeric REST
+operations when their saved destination matches. A response without an MR head SHA is re-read up to three times before returning
 `MRNotReady`. Delivery waits and retries on a later tick once GitLab has prepared
 the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
 before publication; older interrupted deliveries require matching passed checks

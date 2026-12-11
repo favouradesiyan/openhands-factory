@@ -72,3 +72,30 @@ manifest edges. Legacy membership lacks an instance identity and is not safe to
 migrate automatically, so GitLab identity resolution blocks until an operator
 reconciles it. Normalize dependency references before local-task rewriting, graph
 cycle checks and merge evidence lookups, preserving prerequisite snapshots.
+
+## Issue #27 interim identity repair
+
+The pinned transport above already supplies project encoding, pagination and token
+isolation. The shared Delivery record and Feature membership already persist
+repository/source identity. This repair reuses them: the only new coordination
+state is the delivery's canonical `destination` (normalized API root plus numeric
+project ID). All project REST endpoints use that ID after one validated lookup;
+issue and MR responses must confirm ownership. Project redirects are rejected
+before credentials or bodies can be resent. Legacy deliveries with no trusted
+binding require explicit reconciliation rather than adoption of today's path owner.
+
+Numeric REST identity does not make a mutable Git HTTPS path immutable. A path can
+be reassigned immediately after a preflight, even if both projects have the same
+branch SHA. The shared GitLab push adapter therefore refuses every push before
+bundle creation or Git execution. New enabled deliveries fail admission before
+checkout/agent work; dry-runs and previously pushed drafts remain inspectable and
+can reconcile through numeric REST. GitHub behavior is unchanged. These guards
+are the minimum custom behavior missing from the upstream transport, not a second
+publisher or scheduler.
+
+This does **not** complete #27's normal-publication acceptance or unlock Jira's
+GitLab destinations. A later change needs authoritative proof that the presented
+credential can write only the bound project, with an actual receive-pack
+reassignment test on supported GitLab versions. A project-token label or a repeated
+REST preflight is insufficient. No numeric Git clone URL is assumed, no token is
+provisioned automatically, and no live GitLab rename/push test was performed here.

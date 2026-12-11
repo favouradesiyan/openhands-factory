@@ -58,6 +58,7 @@ class Delivery:
             if not self._eligible(issue):
                 continue
             try:
+                self._check_destination(issue.number)
                 self._admit(issue)
             except StageBlocked:
                 continue
@@ -145,9 +146,18 @@ class Delivery:
                 "RequirementsChanged",
             )
 
+    def _check_destination(self, number):
+        saved = self.store.delivery(self._job_id(number))
+        if (self.project.scm == "gitlab" and saved is not None
+                and saved.get("destination") != self.scm.canonical_repo):
+            raise StageBlocked("saved GitLab destination is missing or differs from the resolved "
+                               "numeric project; reconcile explicitly without changing local work",
+                               "SourceMismatch")
+
     def _intake(self, number):
         if not isinstance(number, int) or number < 1:
             raise ConfigError("issue number must be a positive integer")
+        self._check_destination(number)
         issue = self.scm.get_issue(number)
         if not self._eligible(issue):
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
@@ -202,6 +212,8 @@ class Delivery:
                 data = self.store.delivery(job_id)
                 identity = {"repo": p.repo, "base": p.base_branch,
                             "branch": f"{p.branch_prefix}issue-{number}", "issue": issue.url}
+                if p.scm == "gitlab":
+                    identity["destination"] = self.scm.canonical_repo
                 if data is None:
                     data = {**identity, "workspace": str(root / key), "status": "pending",
                             "issue_snapshot": issue_snapshot(issue),
@@ -209,7 +221,8 @@ class Delivery:
                     self.store.save_delivery(job_id, data)
                 try:
                     self.store.run_phase(job_id, "checkout")
-                    if any(data[k] != v for k, v in identity.items()):
+                    if any(data.get(k) != v for k, v in identity.items()
+                           if not (p.scm == "gitlab" and k == "repo")):
                         raise StageBlocked("delivery repository, base, branch or source changed", "SourceMismatch")
                     self._check_requirements(issue, data)
                     self._deliver(job_id, issue, data, lease)
@@ -232,6 +245,8 @@ class Delivery:
 
     def _deliver(self, job_id, issue, data, lease):
         p, workspace = self.project, Path(data["workspace"])
+        if (p.scm == "gitlab" and p.publication == "enabled" and not data.get("base_sha")):
+            self.scm.require_safe_publication()
         if not data.get("base_sha"):
             # An interrupted initial clone has no agent work to preserve.
             if workspace.exists():

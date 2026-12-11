@@ -9,7 +9,7 @@ request/pagination conventions.
 
 Local changes: require an explicit publisher token rather than resolving Cloud
 credentials; use a per-request opener that rejects cross-origin redirects
-(including HTTPS downgrade) before credentials can be forwarded. No global
+(including HTTPS downgrade) before credentials can be forwarded. Project REST requests also reject same-origin redirects before forwarding credentials or bodies. No global
 urllib state is changed. No automation setup, discovery, or agent runtime is
 vendored.
 

@@ -65,12 +65,14 @@ model endpoint. Use an approved sandbox and a persistent trusted runner.
    `submit --project sandbox --issue IID` with the copied config. In default
    `dry-run`, inspect `status`: all four roles complete, checks pass, reviewed SHA
    and evidence persist, and no branch/MR is written.
-3. Set `publication = "enabled"` and repeat `submit`. Check that exactly one open
-   **draft** MR links/closes the issue and includes the reviewed SHA, checks,
-   evidence and model IDs. Repeat `submit` and restart the process against the
-   same database/workspace; verify the MR URL/number, branch and SHA stay the same.
-   Crash-after-create recovery is covered offline by an injected interruption.
-4. Use the adapter's read methods on that MR and inspect CI SHA/status and
+3. GitLab publication is currently restricted by the interim #27 identity guard.
+   With `publication = "enabled"`, submit a new sandbox issue/job and verify
+   `GitLabPublicationUnverified` before checkout or agent work, with no branch/MR
+   write. Direct GitLab pushes must also stop before Git execution. Retain any
+   existing dry-run/review artifacts. Do not treat this expected restriction as
+   normal GitLab delivery acceptance: enabling it requires a verified server-enforced
+   destination and an actual path-reassignment receive-pack test first.
+4. On an existing sandbox MR, use the adapter's read methods to inspect CI SHA/status and
    discussion metadata. To read Epic children, use its **group namespace** and
    **Work Item IID**, rather than a REST Epic database ID. For example on the
    trusted host, substitute the sandbox identifiers in this read-only snippet:

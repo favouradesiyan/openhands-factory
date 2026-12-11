@@ -722,7 +722,7 @@ def test_published_polling_does_not_starve_later_children_after_restart(
         {"key": "a", "repo": "owner/repo", "issue": 42},
         {"key": "b", "repo": "owner/repo", "issue": 43}))
     # A's worker below represents a recurring published poll with no feedback.
-    store.save_delivery("demo:issue-42", {"status": "published"})
+    store.save_delivery("demo:issue-42", {"status": "published", "destination": scm.canonical_repo})
     old = None
     if later_published:
         old = c.submit("demo", 43)

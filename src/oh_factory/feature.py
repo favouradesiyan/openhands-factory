@@ -91,6 +91,11 @@ class FeatureFactory:
         aliases = self.c.scm(project).repo_aliases if p.scm == "gitlab" else {p.repo}
         for graph in self.store.features():
             for task in graph["tasks"].values():
+                if (p.scm == "gitlab" and task.get("issue") == number
+                        and task.get("project") == project and task.get("identity")
+                        and task["identity"] != self.c.issue_identity(project, number)):
+                    raise StageBlocked("saved feature belongs to a different numeric GitLab project",
+                                       "SourceMismatch")
                 if (task.get("issue") == number and not task.get("identity")
                         and task["repo"] in aliases):
                     raise StageBlocked("feature child awaits durable membership reconciliation",
@@ -360,6 +365,7 @@ class FeatureFactory:
         name, p, number = self._reference(ref)
         ref = self.c.issue_identity(name, number)
         scm = self.c.scm(name)
+        Delivery(self.c, name)._check_destination(number)
         issue = scm.get_issue(number)
         member = self.store.feature_member(ref)
         if member:

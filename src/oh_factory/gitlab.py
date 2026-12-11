@@ -62,7 +62,7 @@ class GitLab(GitRemote):
         return self._call(self.transport.request, method, path, params=params, body=data)
 
     def _path(self, suffix=""):
-        return self.transport.path(self.repo, suffix).rstrip("/")
+        return self.transport.path(str(self._project()["id"]), suffix).rstrip("/")
 
     def _job_trace(self, job_id):
         raw = self._call(self.transport.request, "GET", self._path(f"jobs/{job_id}/trace"),
@@ -72,12 +72,33 @@ class GitLab(GitRemote):
 
     def _project(self):
         if self._project_data is None:
-            self._project_data = self._api(self._path())
+            data = self._api(self.transport.path(self.repo, "").rstrip("/"))
+            if (not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] < 1
+                    or (self.repo.isdecimal() and int(self.repo) != data["id"])):
+                raise StageBlocked("GitLab project resolution did not confirm the requested identity",
+                                   "SourceMismatch")
+            self._project_data = data
         return self._project_data
 
     @property
     def canonical_repo(self):
         return f"{self.api_url}/projects/{self._project()['id']}"
+
+    def require_safe_publication(self):
+        # A namespace URL can be reassigned between any REST check and receive-pack.
+        raise StageBlocked("GitLab branch publication is disabled: the current HTTPS transport cannot "
+                           "enforce the bound project identity across path reassignment. Local reviewed "
+                           "work is preserved; issue #27 requires a verified server-enforced destination.",
+                           "GitLabPublicationUnverified")
+
+    def push(self, workspace, branch, sha, expected):
+        self.require_safe_publication()
+
+    def _require_owner(self, data, *fields):
+        project_id = self._project()["id"]
+        if any(type(data.get(field)) is not int or data[field] != project_id for field in fields):
+            raise StageBlocked("GitLab response does not belong to the bound numeric project",
+                               "SourceMismatch")
 
     @property
     def repo_aliases(self):
@@ -119,16 +140,23 @@ class GitLab(GitRemote):
     def eligible_issues(self, label):
         data = self._api(self._path("issues"), params={"state": "opened", "labels": label,
                          "scope": "all", "issue_type": "issue"}, pages=True)
-        return [self._issue(i) for i in data if i.get("issue_type", "issue") == "issue"]
+        issues = []
+        for item in data:
+            self._require_owner(item, "project_id")
+            if item.get("issue_type", "issue") == "issue":
+                issues.append(self._issue(item))
+        return issues
 
     def get_issue(self, number):
         data = self._api(self._path(f"issues/{number}"))
+        self._require_owner(data, "project_id")
         if data.get("issue_type", "issue") != "issue":
             raise StageBlocked("single-issue delivery requires an issue; inspect other types through the tracker",
                                "IneligibleIssue")
         return self._issue(data)
 
     def _draft(self, data):
+        self._require_owner(data, "source_project_id", "target_project_id")
         project_id = self._project()["id"]
         return Draft(data["iid"], data["web_url"],
                      self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
@@ -138,6 +166,7 @@ class GitLab(GitRemote):
                      data["state"] == "merged")
 
     def _prepared_draft(self, data):
+        self._require_owner(data, "source_project_id", "target_project_id")
         # GitLab can return a newly created MR before its head SHA is populated.
         for _ in range(3):
             if data.get("sha"):
