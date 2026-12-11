@@ -88,8 +88,15 @@ Numeric REST identity does not make a mutable Git HTTPS path immutable. A path c
 be reassigned immediately after a preflight, even if both projects have the same
 branch SHA. The shared GitLab push adapter therefore refuses every push before
 bundle creation or Git execution. New enabled deliveries fail admission before
-checkout/agent work; dry-runs and previously pushed drafts remain inspectable and
-can reconcile through numeric REST. GitHub behavior is unchanged. These guards
+checkout/agent work; dry-runs remain available. Previously pushed delivery records
+lack a trusted destination binding and cannot resume CI or feedback polling.
+Polling skips them without changing their saved `published` status; explicit
+submission reports `SourceMismatch`. Their local artifacts remain intact, and
+existing MRs can be inspected directly on GitLab or through adapter read methods.
+There is no supported legacy-binding reconciliation procedure yet; that remains
+part of #27. Numeric REST reconciliation requires both a trusted saved binding
+and an already pushed reviewed SHA, which this change does not establish for
+legacy deliveries. GitHub behavior is unchanged. These guards
 are the minimum custom behavior missing from the upstream transport, not a second
 publisher or scheduler.
 

@@ -168,12 +168,21 @@ project destination and live reassignment acceptance are still required.
 Every delivery records its normalized instance API root and numeric project ID.
 Restarted deliveries with a different destination, or legacy records without that
 binding, require explicit reconciliation before project issue reads. Do not backfill
-a legacy binding from the current occupant of an old namespace path. A known numeric
-binding survives display-path renames. Project REST redirects, including same-origin
+a legacy binding from the current occupant of an old namespace path. After a rename,
+update the configured path; the numeric binding must still match. Project REST redirects, including same-origin
 redirects, are rejected before credentials or request bodies can be forwarded.
 
-Already reviewed and pushed draft records can still reconcile through numeric REST
-operations when their saved destination matches. A response without an MR head SHA is re-read up to three times before returning
+GitLab drafts pushed before this change have no trusted destination binding. Polling
+skips these records without updating their saved `published` status, so that status
+does not mean CI or feedback is still being polled. Explicit submission reports
+`SourceMismatch`. Their local work and evidence are preserved, but a supported
+reconciliation procedure is still pending under #27; do not edit the database to
+infer identity from the current namespace owner. Existing MRs can be inspected
+directly on GitLab or through the adapter's read methods.
+
+The numeric REST reconciliation path requires a trusted saved binding and an already
+pushed reviewed SHA; this change supplies no migration that makes legacy records
+eligible for that path. A response without an MR head SHA is re-read up to three times before returning
 `MRNotReady`. Delivery waits and retries on a later tick once GitLab has prepared
 the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
 before publication; older interrupted deliveries require matching passed checks
