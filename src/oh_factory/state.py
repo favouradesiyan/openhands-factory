@@ -138,6 +138,8 @@ class StageRow:
     configured_model: str | None
     models: str | None
     fallback_reason: str | None
+    identity_version: int
+    model_identity_source: str | None
 
 
 class StateStore:
@@ -155,7 +157,8 @@ class StateStore:
         for name, kind in {"input_sha": "TEXT", "configured_model": "TEXT",
                            "configured_profile": "TEXT", "models": "TEXT", "fallback_reason": "TEXT",
                            "tokens": "TEXT", "cost": "REAL", "started_at": "REAL", "finished_at": "REAL",
-                           "log_path": "TEXT"}.items():
+                           "log_path": "TEXT", "identity_version": "INTEGER NOT NULL DEFAULT 0",
+                           "model_identity_source": "TEXT"}.items():
             if name not in columns:
                 self.db.execute(f"ALTER TABLE stages ADD COLUMN {name} {kind}")
                 if name in ("configured_model", "configured_profile"):
@@ -279,10 +282,58 @@ class StateStore:
             settle = "pending" if metadata.get("contributed", True) is False else None
             self.db.execute(
                 "UPDATE stages SET profile=coalesce(?,profile), model=?, models=?, tokens=?, cost=?,"
+                " model_identity_source=?,"
                 " status=CASE WHEN status='running' THEN coalesce(?,status) ELSE status END"
                 " WHERE job_id=? AND stage=?",
                 (metadata.get("profile"), metadata.get("model"), json.dumps(models), json.dumps(metadata.get("tokens")),
-                 metadata.get("cost"), settle, job_id, stage))
+                 metadata.get("cost"), metadata.get("model_identity_source"), settle, job_id, stage))
+
+    def reconcile_model_identity(self, job_id, *, lease=None):
+        """Retain unknown legacy authors before owned execution, never during schema startup."""
+        with self.db:
+            self._owned(lease)
+            if lease is None:
+                self.db.execute("BEGIN IMMEDIATE")
+                if self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?",
+                                   (job_id, time.time())).fetchone():
+                    from .errors import StageBlocked
+                    raise StageBlocked("task lease ownership required for identity reconciliation", "LeaseLost")
+            for row in self.db.execute("SELECT * FROM stages WHERE job_id=? AND identity_version=0",
+                                       (job_id,)).fetchall():
+                models = json.loads(row["models"] or ("[null]" if row["attempts"] else "[]"))
+                proven = {}
+                for record in self.attempt_log(job_id, row["stage"]):
+                    if record["outcome"] != "completed":
+                        continue
+                    try:
+                        data = json.loads(record["detail"])
+                        usage = data["usage"]
+                        executor = data["executor"]
+                        raw = usage.get("model_identity_source") == "acp_config_option_response"
+                        if executor.startswith("api:") or (executor.startswith("acp:") and raw):
+                            ids = usage.get("models", [usage.get("model")])
+                            if ids and all(isinstance(model, str) and model.strip() for model in ids):
+                                proven[record["attempt"]] = ids
+                    except (TypeError, ValueError, KeyError, AttributeError):
+                        continue
+                # A later API attempt/profile change cannot establish earlier ACP identity.
+                verified = (row["attempts"] > 0 and all(n in proven for n in range(1, row["attempts"] + 1))
+                            and set(models).issubset({model for ids in proven.values() for model in ids}))
+                retained = bool(models) or row["status"] in ("running", "completed")
+                if retained and not verified and None not in models:
+                    models.append(None)
+                self.db.execute("UPDATE stages SET models=?, identity_version=1 WHERE job_id=? AND stage=?",
+                                (json.dumps(models), job_id, row["stage"]))
+                if not verified:
+                    for baseline in self.db.execute(
+                        "SELECT models FROM stage_baselines WHERE job_id=? AND stage=?"
+                        " AND (captured_attempt IS NULL OR captured_attempt>0)",
+                        (job_id, row["stage"]),
+                    ).fetchall():
+                        prior = json.loads(baseline["models"])
+                        if None not in prior:
+                            self.db.execute("UPDATE stage_baselines SET models=? WHERE job_id=? AND stage=?",
+                                            (json.dumps([*prior, None]), job_id, row["stage"]))
 
     def contributing_models(self, job_id, stage):
         row = next(r for r in self.stages(job_id) if r.stage == stage)
@@ -368,7 +419,8 @@ class StateStore:
                                    (job_id, stage)).fetchone())
         data = {k: row[k] for k in ("role", "profile", "model", "configured_profile", "configured_model",
                                     "models", "fallback_reason", "conversation_id", "evidence_id",
-                                    "started_at", "finished_at", "tokens", "cost", "error_code", "error")}
+                                    "started_at", "finished_at", "tokens", "cost", "error_code", "error",
+                                    "model_identity_source", "identity_version")}
         self.db.execute("INSERT INTO stage_events VALUES (?,?,?,?,?,?)",
                         (job_id, stage, row["attempts"], event, time.time(), json.dumps(data)))
 
@@ -391,7 +443,8 @@ class StateStore:
             for seq, s in enumerate(stages):
                 self.db.execute(
                     "INSERT OR IGNORE INTO stages (job_id, stage, seq, role, profile,"
-                    " model, configured_profile, configured_model, status, updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?)",
+                    " model, configured_profile, configured_model, status, updated_at, identity_version)"
+                    " VALUES (?,?,?,?,?,?,?,?, 'pending', ?, 1)",
                     (job_id, s["stage"], seq, s["role"], s["profile"], None, s["profile"], s.get("model"),
                      time.time()),
                 )
@@ -444,7 +497,7 @@ class StateStore:
                 "UPDATE stages SET status='running', profile=coalesce(?,profile), attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
                 " models=CASE WHEN attempts=0 AND models IS NULL THEN '[]' ELSE models END,"
-                " model=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
+                " model=NULL, model_identity_source=NULL, tokens=NULL, cost=NULL, log_path=NULL,"
                 " started_at=?, finished_at=NULL, updated_at=?"
                 " WHERE job_id=? AND stage=?",
                 (profile, time.time(), time.time(), job_id, stage),
@@ -594,7 +647,8 @@ class StateStore:
             data["repairs"][-1]["prior_review_approval"] = review.output
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
-                " output=NULL, input_sha=NULL, model=NULL, models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
+                " output=NULL, input_sha=NULL, model=NULL, model_identity_source=NULL,"
+                " models=CASE WHEN stage='implementer' THEN models ELSE '[]' END,"
                 " fallback_reason=NULL, error=NULL, error_code=NULL, updated_at=?"
                 " WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (time.time(), job_id),
             )

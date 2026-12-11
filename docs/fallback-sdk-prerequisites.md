@@ -7,6 +7,21 @@ leases, checked/reviewed SHAs and publication gates retain their existing paths.
 
 ## Reuse and scope
 
+ACP model proof uses the SDK's existing connection, bounded async executor and
+`extract_session_models` contract. SDK 1.67 can report the requested alias after a
+successful model-switch acknowledgement, so the factory verifies the raw
+`session/set_config_option` response immediately before each prompt instead.
+The small compatibility adapter also wraps that connection's ACP 1.0 notification
+handler to retain model updates, forwarding all notifications to the SDK unchanged.
+Missing compatibility hooks or missing model state fail closed before a prompt.
+Legacy model-switch acknowledgements without reported identity are unsupported.
+This proves the server's reported selection, not the identity of actual model
+weights. In-turn changed/unknown model notifications invalidate the result and
+retain their evidence; they cannot undo work already performed. Their evidence is
+checkpointed on the coordinator thread when the turn returns or raises, since SDK
+notifications arrive on another thread. Abrupt process termination still needs the
+separate #26 drain/provenance reconciliation; it is not automatic safe takeover.
+
 The surveyed [OpenHands extensions skills](https://github.com/OpenHands/extensions/tree/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills)
 (`github-issue-to-pr`, `github-pr-reviewer`, `gitlab-issue-to-mr`,
 `jira-issue-to-pr`, `github-delivery-watchdog`) handle intake, review and delivery

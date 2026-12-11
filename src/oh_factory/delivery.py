@@ -696,6 +696,7 @@ class Delivery:
              "model": p.roles[s.role].model or self.c.config.profiles[p.roles[s.role].profile].model}
             for s in p.stages
         ])
+        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner))
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
@@ -1091,6 +1092,7 @@ class Delivery:
 
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
+        self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
         data = self.store.delivery(lease.job_id)
         if data and data.get("autofix_fingerprint"):
             finding = self.store.finding(data["autofix_fingerprint"])
