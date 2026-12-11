@@ -601,6 +601,80 @@ class StateStore:
             self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (job_id,))
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
+    def start_initial_repair(self, job_id, owner, stage, expected, *, malformed=False):
+        """Claim one exact failure and retire its inputs under the owning lease."""
+        from .errors import StageBlocked
+        from .delivery import approved
+        key = hashlib.sha256(json.dumps([stage, expected], sort_keys=True).encode()).hexdigest()
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._check_owner((job_id, owner))
+            data = self.delivery(job_id)
+            policy = data.get("initial_repair")
+            if not policy or policy.get("version") != 1 or data.get("draft_url") or data.get("repair"):
+                raise StageBlocked("initial repair requires an enrolled unpublished delivery", "InitialRepairConflict")
+            receipts = policy["receipts"]
+            if any(r["key"] == key for r in receipts):
+                return data
+            rows = {r["stage"]: dict(r) for r in self.db.execute(
+                "SELECT * FROM stages WHERE job_id=?", (job_id,))}
+            if stage == "checks":
+                if expected.get("timed_out"):
+                    raise StageBlocked("timed-out checks need an explicit workspace drain", "WorkspaceDrainRequired")
+                if malformed or data.get("checks") != expected or expected.get("status") != "failed":
+                    raise StageBlocked("failed check input changed", "InitialRepairConflict")
+                affected = ("implementer", "diff_reviewer")
+                source_sha = expected["sha"]
+                if source_sha != policy.get("owned_head") or expected.get("commands") != policy["commands"]:
+                    raise StageBlocked("failed checks do not match the owned artifact", "InitialRepairConflict")
+            else:
+                if stage not in ("plan_reviewer", "diff_reviewer"):
+                    raise StageBlocked("unsupported initial review", "InitialRepairConflict")
+                row = rows[stage]
+                actual = {k: row[k] for k in ("attempts", "input_sha", "evidence_id", "output")}
+                reject = approved(row["output"] or "", "REJECT")
+                if (actual != expected or row["status"] != "completed" or not row["input_sha"]
+                        or not row["evidence_id"] or approved(row["output"] or "") or reject == malformed):
+                    raise StageBlocked("rejected review input changed", "InitialRepairConflict")
+                affected = ((stage,) if malformed else ("planner", "plan_reviewer", "implementer", "diff_reviewer")
+                            if stage == "plan_reviewer" else ("implementer", "diff_reviewer"))
+                source_sha = row["input_sha"] if stage == "diff_reviewer" else None
+                if stage == "plan_reviewer":
+                    if row["input_sha"] != hashlib.sha256((rows["planner"]["output"] or "").encode()).hexdigest():
+                        raise StageBlocked("reviewed plan changed", "InitialRepairConflict")
+                elif (data.get("checks", {}).get("status") != "passed"
+                      or data["checks"]["sha"] != source_sha or policy.get("owned_head") != source_sha):
+                    raise StageBlocked("reviewed commit changed", "InitialRepairConflict")
+            if any(rows[s]["status"] == "running" for s in affected):
+                raise StageBlocked("interrupted writer needs an explicit drain", "WorkspaceDrainRequired")
+            if len(receipts) >= policy["limit"]:
+                raise StageBlocked("initial delivery exhausted its persisted repair budget", "InitialRepairBudgetExhausted")
+            receipts.append({"key": key, "round": len(receipts) + 1,
+                "phase": "normal" if len(receipts) < 3 else "buffer", "stage": stage,
+                "kind": "format" if malformed else "reject", "input": expected,
+                "checks": data.get("checks"),
+                "snapshots": {s: rows[s] for s in affected}, "at": time.time()})
+            policy["active"] = key
+            if source_sha and not malformed:
+                policy["owned_head"] = source_sha
+                policy["revise_from"] = source_sha
+            if not malformed:
+                data.pop("checks", None)
+                data.pop("reviewed_sha", None)
+                policy.pop("commit_intent", None)
+            for target in affected:
+                self.db.execute(
+                    "UPDATE stages SET status='pending',conversation_id=NULL,evidence_id=NULL,output=NULL,"
+                    " input_sha=NULL,model=NULL,models=CASE WHEN role IN ('planner','implementer') THEN models ELSE '[]' END,"
+                    " tokens=NULL,cost=NULL,log_path=NULL,started_at=NULL,finished_at=NULL,"
+                    " fallback_reason=NULL,error=NULL,error_code=NULL,updated_at=? WHERE job_id=? AND stage=?",
+                    (time.time(), job_id, target))
+                self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage=?", (job_id, target))
+            data.update(status="pending", error=None, error_code=None)
+            data.pop("interrupted_error", None)
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            return data
+
     def bind_input(self, job_id: str, stage: str, sha: str) -> None:
         """Write the immutable review input before invoking the reviewer."""
         with self.db:

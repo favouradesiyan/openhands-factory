@@ -128,7 +128,27 @@ from its author; different profile names alone do not count. This comparison use
 completed assignments from the database when resuming. Reviews must end with
 exactly `VERDICT: APPROVE` or `VERDICT: REJECT` on the final nonblank line. Missing,
 malformed, or multiple verdicts reject. Rejections block this slice for operator
-review; it does not automatically repair rejected implementations.
+review on legacy deliveries. New deliveries automatically repair rejected plans,
+failed local checks, and rejected implementations. A plan rejection reruns the
+planner and its reviewer; check or diff rejection reruns implementation, checks,
+and diff review against a new commit. A malformed verdict retries only the
+reviewer against the same input. Both author and reviewer receive the complete,
+chronological feedback history, with its original input and model attribution.
+
+`initial_max_repairs` defaults to five total repair reservations per delivery:
+three normal rounds plus two buffer rounds, shared across all initial stages.
+The initial execution is separate. The policy is saved before execution, so
+restarts and configuration edits cannot replenish it. Set it to `0` before
+creating a delivery to opt out; existing deliveries are not silently enrolled.
+This budget is separate from post-publication `feedback.max_repairs` and from
+provider availability retries. Exhaustion records `InitialRepairBudgetExhausted`;
+changing models or restarting does not bypass it.
+
+Completed failures resume their existing reservation after a restart. A stopped
+writer, timed-out check, or check with an uncertain outcome requires explicit workspace
+drain/reconciliation (`WorkspaceDrainRequired`); this loop does not prove an
+abandoned remote process has stopped. Changed source/HEAD/check inputs and
+feedback too large to include safely also stop rather than reuse stale evidence.
 
 The coordinator commits the implementer’s working-tree changes. Required checks run with a timeout, and both
 check evidence and diff approval bind to immutable input SHAs persisted before

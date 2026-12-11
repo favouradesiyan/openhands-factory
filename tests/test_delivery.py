@@ -124,6 +124,7 @@ def delivery(tmp_path):
         ]},
         "projects": {"demo": {"scm": "github", "repo": "owner/repo", "token_env": "PUBLISHER_SECRET",
                                 "workspace": str(tmp_path), "checks": ["test \"$(cat answer.txt)\" = 42"],
+                                "initial_max_repairs": 0,
                                 "roles": {r: r for r in ("planner", "plan_reviewer", "implementer", "diff_reviewer")}}},
     })
     store, scm, agents = StateStore(cfg.state_db), FakeSCM(), Agents()

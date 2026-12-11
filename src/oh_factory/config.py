@@ -193,6 +193,7 @@ class Project(_Model):
     branch_prefix: str = "factory/"
     checks: list[str] = Field(default_factory=list)
     check_timeout: float = Field(default=600, gt=0)
+    initial_max_repairs: int = Field(default=5, ge=0, le=5)
     lease_seconds: float = Field(default=120, ge=1)
     max_active: int = Field(default=2, ge=1)
     feature: FeaturePolicy = Field(default_factory=FeaturePolicy)

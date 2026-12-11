@@ -246,7 +246,9 @@ class Coordinator:
         if lease:
             lease.check()
         no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
-        repair_epoch = len((self.store.delivery(job_id) or {}).get("repairs", []))
+        delivery = self.store.delivery(job_id) or {}
+        repair_epoch = len(delivery.get("repairs", []))
+        initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
         for name in chain:
             profile = self.config.profiles[name]
@@ -267,7 +269,8 @@ class Coordinator:
             retry_records = [json.loads(a["detail"]) for a in self.store.attempt_log(job_id, stage)
                              if a["outcome"] == "retry"]
             retry_records = [r for r in retry_records if r["profile"] == name
-                             and r.get("repair", 0) == repair_epoch]
+                             and r.get("repair", 0) == repair_epoch
+                             and r.get("initial_revision", 0) == initial_epoch]
             used = len(retry_records)
             if retry_records:
                 self._wait(max(0, retry_records[-1]["not_before"] - time.time()), lease)
@@ -369,6 +372,7 @@ class Coordinator:
                         # Record before waiting; a restart does not erase a failed attempt.
                         self.store.log_attempt(job_id, stage, "retry", json.dumps(
                             {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
+                             "initial_revision": initial_epoch,
                              "not_before": time.time() + delay}))
                         if lease:
                             lease.check()
