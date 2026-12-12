@@ -521,6 +521,8 @@ class Dashboard:
         for original, cleaned in zip(runs, result):
             if not isinstance(cleaned, dict):
                 continue
+            # Computed routing metadata must stay boolean after text redaction.
+            cleaned['archived'] = original['archived']
             if isinstance(cleaned.get('archive'), dict):
                 resolution = original['archive']['resolved_by']
                 cleaned['archive']['resolved_by'] = clean_link(redactor, resolution) if scm_url(resolution) else None
