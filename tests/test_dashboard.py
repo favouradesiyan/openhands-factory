@@ -24,7 +24,7 @@ from openhands.sdk.llm.utils.metrics import Metrics
 
 import oh_factory.dashboard as dashboard_module
 import oh_factory.redaction as redaction_module
-from oh_factory.config import load_config
+from oh_factory.config import RoleAssignment, load_config
 from oh_factory.coordinator import Coordinator
 from oh_factory.dashboard import Dashboard, Notifications, make_server, notify_macos
 from oh_factory.errors import ConfigError, StageBlocked
@@ -78,6 +78,38 @@ def get(url):
 def disk_snapshot(path):
     return {str(p.relative_to(path)): (p.read_bytes(), p.stat().st_mtime_ns)
             for p in path.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('override, expected', [
+    (None, ['backup', 'last']), ([], []), (['last', 'backup'], ['last', 'backup']),
+])
+def test_agents_expose_effective_fallback_order(dashboard, monkeypatch, override, expected):
+    dash, store = dashboard
+    profile = dash.config.profiles['codex']
+    dash.config.profiles = {
+        'primary': profile.model_copy(update={'model': 'author-model', 'fallback': ['backup']}),
+        'backup': profile.model_copy(update={'model': 'private-model', 'fallback': ['last']}),
+        'last': profile.model_copy(update={'model': 'last-model', 'fallback': []}),
+    }
+    dash.config.projects['demo'].roles = {
+        'implement': RoleAssignment(profile='primary', model='role-model', fallback=override)}
+    def check(name, profile):
+        if name == 'backup':
+            raise StageBlocked('private-model', 'ACPAuthRequired')
+    monkeypatch.setattr(dashboard_module, 'check_profile', check)
+    store.capture_environment({'VALUE_ONE': 'true', 'VALUE_TWO': 'false',
+                               'MODEL_SECRET': 'private-model'})
+    before = disk_snapshot(dash.path.parent)
+    result = dash.agents()
+    role = result['projects']['demo']['implement']
+    assert role['model'] == 'role-model'
+    assert [p['profile'] for p in role['fallbacks']] == expected
+    assert all(p['model'] == ('[REDACTED]' if p['profile'] == 'backup' else 'last-model')
+               for p in role['fallbacks'])
+    assert [p['ready'] for p in result['profiles']] == [True, False, True]
+    assert all(type(p['ready']) is bool for p in result['profiles'])
+    assert result['profiles'][1]['error'] == '[REDACTED]'
+    assert disk_snapshot(dash.path.parent) == before
 
 
 def test_http_refresh_read_only_and_static_bundle(dashboard):
