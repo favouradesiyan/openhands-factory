@@ -79,6 +79,22 @@ def test_dashboard_reads_old_schema_without_archival_migration(dashboard):
     assert not store.db.execute("SELECT 1 FROM sqlite_master WHERE name='run_archives'").fetchone()
 
 
+@pytest.mark.parametrize('archived', [False, True])
+def test_archive_flag_stays_boolean_when_secret_matches_its_value(dashboard, archived):
+    dash, store = dashboard
+    seed(store)
+    secret = json.dumps(archived)
+    store.capture_environment({'SERVICE_SECRET': secret})
+    store.block_run('fixture', 'implement', 'ReviewRejected', secret)
+    if archived:
+        archive_run(dash.path, 'fixture', RESOLUTION, 'replacement work')
+    before = contents(store)
+    for runs in (dash.snapshot(), dash.snapshot('fixture')):
+        assert runs[0]['archived'] is archived
+        assert runs[0]['error'] == '[REDACTED]'
+    assert contents(store) == before
+
+
 def test_claimed_run_reappears_before_begin_run(dashboard):
     dash, store = dashboard
     seed(store)
