@@ -103,6 +103,14 @@ Before reserving a repair, the coordinator rereads the issue and rechecks its
 saved requirements and admission. Changed requirements, withdrawn admission, or
 an unavailable source leave the existing evidence and repair budget untouched.
 
+Ordinary issue deliveries keep their original checkout/base commit when the remote
+base branch advances. An unrelated merge therefore does not interrupt a plan or
+implementation repair, reset its budget, or replace its feedback. This does not
+rebase the branch or prove compatibility with the new base: validate that combination
+through the PR's merge checks before merging. Automatically discovered Autofix
+findings still require fresh reproduction when their source changes. A missing
+base branch or an unexpected change to the owned checkout still blocks repair.
+
 `initial_max_repairs` defaults to five total repair reservations per delivery:
 three normal rounds plus two buffer rounds, shared across all initial stages.
 The initial execution is separate. The policy is saved before execution, so

@@ -14,6 +14,7 @@ from test_autofix import autofix, ready, discover_one
 from oh_factory import coordinator
 from oh_factory.config import AcpProfile
 from oh_factory.coordinator import Coordinator
+from oh_factory.delivery import Delivery
 from oh_factory.errors import StageBlocked
 from oh_factory.scm import git
 from oh_factory.state import StateStore
@@ -77,17 +78,83 @@ def test_plan_checkout_change_preserves_evidence_and_budget(initial, change, cod
     assert all(r.status == 'completed' for r in d[1].stages(result['job_id'])[:2])
 
 
-@pytest.mark.parametrize('changed_base', [None, 'a' * 40])
-def test_missing_or_changed_ordinary_base_does_not_charge_repair(initial, changed_base):
+def test_missing_ordinary_base_does_not_charge_repair(initial):
     d = initial[0]
     def review(_):
-        d[2].base_heads[d[0].projects['demo'].base_branch] = changed_base
+        d[2].base_heads[d[0].projects['demo'].base_branch] = None
         d[3].replies['plan_reviewer'] = 'problem\nVERDICT: REJECT'
     d[3].hooks['plan_reviewer'] = review
     result = submit(d)
     assert result['error_code'] == 'HeadMismatch'
     assert result['initial_repair']['receipts'] == []
     assert d[3].calls == ['planner', 'plan_reviewer']
+
+
+@pytest.mark.parametrize('reviewer', ['plan_reviewer', 'diff_reviewer'])
+@pytest.mark.parametrize('restart', [False, True])
+def test_ordinary_base_advance_keeps_pinned_input_and_repair_history(initial, monkeypatch, reviewer, restart):
+    d, prompts, _ = initial
+    cfg, store, scm, agents, _ = d
+    old_base = []
+    def review(workspace):
+        if agents.calls.count(reviewer) == 1:
+            base = scm.base_heads[cfg.projects['demo'].base_branch]
+            old_base.append(base)
+            scm.base_heads[cfg.projects['demo'].base_branch] = git(
+                workspace, 'commit-tree', f'{base}^{{tree}}', '-p', base, '-m', 'Concurrent base update')
+            agents.replies[reviewer] = 'Keep the expected answer.\nVERDICT: REJECT'
+        else:
+            agents.replies[reviewer] = 'VERDICT: APPROVE'
+    agents.hooks[reviewer] = review
+    agents.hooks['implementer'] = lambda workspace: (workspace / 'revision.txt').write_text(
+        str(agents.calls.count('implementer')))
+    if restart:
+        reserve = store.start_initial_repair
+        def crash(*args, **kwargs):
+            reserve(*args, **kwargs)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(store, 'start_initial_repair', crash)
+        with pytest.raises(KeyboardInterrupt):
+            submit(d)
+        receipt = store.delivery('demo:issue-3')['initial_repair']['receipts'][0]
+        d = reopen(initial)
+    result = submit(d)
+    assert result['status'] == 'dry-run', result.get('error')
+    assert result['base_sha'] == old_base[0]
+    assert result['base_sha'] != scm.base_heads[cfg.projects['demo'].base_branch]
+    assert result['initial_repair']['limit'] == 5
+    assert len(result['initial_repair']['receipts']) == 1
+    if restart:
+        assert result['initial_repair']['receipts'][0] == receipt
+    assert result['checks']['sha'] == result['reviewed_sha']
+    assert result['checks']['status'] == 'passed'
+    assert agents.calls.count(reviewer) == 2
+    assert 'Keep the expected answer.' in [p for role, p in prompts if role == reviewer][-1]
+    assert scm.pushes == scm.creates == 0
+
+
+def test_resume_saved_base_mismatch_consumes_rejection_once(initial, monkeypatch):
+    d = initial[0]
+    agents = d[3]
+    agents.replies['plan_reviewer'] = 'Address this finding.\nVERDICT: REJECT'
+    def old_guard(*args, **kwargs):
+        raise StageBlocked('base changed before initial repair admission', 'HeadMismatch')
+    with monkeypatch.context() as patch:
+        patch.setattr(Delivery, '_initial_failure', old_guard)
+        blocked = submit(d)
+    assert blocked['error_code'] == 'HeadMismatch'
+    assert blocked['initial_repair']['receipts'] == []
+    base = blocked['base_sha']
+    d[2].base_heads[d[0].projects['demo'].base_branch] = git(
+        Path(blocked['workspace']), 'commit-tree', f'{base}^{{tree}}', '-p', base, '-m', 'Concurrent base update')
+    d = reopen(initial)
+    agents.replies['plan_reviewer'] = 'VERDICT: APPROVE'
+    result = submit(d)
+    assert result['status'] == 'dry-run'
+    assert result['base_sha'] == base
+    assert result['initial_repair']['receipts'][0]['input']['output'] == 'Address this finding.\nVERDICT: REJECT'
+    assert len(result['initial_repair']['receipts']) == 1
+    assert agents.calls.count('planner') == agents.calls.count('plan_reviewer') == 2
 
 
 @pytest.mark.parametrize('pause_at', ["UPDATE stages SET status='pending'", 'UPDATE deliveries SET data='])
