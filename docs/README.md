@@ -23,6 +23,8 @@
 
 - [Architecture](architecture.md) and [contributing](contributing.md).
 - [Fallback SDK integration](fallback-sdk-prerequisites.md).
+- [Factory improvement roadmap and research](factory-improvement.md).
+- [Astra 6.3 audit and prioritized follow-ups](reviews/2026-12-12-astra-audit.md).
 - Design history: [delivery handoff](openhands-handoff.md), [GitLab](gitlab-plan.md),
   [features](feature-plan.md), [Autofix](autofix-plan.md), [feedback](feedback-plan.md),
   [Automation](automation-plan.md), [Jira](jira-intake-plan.md),
