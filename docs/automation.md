@@ -3,7 +3,9 @@
 The factory plugin supports **dry-run polling and GitHub issue-label intake**. Both recipes call the
 installed `oh-factory` CLI against the same TOML, SQLite database and workspace as the operator's CLI.
 OpenHands owns scheduling, event receipt, execution and run history. The factory owns issue claims,
-role state and draft reconciliation.
+role state and draft reconciliation. The plugin is a trigger over a separately installed coordinator,
+not a managed installer: it does not install the runner, dependencies, configuration or credentials,
+and there is no marketplace entry.
 
 Unattended publication exits 3 before CLI dispatch. Issue #26 must establish verified runtime
 teardown and drain, and the pinned container/private-checkout pilot must pass before the gate can
@@ -16,16 +18,39 @@ Install Python 3.12+, Git, and the check tools required by the sandbox repo. Add
 SDK-default ACP commands, or install your chosen native CLI and adapter for a trusted custom argv.
 Record the OS, architecture and versions. Use an absolute `RUNNER_VENV` path and a fetchable, reviewed
 40-character commit SHA that contains the plugin manifest and script. The recipe templates carry an
-invalid placeholder until the reviewed commit is available.
+invalid placeholder until the reviewed commit is available. No clone is needed; reinstalling the same
+SHA is safe.
 
 ```sh
+# Operator-owned absolute paths outside every agent checkout; adjust as needed.
+RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
+CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
+PLUGIN_SHA=6682afc4c8f6cc85150c5abbb86d067deada2919   # reviewed pin
+
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
 "$RUNNER_VENV/bin/python" -c 'from importlib.metadata import distribution; import json,sys; assert json.loads(distribution("oh-factory").read_text("direct_url.json"))["vcs_info"]["commit_id"] == sys.argv[1]' "$PLUGIN_SHA"
 ```
 
-Copy [the GitHub TOML example](../examples/github.toml) to an absolute `CONFIG` path. Set the sandbox
+Set `CONFIG` to this runner's dedicated dry-run TOML. If it does not exist yet, create it from
+[the GitHub TOML example](../examples/github.toml) at the same commit. If it exists, reuse it unchanged:
+
+```sh
+if [ -e "$CONFIG" ]; then
+  echo "Keeping existing $CONFIG"
+else
+  mkdir -p "$(dirname "$CONFIG")"
+  curl -fsSL -o "$CONFIG.download" \
+    "https://raw.githubusercontent.com/favouradesiyan/openhands-factory/${PLUGIN_SHA}/examples/github.toml" \
+    && mv "$CONFIG.download" "$CONFIG"
+  chmod go-w "$CONFIG"
+fi
+```
+
+Both downloads require the remote to be readable from the runner; private mirrors and authenticated
+fetches are part of #26 and the private-checkout pilot. To compare against a newer pinned example,
+download it to a separate file and merge by hand. Set the sandbox
 repo, exact ready label, roles and checks. Use absolute `state_db` and `workspace` paths on persistent
 local disk and create the database parent directory. The CLI and Agent Server must see the same
 files under the same paths, including the CLI's virtual environment. Keep the CLI and TOML outside
@@ -40,7 +65,10 @@ names to `pass_env`. Keep credential values out of recipes, TOML, prompts and lo
 filters Automation and Agent Server credentials from the CLI environment. A scoped secret handoff
 and private checkout setup remain part of #26.
 
+Set `PROJECT` to the TOML project name; the supplied example uses `sandbox`.
+
 ```sh
+PROJECT=sandbox   # the [projects.<name>] key in CONFIG
 chmod go-w "$CONFIG" "$RUNNER_VENV/bin/oh-factory"
 "$RUNNER_VENV/bin/oh-factory" validate -c "$CONFIG"
 "$RUNNER_VENV/bin/oh-factory" doctor -c "$CONFIG" --project "$PROJECT"
@@ -57,11 +85,16 @@ and environment variables. Use the polling recipe when the desktop stack has no 
 source. [Agent Canvas service discovery](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/agent-canvas-environment/SKILL.md)
 · [OpenHands API](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/openhands-api/SKILL.md)
 
-From the repository, use `jq` to render one recipe at a time. Set `STATE_DB`, `WORKSPACE`, `REPO` and `READY_LABEL`
+In a new shell, first re-set `RUNNER_VENV`, `CONFIG`, `PLUGIN_SOURCE`, `PLUGIN_SHA` and `PROJECT` to
+the same values as the install. Fetch the recipe template from the same commit into a fresh scratch directory,
+then use `jq` to render one recipe at a time. Set `STATE_DB`, `WORKSPACE`, `REPO` and `READY_LABEL`
 to the exact values in `CONFIG`, and set `MODE` to `poll` or `github-issue`. Set `PASS_ENV_JSON` to a JSON
 array of names, for example `["REVIEWER_API_KEY"]`.
 
 ```sh
+RECIPE_DIR="$(mktemp -d)"
+curl -fsSL -o "$RECIPE_DIR/$MODE.json.in" \
+  "https://raw.githubusercontent.com/favouradesiyan/openhands-factory/${PLUGIN_SHA}/examples/automation/$MODE.json.in"
 jq -e --arg sha "$PLUGIN_SHA" --arg source "$PLUGIN_SOURCE" \
   --arg cli "$RUNNER_VENV/bin/oh-factory" --arg config "$CONFIG" \
   --arg project "$PROJECT" --arg db "$STATE_DB" --arg workspace "$WORKSPACE" \
@@ -77,12 +110,13 @@ jq -e --arg sha "$PLUGIN_SHA" --arg source "$PLUGIN_SOURCE" \
              + " && contains(issue.labels[].name || `[]`, " + ($label | literal) + ")")
          else . end
   else error("expected a reviewed lowercase 40-hex SHA and the recipe Git URL") end
-' "examples/automation/$MODE.json.in" > "$MODE.json"
+' "$RECIPE_DIR/$MODE.json.in" > "$MODE.json"
 ```
 
 Use **Git URLs**. A plain filesystem path makes the SDK load working-tree bytes, bypassing ref
 resolution. For offline rehearsal a `file:///absolute/repo` Git URL with a full SHA works with the
-SDK fetcher. Check that the selected commit contains both plugin files using
+SDK fetcher. If you have a checkout, you can optionally check that the selected commit contains both
+plugin files using
 `git cat-file -e "$PLUGIN_SHA:plugins/oh-factory/.plugin/plugin.json"` and
 `git cat-file -e "$PLUGIN_SHA:plugins/oh-factory/scripts/run.py"`.
 
@@ -103,7 +137,8 @@ of at least 1,800 seconds. For `github-issue`, require the `github` source and `
 event. Configure the sandbox's OpenHands GitHub event forwarder and the Automation service's
 shared `AUTOMATION_WEBHOOK_SECRET` through the deployment's secret settings. GitHub must be able to
 reach the forwarder, which sends signed normalized events to
-`/api/automation/v1/events/{org_id}/github`. A localhost-only desktop can use polling.
+`/api/automation/v1/events/{org_id}/github`. A localhost-only desktop cannot receive GitHub webhooks;
+use the `poll` recipe there.
 [Automation registration and triggers](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/openhands-automation/SKILL.md)
 · [Pinned event router](https://github.com/OpenHands/automation/blob/ac58fe0bfac2f1b5add06dbd33e08e0445498981/openhands/automation/event_router.py)
 
@@ -124,7 +159,8 @@ and check timings.
    issue A. For polling, manually dispatch the
    installed poll recipe with `POST /{id}/dispatch`. For event intake, deliver the labeled event
    through the configured source to the installed recipe. Require its first run to report
-   `COMPLETED` with `dry-run` and `oh-factory status -c "$CONFIG" --job-id "$PROJECT:issue-N"` to
+   `COMPLETED` with `dry-run` and
+   `"$RUNNER_VENV/bin/oh-factory" status -c "$CONFIG" --job-id "$PROJECT:issue-N"` to
    show the reviewed SHA and four completed roles.
 2. For the installed event recipe, redeliver with the same delivery ID and verify Automation
    deduplicates it. Replay the same payload with a fresh delivery ID and check the job ID, reviewed

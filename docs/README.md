@@ -4,7 +4,7 @@
 
 ## Use and operate
 
-1. [Usage](usage.md): install, first dry-run, supervised publication, separate work/personal setups.
+1. [Usage](usage.md): pinned install (no clone), OpenHands plugin use, first dry-run, supervised publication, separate work/personal setups.
 2. [Configuration](configuration.md): all TOML fields and validated examples.
 3. [Models](model-matrix.md): role choices, independence, automatic fallback and identity.
 4. [Troubleshooting](troubleshooting.md): readiness, block codes and safe recovery.
@@ -15,7 +15,7 @@
 - [Delivery contracts](delivery.md): GitHub/GitLab issue admission, review and publication.
 - [Features and Jira](features.md): approved dependency graphs, parallel work and intake.
 - [Dashboard](dashboard.md): read-only run state, logs and navigation.
-- [OpenHands Automations](automation.md): pinned dry-run packaging and schedules.
+- [OpenHands Automations](automation.md): dry-run trigger over the installed coordinator: pinned packaging and schedules.
 - [Station interoperability](interop.md): triage, reviewer and watchdog boundaries.
 - [Smoke procedure](smoke-procedure.md): live provider and disposable tracker acceptance.
 
