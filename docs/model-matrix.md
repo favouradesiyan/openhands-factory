@@ -43,6 +43,20 @@ satisfy independent review.
 See [fallback behavior and evidence](fallback-sdk-prerequisites.md) for policy,
 SDK integration, retry ownership, recorded live evidence and remaining runtime gates.
 
+## Current operator policy (12 December 2026)
+
+The active self-development installation requests **Claude (`opus`) → Astra
+(`gpt-6.3-astra`) → Sol (`gpt-6.2-sol`)** for planning, implementation, repairs and
+reviews. The dashboard displays that ordered chain. Review selection still skips
+models that contributed retained work; a healthy primary is not necessarily an
+eligible independent reviewer.
+
+Astra 6.3 passed an isolated native ACP inference check with its exact selected
+model reported by the server. This is evidence for the operator's installed
+client and account. The portable example above retains its older client-compatible
+selectors; adopting the new IDs requires a compatible native client, configured
+through trusted command argv, and the same protocol-level identity check.
+
 ## Native Codex client versions
 
 In the operator installation, ACP adapter 2.2.2 bundles Codex CLI 0.160.1,
