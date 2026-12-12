@@ -29,9 +29,10 @@ confirmed draft” and “Last confirmed branch” describe persisted publicatio
 evidence, which can outlast a blocked repair and become stale on the remote.
 Links can be unavailable when metadata is incomplete or fails redaction.
 
-The agents view uses the same credential preflight as `doctor`;
-readiness is local preflight, not a live provider health probe. Configured models
-are shown there; completed stage records show the model reported by ACP when
+The Agents and models view lists each role’s primary profile/model and ordered
+fallbacks, including role overrides. Reviewers skip models that contributed to the
+work. It uses the same credential preflight as `doctor`; local readiness does not
+prove remaining provider quota. Configured models are shown there; completed stage records show the model reported by ACP when
 available, including provider defaults. Usage is null when the SDK has not
 reported it. Failure snapshots retain available usage before closing the SDK
 conversation. Stage usage describes the latest attempt; earlier snapshots remain

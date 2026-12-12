@@ -639,7 +639,11 @@ class Dashboard:
                              'provider': getattr(profile, 'provider', None), 'ready': ready,
                              'error_code': code, 'error': message})
         projects = {name: {role: {'profile': a.profile, 'model': a.model or
-                                self.config.profiles[a.profile].model}
+                                self.config.profiles[a.profile].model,
+                                'fallbacks': [{'profile': fallback,
+                                               'model': self.config.profiles[fallback].model}
+                                              for fallback in self.config.profile_chain(
+                                                  a.profile, a.fallback)[1:]]}
                            for role, a in p.roles.items()} for name, p in self.config.projects.items()}
         with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -647,7 +651,12 @@ class Dashboard:
         redactor = Redactor(hashes, [dict(os.environ)], cache=self.redaction_cache)
         projects = {redactor.text(p): {redactor.text(r): a for r, a in roles.items()}
                     for p, roles in projects.items()}
-        return redactor.clean({'profiles': profiles, 'projects': projects}, redact_keys=False)
+        result = redactor.clean({'profiles': profiles, 'projects': projects}, redact_keys=False)
+        # Computed readiness must not become a truthy redaction marker.
+        for original, cleaned in zip(profiles, result['profiles']):
+            if isinstance(cleaned, dict):
+                cleaned['ready'] = original['ready']
+        return result
 
 
 def notify_macos(status):

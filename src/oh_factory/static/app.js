@@ -115,6 +115,20 @@ function archiveNotice(root, run) {
   link(root, 'Resolution / replacement work', run.archive?.resolved_by, `${run.run_key}-resolution`);
 }
 
+function renderAgents(root, data) {
+  el('h2', 'Agents and models', root);
+  table(root, ['Profile', 'Kind', 'Provider', 'Configured model', 'Local readiness'],
+    data.profiles.map(p => [p.name, p.kind, p.provider, p.model,
+      p.ready === true ? 'ready' : `${p.error_code} · ${p.error}`]), 'profiles');
+  Object.entries(data.projects).forEach(([name, roles]) => {
+    el('h3', name, root);
+    table(root, ['Role', 'Primary profile', 'Primary model', 'Fallbacks (in order)'],
+      Object.entries(roles).map(([r, a]) => [r, a.profile, a.model,
+        items(a.fallbacks).map(f => `${f.profile} / ${f.model ?? 'provider default'}`).join(' → ') || 'None']), `project-${name}`);
+  });
+  el('p', 'Local readiness checks configuration and login, not remaining quota. Fallbacks handle provider failures; reviewers skip models that contributed to the work. Run details show the model actually used.', root);
+}
+
 function renderRuns(root, runs, archived = false) {
   runs = runs.filter(run => Boolean(run.archived) === archived);
   el('h2', `${runs.length} ${archived ? 'archived runs' : 'runs'}`, root);
@@ -347,15 +361,7 @@ async function update() {
   try {
     if (target === '#agents') {
       const data = await json('/api/agents');
-      el('h2', 'Agents and models', root);
-      table(root, ['Profile', 'Kind', 'Provider', 'Configured model', 'Readiness'],
-        data.profiles.map(p => [p.name, p.kind, p.provider, p.model,
-          p.ready ? 'ready' : `${p.error_code} · ${p.error}`]), 'profiles');
-      Object.entries(data.projects).forEach(([name, roles]) => {
-        el('h3', name, root);
-        table(root, ['Role', 'Profile', 'Configured model'],
-          Object.entries(roles).map(([r, a]) => [r, a.profile, a.model]), `project-${name}`);
-      });
+      renderAgents(root, data);
     } else if (target.startsWith('#run=')) {
       const query = `id=${encodeURIComponent(decodeURIComponent(target.slice(5)))}`;
       renderRun(root, await json(`/api/run?${query}`));

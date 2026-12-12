@@ -8,6 +8,36 @@ import pytest
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='Node is unavailable')
+def test_agent_table_labels_primary_and_ordered_fallback_models():
+    script = Path(__file__).parents[1] / 'src/oh_factory/static/app.js'
+    subprocess.run(['node', '-e', r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1], 'utf8').split("window.addEventListener('hashchange'")[0];
+function node(tag) { return {tag, children: [], dataset: {}, append(n) {this.children.push(n);}, addEventListener() {}}; }
+const context = vm.createContext({document: {querySelector: () => node('div'), createElement: node}});
+vm.runInContext(source, context);
+context.root = node('section');
+context.data = {profiles: [{name: 'claude', model: 'opus', ready: false,
+  error_code: 'ACPAuthRequired', error: 'Login required'}], projects: {demo: {
+  implementer: {profile: 'claude', model: 'opus', fallbacks: [
+    {profile: 'astra', model: 'gpt-6.3-astra'}, {profile: 'sol', model: 'gpt-6.2-sol'}]},
+  reviewer: {profile: 'astra', model: 'gpt-6.3-astra', fallbacks: []}
+}}};
+vm.runInContext('renderAgents(root, data)', context);
+const flatten = n => [n, ...n.children.flatMap(flatten)];
+const text = flatten(context.root).map(n => n.textContent);
+assert.ok(text.includes('Primary profile'));
+assert.ok(text.includes('Fallbacks (in order)'));
+assert.ok(text.includes('astra / gpt-6.3-astra → sol / gpt-6.2-sol'));
+assert.ok(text.includes('None'));
+assert.ok(text.includes('ACPAuthRequired · Login required'));
+assert.ok(!text.includes('ready'));
+''', str(script)], check=True, timeout=15, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node is unavailable')
 def test_archived_runs_have_a_separate_view_and_resolution_link():
     script = Path(__file__).parents[1] / 'src/oh_factory/static/app.js'
     subprocess.run(['node', '-e', r'''
