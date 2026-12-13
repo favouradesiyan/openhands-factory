@@ -1,0 +1,37 @@
+name: Factory task
+description: Define a bounded change and the evidence that will prove it works.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Describe the user-visible outcome and why it is needed.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Acceptance evidence
+      description: List observable behavior and checks that prove completion. Separate local tests from live provider or installation acceptance.
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Scope and constraints
+      description: State what may change, what must remain compatible, and which existing OpenHands capability should be reused.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies and prior attempts
+      description: Link prerequisites and previous runs or reviews. Include unresolved findings for a recovery task; do not reset old evidence.
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification and rollback
+      description: Name the checks, any UI flow to demonstrate, live resources needed, and how the change can be reversed.
+  - type: markdown
+    attributes:
+      value: This template does not enqueue work. A maintainer applies the configured ready label after checking scope and prerequisites. Never put credentials in an issue.
