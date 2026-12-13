@@ -197,6 +197,12 @@ the `Run` prefix (`Run<Status>`) for non-finished conversations and exception cl
 possible names are not a closed factory enum. Read the nested error and stage
 log; classify it as availability, task failure or uncertain writer ownership before
 retrying. Unknown errors must not be converted into an approval or unbounded retry.
+When `tick` cannot pick up any visible ready issue because of repository access,
+transport, dependency lookup, or Git failures, it reports the first affected issue
+and exits with status 2. Check that error before assuming the queue is empty.
+Other eligible issues can still make progress in the same poll; label revocations
+and work claimed by another worker remain ordinary skips.
+
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
 

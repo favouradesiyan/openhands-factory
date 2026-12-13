@@ -33,6 +33,13 @@ stronger requirement for an owned PR/MR merged into the configured base. GitLab 
 [feature manifest](features.md); lossy qualified textual references are blocked.
 Feature membership and parent approval apply even to ordinary submit/tick calls.
 
+A poll keeps scanning when an individual issue cannot be read or admitted because
+of repository access, transport, dependency lookup, or Git failures. If another
+issue makes progress, `tick` returns that result. If none does, it reports the first
+infrastructure failure and its issue number instead of saying the queue is empty.
+The CLI exits with status 2; ordinary label revocation and already-claimed work
+remain idle skips. Unadmitted issues do not acquire execution or repair history.
+
 Intake binds a hash of the issue title and body. A changed title or body blocks
 publication with `RequirementsChanged`; reconcile the saved task, spec and
 implementation and obtain fresh checks and reviews before retrying. Saved deliveries
