@@ -23,6 +23,7 @@
 
 - [Architecture](architecture.md) and [contributing](contributing.md).
 - [Fallback SDK integration](fallback-sdk-prerequisites.md).
+- [SDK 1.69 archive lifecycle](sdk-169-archive-lifecycle.md) explains why worker handoff remains blocked.
 - Design history: [delivery handoff](openhands-handoff.md), [GitLab](gitlab-plan.md),
   [features](feature-plan.md), [Autofix](autofix-plan.md), [feedback](feedback-plan.md),
   [Automation](automation-plan.md), [Jira](jira-intake-plan.md),
