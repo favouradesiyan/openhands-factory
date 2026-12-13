@@ -268,6 +268,10 @@ def test_real_github_auth_adapter_recovers_with_local_git_and_one_issue(autofix,
     git(bare, "update-ref", "refs/heads/main", git(base, "rev-parse", "HEAD"))
     gh = GitHub("owner/repo", "FIXTURE_TOKEN", env={"FIXTURE_TOKEN": "credential-fixture-only", "PATH": os.environ["PATH"]}, agent_env=f.c.agent_env)
     gh.remote = str(bare)
+    production_git_env = gh._git_env
+    assert production_git_env()["GIT_ALLOW_PROTOCOL"] == "https"
+    # Only this offline fixture substitutes a local bare transport for HTTPS.
+    monkeypatch.setattr(gh, "_git_env", lambda: {**production_git_env(), "GIT_ALLOW_PROTOCOL": "file"})
     actual_run = subprocess.run
     armed, drafts, pushes = [False], [], []
     def head(branch):

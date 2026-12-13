@@ -7,7 +7,7 @@ import pytest
 
 from oh_factory.errors import StageBlocked
 from oh_factory.gitlab import GitLab
-from oh_factory.scm import git
+from oh_factory.scm import GitHub, git
 from test_delivery import delivery  # noqa: F401
 from test_gitlab import API, REPO, PROJECT, BRANCH
 
@@ -21,16 +21,19 @@ def repository(path, text):
     return git(path, "rev-parse", "HEAD")
 
 
-def test_real_git_ignores_global_system_and_environment_overrides(tmp_path):
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_real_git_ignores_global_system_and_environment_overrides(tmp_path, provider):
     repository(tmp_path / "repo", "source")
     malicious = tmp_path / "malicious.gitconfig"
-    malicious.write_text('[url "ssh://wrong.invalid/"]\n pushInsteadOf = https://gitlab.example/\n'
-                         '[http "https://gitlab.example/prefix/"]\n followRedirects = true\n')
+    host = "github.com" if provider == "github" else "gitlab.example"
+    malicious.write_text(f'[url "ssh://wrong.invalid/"]\n pushInsteadOf = https://{host}/\n'
+                         f'[http "https://{host}/"]\n followRedirects = true\n')
     env = {**os.environ, "GIT_CONFIG_GLOBAL": str(malicious), "GIT_CONFIG_SYSTEM": str(malicious),
-           "GIT_CONFIG_PARAMETERS": "'http.https://gitlab.example/prefix/.followRedirects=true'",
+           "GIT_CONFIG_PARAMETERS": f"'http.https://{host}/.followRedirects=true'",
            "SSH_ASKPASS": "/untrusted/askpass"}
-    adapter = GitLab(REPO, "TOKEN", API, env={"TOKEN": "fixture"}, agent_env=env)
-    url = PROJECT["http_url_to_repo"]
+    adapter = (GitHub("owner/repo", "TOKEN", env={"TOKEN": "fixture"}, agent_env=env) if provider == "github"
+               else GitLab(REPO, "TOKEN", API, env={"TOKEN": "fixture"}, agent_env=env))
+    url = adapter.remote if provider == "github" else PROJECT["http_url_to_repo"]
     git(tmp_path / "repo", "remote", "add", "origin", url)
     assert git(tmp_path / "repo", "remote", "get-url", "--push", "origin", env=adapter._git_env()) == url
     assert git(tmp_path / "repo", "config", "--get-urlmatch", "http.followRedirects", url,
@@ -39,13 +42,16 @@ def test_real_git_ignores_global_system_and_environment_overrides(tmp_path):
         assert key not in adapter._git_env()
 
 
-def test_real_git_rejects_non_https_even_if_local_url_is_rewritten(tmp_path):
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_real_git_rejects_non_https_even_if_local_url_is_rewritten(tmp_path, provider):
     repo = tmp_path / "repo"
     sha = repository(repo, "source")
-    adapter = GitLab(REPO, "TOKEN", API, env={"TOKEN": "fixture"}, agent_env=dict(os.environ))
+    adapter = (GitHub("owner/repo", "TOKEN", env={"TOKEN": "fixture"}, agent_env=dict(os.environ)) if provider == "github"
+               else GitLab(REPO, "TOKEN", API, env={"TOKEN": "fixture"}, agent_env=dict(os.environ)))
+    url = adapter.remote if provider == "github" else PROJECT["http_url_to_repo"]
     # --dry-run must still reject transport selection before invoking SSH or a network helper.
-    result = subprocess.run(["git", "-c", "url.ssh://wrong.invalid/.pushInsteadOf=https://gitlab.example/",
-                             "push", "--dry-run", PROJECT["http_url_to_repo"], f"{sha}:refs/heads/test"],
+    result = subprocess.run(["git", "-c", f"url.ssh://wrong.invalid/.pushInsteadOf={url}",
+                             "push", "--dry-run", url, f"{sha}:refs/heads/test"],
                             cwd=repo, env={**adapter._git_env(), "GIT_SSH_COMMAND": "false"},
                             text=True, capture_output=True, timeout=10)
     assert result.returncode != 0 and "transport 'ssh' not allowed" in result.stderr
@@ -156,11 +162,12 @@ def test_delivery_does_not_save_unverified_base(delivery, monkeypatch):
     assert agents.calls == []
 
 
-def test_gitlab_fallback_baseline_and_reset_use_workspace_environment(delivery, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_fallback_baseline_and_reset_use_workspace_environment(delivery, tmp_path, monkeypatch, provider):
     from oh_factory.coordinator import Coordinator
 
     cfg, store, _, agents, _ = delivery
-    cfg.projects["demo"].scm = "gitlab"
+    cfg.projects["demo"].scm = provider
     workspace, runner = tmp_path / "reset-work", tmp_path / "reset-runner"
     expected = repository(workspace, "approved base")
     runner_sha = repository(runner, "runner base")

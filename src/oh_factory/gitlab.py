@@ -12,7 +12,7 @@ from urllib.parse import quote, urlsplit
 
 from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
-from .environment import gitlab_environment
+from .environment import git_environment
 from .config import validate_gitlab_api_url
 from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
@@ -34,12 +34,13 @@ class GitLab(GitRemote):
         if not self.token:
             raise StageBlocked(f"set {token_env} to a GitLab token with api scope and Developer access",
                                "SCMAuthRequired")
-        self.agent_env = dict(agent_env) if agent_env is not None else {
-            k: v for k, v in self.env.items()
-            if k not in (token_env, "GITLAB_TOKEN", "GL_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")
-            and v != self.token and not k.startswith("GIT_CONFIG_")
+        self.agent_env = {
+            k: v for k, v in (self.env if agent_env is None else agent_env).items()
+            if k not in (token_env, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                         "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN")
+            and v != self.token
         }
-        self.agent_env = gitlab_environment(self.agent_env)
+        self.agent_env = git_environment(self.agent_env)
         self.transport = Transport(self.api_url, self.token)
         self._project_data = None
 

@@ -14,7 +14,7 @@ from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
-from .environment import agent_environment, check_environment, gitlab_environment
+from .environment import agent_environment, check_environment, git_environment
 from .redaction import is_secret_key, outbound_redactor
 from .fallback import ProviderFailure, FALLBACK_CODES, PROVIDER_REASONS, conflicts, safe_failure
 
@@ -77,12 +77,10 @@ class Coordinator:
         self.scms = {} if scms is None else dict(scms)
 
     def project_environment(self, project_name):
-        return (gitlab_environment(self.agent_env)
-                if self.config.projects[project_name].scm == "gitlab" else self.agent_env)
+        return git_environment(self.agent_env)
 
     def check_environment(self, project_name):
-        return (gitlab_environment(self.check_env)
-                if self.config.projects[project_name].scm == "gitlab" else self.check_env)
+        return git_environment(self.check_env)
 
     def scm(self, project_name):
         from .scm import GitHub

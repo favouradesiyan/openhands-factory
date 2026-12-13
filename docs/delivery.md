@@ -184,7 +184,14 @@ is `factory/issue-N`. The publisher first finds any existing PR and remote head.
 It adopts only an open draft matching the repository, source issue, base and head
 branch, refuses unexpected remote commits, and uses an explicit remote SHA lease
 when pushing. Credentials are used only from a temporary trusted Git repository,
-not the agent-controlled Git config. The draft links the issue and includes the
+not the agent-controlled Git config. Both providers strip inherited `GIT_*` and
+askpass overrides before checkout, agent/check execution and trusted bundle staging,
+and ignore global/system Git configuration. Authenticated Git uses a transient
+host-scoped header, HTTPS only and no redirects; publisher-token variables are
+absent from that subprocess. Repository selection therefore follows the task
+workspace even if the launching shell sets `GIT_DIR` or `GIT_WORK_TREE`. Global
+Git settings are not imported; see [environment compatibility](security.md#credentials-and-environment).
+The draft links the issue and includes the
 spec, exact reviewed SHA and evidence. A restart after pushing or creating the
 draft reconciles against that same branch and issue marker before updating it.
 Maintainers control readiness and merging; a PR marked ready for review blocks
