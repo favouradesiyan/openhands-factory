@@ -1,5 +1,6 @@
 """Durable same-branch feedback coordination with local Git and fake SCM/executors."""
 
+from conftest import reconcile_delivery
 from dataclasses import replace
 from pathlib import Path
 
@@ -240,8 +241,8 @@ def test_restart_reuses_receipts_budget_roles_and_publication_intent(delivery, m
         if boundary in ("verifier", "implementer", "reviewer"):
             role = "implementer" if boundary == "implementer" else "diff_reviewer"
             original = store.complete
-            def complete(job, stage, output, evidence):
-                result = original(job, stage, output, evidence)
+            def complete(job, stage, output, evidence, **kwargs):
+                result = original(job, stage, output, evidence, **kwargs)
                 if stage == role and ((":feedback:" in job) == (boundary == "verifier")):
                     crash()
                 return result
@@ -390,10 +391,11 @@ def test_interrupted_implementation_retries_with_one_repair_budget_entry(deliver
         submit(delivery)
     assert len(store.delivery("demo:issue-3")["repairs"]) == 1
     delivery = restart(delivery)
+    reconcile_delivery(delivery)
     repair(delivery)
     result = submit(delivery)
     assert result["status"] == "published" and len(result["repairs"]) == 1
-    assert delivery[1].attempt_log("demo:issue-3", "implementer")[-2]["outcome"] == "interrupted"
+    assert "reconciled" in [r["outcome"] for r in delivery[1].attempt_log("demo:issue-3", "implementer")[:-1]]
     assert scm.pushes == 2
 
 
@@ -403,8 +405,8 @@ def test_new_head_after_crashed_repair_review_cannot_reuse_approval(delivery, mo
     scm.findings = [finding(delivery)]
     repair(delivery)
     complete = store.complete
-    def crash(job, stage, output, evidence):
-        result = complete(job, stage, output, evidence)
+    def crash(job, stage, output, evidence, **kwargs):
+        result = complete(job, stage, output, evidence, **kwargs)
         if job == old["job_id"] and stage == "diff_reviewer":
             raise KeyboardInterrupt
         return result
@@ -506,8 +508,8 @@ def test_parent_admitted_repair_restarts_with_discarded_review_only(
                              " AND stage='diff_reviewer'", (old_status, job))
         if not after_binding:
             raise RuntimeError("parent runner stopped after admission")
-    def parent_binding(bound_job, stage, sha):
-        bind(bound_job, stage, sha)
+    def parent_binding(bound_job, stage, sha, **kwargs):
+        bind(bound_job, stage, sha, **kwargs)
         if after_binding and bound_job == job and stage == "diff_reviewer":
             raise RuntimeError("parent runner stopped after binding replacement SHA")
     with monkeypatch.context() as m:

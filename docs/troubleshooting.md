@@ -96,7 +96,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `InitialRepairBudgetExhausted` | Five shared initial reservations are consumed. Diagnose recurring defects/scope or orchestration; do not increase beyond the three-plus-two cap or reset state. |
 | `RepairBudgetExhausted` | Persisted published-draft repair budget is consumed. Review the confirmed finding and explicitly plan recovery; config changes do not replenish it. |
 | `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
-| `InitialRepairHistoryTooLarge` | Complete feedback cannot fit the bounded prompt. Narrow the task or explicitly reconcile the history; do not silently omit earlier findings. |
+| `InitialRepairHistoryTooLarge` | Complete feedback cannot fit the bounded prompt, including preserved recovery findings and continuation instructions. Narrow the task or explicitly reconcile the history; do not silently omit earlier findings. |
 | `InitialRepairNoProgress` | Repair would repeat unchanged failed work. Diagnose why feedback was not applied before retrying. |
 | `WorkspaceDrainRequired` | A prior writer/check may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
@@ -196,6 +196,34 @@ log; classify it as availability, task failure or uncertain writer ownership bef
 retrying. Unknown errors must not be converted into an approval or unbounded retry.
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
+
+For `WorkspaceDrainRequired` on interrupted stages/checks, confirm the coordinator and all
+executor children exited, retain their logs/findings, generate a `reconcile-interrupted --plan`
+manifest, add explicit worker-drain evidence and the findings choice for every stage, apply
+with `--manifest`, then submit the same job without editing its checkout. See
+[usage](usage.md). Reviewer/enrolled checkout changes must first be reconciled manually;
+partial writer files and unknown author evidence are retained. Fingerprint mismatch after a
+receipt requires restoring that fingerprint; the original drain receipt remains usable.
+`HeadMismatch` during reconciliation means the saved workspace or branch differs; restore
+that owned workspace and branch before obtaining a plan. A check whose checkout moved must
+also retain its saved checked SHA: preserve the moved head, restore the checked SHA, then
+generate and apply a new manifest. Reconciliation refuses the
+moved checkout before changing check state. Inline `findings` or unknown item fields are
+invalid; use `findings_file` or `no_findings: true`. Repeated recoveries carry all findings
+for the same input SHA since the last completed attempt into the next prompt in order; the
+combined findings count toward the complete prompt budget.
+Timed-out checks and pending commit intents are deliberately refused by this command.
+
+`LeaseLost` means an owned mutation's lease expired, moved, or does not govern its target
+(or a mirror token belongs to another feature); stop the former coordinator.
+`LeaseActive` means an unowned write/reconciliation collided with a live owner; wait for the
+owner to exit and retain affirmative worker-drain evidence before recovery.
+`ConfigError` from reconciliation means the manifest, findings choice, or recorded identities
+changed; generate a fresh plan after inspecting state. `InitialRepairHistoryTooLarge` also
+covers oversized recovery findings or redaction-budget exhaustion: keep the original log and
+provide a smaller findings file. An omission refuses reconciliation without settling the attempt.
+Dashboard `stale` with `lease_missing` is evidence of missing ownership, never worker exit.
+
 
 GitHub JSON transport verification is credential-free; live GitHub acceptance is a later
 maintainer step.

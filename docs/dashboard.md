@@ -192,3 +192,10 @@ Server conversation. No new dependency, agent runtime, event-file parser,
 conversation control, scheduling service, or Canvas transport is introduced. A
 later Canvas App can consume the same JSON through an authenticated deployment
 bridge without replacing the coordinator or reimplementing event decoding.
+
+A running delivery, feedback child, or autofix run immediately projects as `stale` when
+its governing lease is absent or expired, with `stale_reason: "lease_missing"` and
+“no live lease; worker exit not proven”. Feedback uses the parent issue's lease even in
+the detail view; autofix uses its scan lease. Inactivity remains `stale_reason: "inactive"`.
+These are read-only projections: the dashboard neither terminates nor resumes workers.
+Delivery detail includes interrupted items and active recovery receipts for operator follow-up.

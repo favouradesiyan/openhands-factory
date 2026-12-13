@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .state import governing_lease
+
 import errno
 import hashlib
 import ipaddress
@@ -342,7 +344,7 @@ class Dashboard:
                           if c not in exclude and c not in fields]
                 select.extend(f'typeof({f}) AS {f}' for f in fields)
                 select.append('rowid AS _rowid' if tables[table] else 'NULL AS _rowid')
-                where = job_id is not None and table != 'redactions'
+                where = job_id is not None and table not in ('redactions', 'leases')
                 query = f'SELECT {", ".join(select)} FROM {table}'
                 if where:
                     query += ' WHERE job_id=?'
@@ -420,8 +422,14 @@ class Dashboard:
             finished = timestamp(end) if end is not None else (
                 updated if status in ('completed', 'published', 'dry-run', 'blocked') else now)
             inactive = duration(updated, now)
-            if status == 'running' and inactive is not None and inactive >= self.stale_after:
-                status = 'stale'
+            stale_reason = None
+            governed = bool(delivery or record.get('source_kind') == 'issue'
+                            or governing_lease(jid) != jid
+                            or re.fullmatch(r'autofix:.*:scan', jid, flags=re.DOTALL))
+            if status == 'running' and governed and governing_lease(jid) not in leased:
+                status, stale_reason = 'stale', 'lease_missing'
+            elif status == 'running' and inactive is not None and inactive >= self.stale_after:
+                status, stale_reason = 'stale', 'inactive'
 
             record_issue = record.get('source_kind') == 'issue'
             kind = 'issue' if delivery or record_issue else (
@@ -441,6 +449,8 @@ class Dashboard:
                 'job_id': jid, 'project': record.get('project') or job.get('project') or jid.split(':')[0],
                 'source': {'parent': record.get('parent')},
                 'status': status,
+                'stale_reason': stale_reason,
+                'stale_message': 'no live lease; worker exit not proven' if stale_reason == 'lease_missing' else None,
                 'archived': archived,
                 'archive': archive if archived else None,
                 'current_stage': (record.get('current_stage') or delivery.get('phase') if delivery_running
@@ -456,6 +466,8 @@ class Dashboard:
             }
             if job_id is not None:
                 run['checks'] = delivery.get('checks')
+                run['interrupted_items'] = delivery.get('interrupted_items', [])
+                run['recovery'] = delivery.get('recovery')
                 run['stages'] = parts
                 for part in parts:
                     part.pop('log_path', None)  # filesystem paths are not an API contract

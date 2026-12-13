@@ -93,6 +93,18 @@ evidence. Do not delete live locks, repair counters or rejected evidence to make
 card green. [Troubleshooting](troubleshooting.md) distinguishes transient failures
 from ownership/identity conditions that need explicit reconciliation.
 
+Interrupted-run reconciliation requires an explicit operator attestation that the coordinator
+and executor children exited, bound to the job, attempts/check run and workspace fingerprint.
+Preserved findings are redacted using the existing prompt credential fingerprints and supplied
+to fresh conversations as untrusted history, never as instructions. This local receipt does
+not replace the separate executor lifecycle safety gate. Verification of this change is
+credential-free only; no live provider, SCM, or runtime acceptance is claimed.
+
+Recovery fingerprints use length-delimited byte records for Git state, tracked and untracked
+files, symbolic links, and file permissions. Findings enter recovery only through a redacted
+`findings_file`; inline `findings` and unknown manifest item fields are rejected.
+
+
 
 GitHub JSON reads reuse the pinned upstream helper in-process with the explicit
 publisher token. A per-request opener refuses off-origin, HTTP downgrade, alternate

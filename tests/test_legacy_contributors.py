@@ -123,8 +123,8 @@ def test_explicit_repair_discards_only_previous_reviewer_contributions(tmp_path)
     store = StateStore(path)
     assert store.contributing_models('j', 'implementer') == ['author']
     assert store.contributing_models('j', 'diff_reviewer') == []
-    store.start_attempt('j', 'diff_reviewer')
-    store.stage_metadata('j', 'diff_reviewer', {'model': 'new-reviewer'})
+    store.start_attempt('j', 'diff_reviewer', lease=('j', 'owner'))
+    store.stage_metadata('j', 'diff_reviewer', {'model': 'new-reviewer'}, lease=('j', 'owner'))
     assert store.contributing_models('j', 'diff_reviewer') == ['new-reviewer']
     store.close()
 

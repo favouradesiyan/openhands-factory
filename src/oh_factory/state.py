@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -14,6 +15,32 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .fallback import PROVIDER_REASONS
+
+
+def governing_lease(target):
+    """Map delivery children and scan stages to their coordinator's lease."""
+    if isinstance(target, tuple):
+        return f"feature:{target[1]}:scheduler"
+    scan = re.fullmatch(r"autofix:(.*):[0-9a-f]{32}:(?:hunter|[0-9a-f]{64}:verifier(?::hunter)?)",
+                        target, flags=re.DOTALL)
+    if scan:
+        return f"autofix:{scan[1]}:scan"
+    if target.startswith("autofix:") and target.endswith(":scan"):
+        return target
+    return _feedback_parent(target) or target
+
+
+def _feedback_parent(job_id):
+    match = re.fullmatch(r"(.*:issue-[0-9]+):feedback:[0-9a-f]{64}", job_id, flags=re.DOTALL)
+    return match[1] if match else None
+
+
+def _reservation(lease):
+    if lease is None:
+        from .errors import StageBlocked
+        raise StageBlocked("task lease ownership required", "LeaseLost")
+    return (lease.job_id, lease.owner) if hasattr(lease, "owner") else lease
+
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stage_baselines (
@@ -202,7 +229,7 @@ class StateStore:
     def trip_circuit(self, job_id, stage, profile, code, until, *, lease=None):
         """Record availability without authorizing handoff of an uncertain writer."""
         with self.db:
-            self._owned(lease)
+            self._owned(lease, job_id)
             expiry = self._upsert_circuit(profile, code, until)
             self._log_attempt(job_id, stage, "circuit", f"{profile}: {code} until {expiry}")
             self._stage_event(job_id, stage, "circuit")
@@ -210,7 +237,7 @@ class StateStore:
     def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None):
         """Atomically persist a provider failure and its circuit before selecting another."""
         with self.db:
-            self._owned(lease)
+            self._owned(lease, job_id)
             if until is not None:
                 self._upsert_circuit(profile, code if code is not None else reason, until)
             self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
@@ -218,8 +245,9 @@ class StateStore:
             self._log_attempt(job_id, stage, "fallback", f"{profile}: {reason}")
             self._stage_event(job_id, stage, "fallback")
 
-    def stage_metadata(self, job_id, stage, metadata):
+    def stage_metadata(self, job_id, stage, metadata, *, lease=None):
         with self.db:
+            self._owned(lease, job_id)
             row = self.db.execute("SELECT models FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
             models = json.loads(row[0] or "[]")
@@ -250,13 +278,7 @@ class StateStore:
 
     def _reconcile_model_identity(self, job_id, *, lease=None):
         with self.db:
-            self._owned(lease)
-            if lease is None:
-                self.db.execute("BEGIN IMMEDIATE")
-                if self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?",
-                                   (job_id, time.time())).fetchone():
-                    from .errors import StageBlocked
-                    raise StageBlocked("task lease ownership required for identity reconciliation", "LeaseLost")
+            self._owned(lease, job_id, unowned_code="LeaseLost")
             self.db.execute(
                 "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
                 " SELECT job_id,project,created_at,created_at FROM jobs WHERE job_id=?", (job_id,))
@@ -358,10 +380,10 @@ class StateStore:
 
     def log_attempt(self, job_id, stage, outcome, detail, *, lease=None, clean_retry=None):
         with self.db:
-            self._owned(lease)
+            self._owned(lease, job_id)
             self._log_attempt(job_id, stage, outcome, detail)
             if outcome == "retry":
-                if clean_retry is not None and lease and lease[0] == job_id:
+                if clean_retry is not None and lease and _reservation(lease)[0] == job_id:
                     # Only this dispatch's owner can attest to every attempt since it began.
                     after, attempt = clean_retry
                     data = self.delivery(job_id)
@@ -386,9 +408,10 @@ class StateStore:
                                                if k in credential_vars or is_secret_key(k)}
                                               for env in environments]))
 
-    def begin_run(self, job_id, project, source_kind="brief", source_ref=None, parent=None):
+    def begin_run(self, job_id, project, source_kind="brief", source_ref=None, parent=None, *, lease=None):
         now = time.time()
         with self.db:
+            self._owned(lease, job_id)
             self.db.execute(
                 "INSERT OR IGNORE INTO runs(job_id,project,source_kind,source_ref,parent,"
                 "created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
@@ -402,17 +425,24 @@ class StateStore:
     def finish_run(self, job_id, status, error_code=None, error=None, *, lease=None):
         """Settle a run; ``lease`` is the owning task's (job_id, owner), checked in the same transaction."""
         with self.db:
-            self._owned(lease)
+            self._owned(lease, job_id)
             self._finish_run(job_id, status, error_code, error)
 
-    def _owned(self, lease):
-        if lease is None:
-            return
+    def _owned(self, lease, target, *, begin="IMMEDIATE", unowned_code="LeaseActive"):
+        self.db.execute(f"BEGIN {begin}")
+        self._check_target_owner(lease, target, unowned_code=unowned_code)
+
+    def _check_target_owner(self, lease, target, *, unowned_code="LeaseActive"):
         from .errors import StageBlocked
-        self.db.execute("BEGIN IMMEDIATE")
-        if not self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
-                               (*lease, time.time())).fetchone():
-            raise StageBlocked("task lease ownership lost", "LeaseLost")
+        key = governing_lease(target)
+        if lease is not None:
+            reservation = _reservation(lease)
+            if reservation[0] != key:
+                raise StageBlocked("reservation does not govern this record", "LeaseLost")
+            self._check_owner(reservation)
+        elif self.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?",
+                             (key, time.time())).fetchone():
+            raise StageBlocked("record has a live lease; task lease ownership required", unowned_code)
 
     def _finish_run(self, job_id, status, error_code, error):
         now = time.time()
@@ -426,14 +456,14 @@ class StateStore:
     def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None):
         """Block a stage and its run together, owned by ``lease`` when given."""
         with self.db:
-            self._owned(lease)
+            self._owned(lease, job_id)
             self._block(job_id, stage, code, error, no_retained_work)
             self._finish_run(job_id, "blocked", code, error)
 
     def retire_run(self, job_id, code, error, *, lease):
         """Close an abandoned child run; a completed stage keeps its evidence and result."""
         with self.db:
-            self._owned(lease)
+            self._owned(_reservation(lease), job_id)
             stages = self.db.execute("SELECT stage,status FROM stages WHERE job_id=?", (job_id,)).fetchall()
             for stage, status in stages:
                 if status in ("pending", "running"):
@@ -443,8 +473,9 @@ class StateStore:
                 self._finish_run(job_id, "completed" if done else "blocked",
                                  None if done else code, None if done else error)
 
-    def run_phase(self, job_id, phase):
+    def run_phase(self, job_id, phase, *, lease=None):
         with self.db:
+            self._owned(lease, job_id)
             self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
                             (phase, time.time(), job_id))
 
@@ -462,9 +493,19 @@ class StateStore:
         self.db.close()
 
     def seed_job(self, job_id: str, project: str, task: str, stages: list[dict], *,
-                 source_kind: str = "brief") -> None:
+                 source_kind: str = "brief", lease=None, manual=False) -> None:
         """Idempotently create a job and its stage rows (existing rows untouched)."""
         with self.db:
+            self._owned(lease, job_id)
+            if manual:
+                from .errors import ConfigError
+                run = self.db.execute("SELECT source_kind FROM runs WHERE job_id=?", (job_id,)).fetchone()
+                scheduled = any(f"{t.get('project')}:issue-{t.get('issue')}" == job_id
+                                for f in self.features() for t in f.get("tasks", {}).values())
+                if (governing_lease(job_id) != job_id or job_id.startswith("autofix:")
+                        or self.delivery(job_id) or scheduled
+                        or run and run[0] not in {"manual", "brief"}):
+                    raise ConfigError("job is owned by delivery/feedback/autofix; use submit or reconcile-interrupted")
             self.db.execute(
                 "INSERT OR IGNORE INTO runs(job_id,project,source_kind,created_at,updated_at)"
                 " VALUES (?,?,?,?,?)",
@@ -503,30 +544,25 @@ class StateStore:
         ).fetchall()
         return [StageRow(**{k: r[k] for k in StageRow.__dataclass_fields__}) for r in rows]
 
-    def reassign(self, job_id: str, stage: str, profile: str, model: str | None, *, requested=None) -> None:
+    def reassign(self, job_id, stage, profile, model, *, requested=None, lease=None):
         """Record role changes without replacing the last attempt's identity."""
-        row = self.db.execute(
-            "SELECT profile, model, configured_profile, configured_model, status FROM stages WHERE job_id=? AND stage=?",
-            (job_id, stage),
-        ).fetchone()
-        if row["status"] == "completed":
-            return
-        changed = row["profile"] != profile or (requested is not None and
-            (row["configured_profile"], row["configured_model"]) != requested)
-        if requested is not None:
-            with self.db:
+        with self.db:
+            self._owned(lease, job_id)
+            row = self.db.execute("SELECT * FROM stages WHERE job_id=? AND stage=?", (job_id, stage)).fetchone()
+            if row["status"] == "completed":
+                return
+            changed = row["profile"] != profile or (requested is not None and
+                (row["configured_profile"], row["configured_model"]) != requested)
+            if requested is not None:
                 self.db.execute("UPDATE stages SET configured_profile=?, configured_model=? WHERE job_id=? AND stage=?",
                                 (*requested, job_id, stage))
-        if not changed:
-            return
-        with self.db:
-            self._log_attempt(
-                job_id, stage, "reassigned",
-                f"{row['profile']}/{row['model']} -> {profile}/{model}",
-            )
+            if changed:
+                self._log_attempt(job_id, stage, "reassigned",
+                                  f"{row['profile']}/{row['model']} -> {profile}/{model}")
 
-    def start_attempt(self, job_id: str, stage: str, *, profile=None) -> int:
+    def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None) -> int:
         with self.db:
+            self._owned(lease, job_id)
             self.db.execute(
                 "UPDATE stages SET status='running', profile=coalesce(?,profile), attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
@@ -543,7 +579,7 @@ class StateStore:
             "SELECT attempts FROM stages WHERE job_id=? AND stage=?", (job_id, stage)
         ).fetchone()[0]
 
-    def record_conversation(self, job_id: str, stage: str, conversation_id: str) -> None:
+    def record_conversation(self, job_id: str, stage: str, conversation_id: str, *, lease=None) -> None:
         log_path = None
         if self.path != ":memory:":
             try:
@@ -552,6 +588,7 @@ class StateStore:
             except ValueError:
                 pass
         with self.db:
+            self._owned(lease, job_id)
             self.db.execute("UPDATE stages SET log_path=? WHERE job_id=? AND stage=?",
                             (log_path, job_id, stage))
             self.db.execute(
@@ -564,13 +601,15 @@ class StateStore:
             "SELECT attempts FROM stages WHERE job_id=? AND stage=?", (job_id, stage)
         ).fetchone()[0]
 
-    def mark_interrupted(self, job_id: str, stage: str) -> None:
+    def mark_interrupted(self, job_id: str, stage: str, *, lease=None) -> None:
         with self.db:
+            self._owned(lease, job_id)
             self._log_attempt(job_id, stage, "interrupted", "coordinator restarted mid-turn")
 
-    def complete(self, job_id: str, stage: str, output: str, evidence: dict) -> str:
-        evidence_id = f"{job_id}:{stage}:{self.attempt_number(job_id, stage)}"
+    def complete(self, job_id: str, stage: str, output: str, evidence: dict, *, lease=None) -> str:
         with self.db:
+            self._owned(lease, job_id)
+            evidence_id = f"{job_id}:{stage}:{self.attempt_number(job_id, stage)}"
             self.db.execute(
                 "UPDATE stages SET status='completed', output=?, evidence_id=?,"
                 " finished_at=?, updated_at=? WHERE job_id=? AND stage=?",
@@ -580,8 +619,9 @@ class StateStore:
             self._stage_event(job_id, stage, "finished")
         return evidence_id
 
-    def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False) -> None:
+    def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False, lease=None) -> None:
         with self.db:
+            self._owned(lease, job_id)
             self._block(job_id, stage, code, error, no_retained_work)
 
     def _block(self, job_id, stage, code, error, no_retained_work):
@@ -621,6 +661,94 @@ class StateStore:
             (job_id, stage),
         ).fetchall()
 
+    def interrupted_items(self, job_id):
+        rows = self.db.execute("SELECT * FROM stages WHERE status='running' ORDER BY job_id,seq").fetchall()
+        items = [{k: row[k] for k in ("job_id", "stage", "conversation_id", "input_sha", "log_path")}
+                 | {"attempt": row["attempts"]} for row in rows
+                 if row["job_id"] == job_id or _feedback_parent(row["job_id"]) == job_id]
+        checks = (self.delivery(job_id) or {}).get("checks", {})
+        if checks.get("status") == "running":
+            items.append({"checks": True, **{k: checks.get(k) for k in ("run_id", "sha", "commands")}})
+        return items
+
+    def recovery_pending(self, job_id, data):
+        pending = []
+        for item in data.get("recovery", {}).get("items", []):
+            if item.get("checks"):
+                advanced = data.get("checks", {}).get("run_id") != item.get("run_id")
+            else:
+                row = next((r for r in self.stages(item["job_id"]) if r.stage == item["stage"]), None)
+                advanced = row is not None and (row.attempts > item["attempt"] or row.status == "completed")
+                if _feedback_parent(item["job_id"]) == job_id:
+                    key = item["job_id"][len(job_id + ":feedback:"):]
+                    receipt = data.get("feedback_receipts", {}).get(key, {})
+                    run = self.db.execute("SELECT error_code FROM runs WHERE job_id=?", (item["job_id"],)).fetchone()
+                    advanced |= bool(receipt.get("status") == "obsolete" and run and run[0] == "ObsoleteFinding")
+            if not advanced:
+                pending.append(item)
+        return pending
+
+    def reconcile_interrupted(self, job_id, manifest, inspection):
+        """Settle exactly the operator-attested attempts without resetting their history."""
+        from .errors import ConfigError, StageBlocked
+        with self.db:
+            self._owned(None, job_id)
+            if not re.fullmatch(r".*:issue-[0-9]+", job_id, flags=re.DOTALL):
+                raise ConfigError("reconciliation requires a delivery job")
+            actual = self.interrupted_items(job_id)
+            supplied = [{k: v for k, v in item.items() if k not in ("findings", "no_findings")}
+                        for item in manifest["items"]]
+            if not actual or supplied != actual:
+                raise ConfigError("interrupted manifest changed; obtain a new plan")
+            for item in actual:
+                target = job_id if item.get("checks") else item["job_id"]
+                if (governing_lease(target) != job_id
+                        or target != job_id and _feedback_parent(target) != job_id):
+                    raise StageBlocked("interrupted item is not governed by this delivery", "LeaseLost")
+                self._check_target_owner(None, target)
+            data = self.delivery(job_id)
+            policy = data.get("initial_repair") if not data.get("draft_url") else None
+            if policy and len(actual) != 1:
+                raise ConfigError("enrolled recovery requires exactly one interrupted item")
+            at = time.time()
+            receipt = {**inspection, "at": at, "worker_drain": manifest["worker_drain"],
+                       "reason": manifest["reason"], "items": actual}
+            # The complete prior checkpoint stays in history when another interruption occurs.
+            if data.get("recovery"):
+                data.setdefault("recoveries", []).append(data.pop("recovery"))
+            for item in manifest["items"]:
+                if item.get("checks"):
+                    data["checks"].update(status="interrupted", reconciled=receipt)
+                    continue
+                jid, stage = item["job_id"], item["stage"]
+                row = dict(self.db.execute("SELECT * FROM stages WHERE job_id=? AND stage=?", (jid, stage)).fetchone())
+                detail = {**receipt, "snapshot": row,
+                          "attempt_history": {"job_id": jid, "stage": stage, "through_attempt": row["attempts"]},
+                          "findings": item.get("findings"), "no_findings": item.get("no_findings", False)}
+                self._log_attempt(jid, stage, "reconciled", json.dumps(detail))
+                reviewer = row["role"] in ("plan_reviewer", "diff_reviewer", "verifier")
+                self._block(jid, stage, "WorkspaceDrainRequired", "interrupted work reconciled by operator", reviewer)
+                if reviewer:
+                    # Legacy reviewer aliases prove no identity; the discarded snapshot keeps them.
+                    models = ([m for m in json.loads(row["models"] or "[]") if m is not None]
+                              if row["identity_version"] else [])
+                    self.db.execute("UPDATE stages SET models=?,identity_version=1 WHERE job_id=? AND stage=?",
+                                    (json.dumps(models), jid, stage))
+                if policy:
+                    policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": row["attempts"]}
+                    if policy.get("dispatch", {}).get("stage") == stage:
+                        policy.pop("dispatch")
+            for child in {item["job_id"] for item in actual if not item.get("checks") and item["job_id"] != job_id}:
+                self._finish_run(child, "blocked", "WorkspaceDrainRequired", "interrupted work reconciled by operator")
+            if policy:
+                policy["drain_required"] = False
+            data.pop("interrupted_items", None)
+            data.update(status="blocked", error_code=None, error="interrupted work reconciled; resubmit to resume",
+                        recovery=receipt)
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            self._finish_run(job_id, "blocked", None, data["error"])
+            return data
+
     def delivery(self, job_id: str) -> dict | None:
         row = self.db.execute("SELECT data FROM deliveries WHERE job_id=?", (job_id,)).fetchone()
         return json.loads(row[0]) if row else None
@@ -630,8 +758,8 @@ class StateStore:
         data.setdefault("created_at", now)
         data["updated_at"] = now
         with self.db:
-            if data.get("issue_identity") or owner is not None or restart_owner is not None:
-                self.db.execute("BEGIN IMMEDIATE")
+            reservation = (job_id, owner or restart_owner) if owner or restart_owner else None
+            self._owned(reservation, job_id)
             if issue_identity := data.get("issue_identity"):
                 from .errors import StageBlocked
                 finding = self.finding_for_issue(issue_identity)
@@ -665,8 +793,7 @@ class StateStore:
         """Consume a receipt/budget and invalidate old role inputs in one owned transaction."""
         from .errors import StageBlocked
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self._check_owner((job_id, owner))
+            self._owned((job_id, owner), job_id)
             saved = self.delivery(job_id)
             key = data["repair"]["receipt"]
             if (saved.get("feedback_pending") != key or saved.get("repair")
@@ -699,8 +826,7 @@ class StateStore:
         key = hashlib.sha256(json.dumps([stage, expected], sort_keys=True).encode()).hexdigest()
         with self.db:
             # Reader contention must settle before the lease decision, not at COMMIT.
-            self.db.execute("BEGIN EXCLUSIVE")
-            self._check_owner((job_id, owner))
+            self._owned((job_id, owner), job_id, begin="EXCLUSIVE")
             data = self.delivery(job_id)
             policy = data.get("initial_repair")
             if not policy or policy.get("version") != 2 or data.get("draft_url") or data.get("repair"):
@@ -778,18 +904,19 @@ class StateStore:
             self._check_owner((job_id, owner))
             return data
 
-    def bind_input(self, job_id: str, stage: str, sha: str) -> None:
+    def bind_input(self, job_id: str, stage: str, sha: str, *, lease=None) -> None:
         """Write the immutable review input before invoking the reviewer."""
         with self.db:
+            self._owned(lease, job_id)
             self.db.execute(
                 "UPDATE stages SET input_sha=? WHERE job_id=? AND stage=? AND input_sha IS NULL"
                 " AND status!='completed'",
                 (sha, job_id, stage),
             )
-        row = next(r for r in self.stages(job_id) if r.stage == stage)
-        if row.input_sha != sha:
-            from .errors import StageBlocked
-            raise StageBlocked(f"{stage}: HEAD differs from saved input SHA", "HeadMismatch")
+            row = next(r for r in self.stages(job_id) if r.stage == stage)
+            if row.input_sha != sha:
+                from .errors import StageBlocked
+                raise StageBlocked(f"{stage}: HEAD differs from saved input SHA", "HeadMismatch")
 
     @contextmanager
     def _lease_connection(self):
@@ -856,18 +983,18 @@ class StateStore:
 
     def save_scan(self, project, data, reservation):
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self._check_owner(reservation)
+            self._owned(_reservation(reservation), f"autofix:{project}:scan")
             self.db.execute("INSERT INTO autofix_scans VALUES (?,?) ON CONFLICT(project)"
                             " DO UPDATE SET data=excluded.data", (project, json.dumps(data)))
 
     def save_finding(self, data, reservation, *, observation=False, scan=None):
         from .errors import StageBlocked
         with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            self._check_owner(reservation)
+            self._owned(_reservation(reservation), f"autofix:{data['project']}:scan")
             saved = (self.finding_by_signal(data["project"], data["fingerprint"])
                      if observation else self.finding(data["fingerprint"]))
+            if saved:
+                self._check_target_owner(_reservation(reservation), f"autofix:{saved['project']}:scan")
             if saved and observation:
                 # Replayed signals cannot reset verification, approval or delivery.
                 signal = data.get("signal", data["fingerprint"])
@@ -983,18 +1110,36 @@ class StateStore:
     def save_feature(self, feature_id, data, *, lease=None, mirror=None):
         identities = [t["identity"] for t in data.get("tasks", {}).values() if t.get("identity")]
         with self.write_guards([feature_id], identities), self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            if lease and not self.db.execute(
-                "SELECT 1 FROM leases WHERE job_id=? AND owner=? AND expires>?",
-                (lease.job_id, lease.owner, time.time()),
-            ).fetchone():
-                from .errors import StageBlocked
-                raise StageBlocked("task lease ownership lost", "LeaseLost")
-            self._save_feature(feature_id, data)
+            self._owned(lease, ("feature", feature_id))
+            self._save_feature(feature_id, data, lease=lease)
             if mirror:
-                self.finish_mirror(*mirror)
+                self._finish_mirror(*mirror, feature_id=feature_id)
 
-    def _save_feature(self, feature_id, data):
+    def block_feature_if_current(self, feature_id, expected, code, error):
+        with self.write_guards([feature_id]), self.db:
+            self._owned(None, ("feature", feature_id))
+            current = self.feature(feature_id)
+            if current == expected:
+                current.update(status="blocked", error_code=code, error=error)
+                self._save_feature(feature_id, current)
+            return current
+
+    def capture_baseline(self, job_id, stage, sha, *, lease=None):
+        with self.db:
+            self._owned(lease, job_id)
+            current = next(r for r in self.stages(job_id) if r.stage == stage)
+            models = current.models or ("[null]" if current.attempts else "[]")
+            self.db.execute("INSERT INTO stage_baselines (job_id,stage,sha,models,captured_attempt) VALUES (?,?,?,?,?)",
+                            (job_id, stage, sha, models, current.attempts))
+
+    def restore_baseline_models(self, job_id, stage, models, *, lease=None):
+        with self.db:
+            self._owned(lease, job_id)
+            self.db.execute("UPDATE stages SET models=?,model=NULL,model_identity_source=NULL WHERE job_id=? AND stage=?",
+                            (models, job_id, stage))
+
+    def _save_feature(self, feature_id, data, *, lease=None):
+        self._check_target_owner(lease, ("feature", feature_id))
         from .errors import StageBlocked
         from .feature import FeatureSpec
         row = self.db.execute("SELECT data FROM features WHERE feature_id=?", (feature_id,)).fetchone()
@@ -1072,17 +1217,27 @@ class StateStore:
             (feature_id, slot),
         ).fetchone()
 
-    def start_mirror(self, feature_id, slot, target):
+    def start_mirror(self, feature_id, slot, target, *, lease=None):
         token = uuid.uuid4().hex
         with self.db:
+            self._owned(lease, ("feature", feature_id))
             self.db.execute("INSERT INTO mirror_attempts VALUES (?,?,?,?,'pending',NULL)",
                             (token, feature_id, slot, target))
         return token
 
-    def finish_mirror(self, token, status, evidence=None):
+    def settle_mirror(self, feature_id, token, status, evidence=None, *, lease=None):
+        with self.db:
+            self._owned(lease, ("feature", feature_id))
+            self._finish_mirror(token, status, evidence, feature_id=feature_id)
+
+    def _finish_mirror(self, token, status, evidence=None, *, feature_id):
+        from .errors import StageBlocked
+        row = self.db.execute("SELECT feature_id FROM mirror_attempts WHERE token=?", (token,)).fetchone()
+        if row and row[0] != feature_id:
+            raise StageBlocked("mirror attempt belongs to another feature", "LeaseLost")
         self.db.execute(
-            "UPDATE mirror_attempts SET status=?, evidence=? WHERE token=? AND status='pending'",
-            (status, evidence, token),
+            "UPDATE mirror_attempts SET status=?, evidence=? WHERE token=? AND feature_id=? AND status='pending'",
+            (status, evidence, token, feature_id),
         )
 
     def feature_member(self, identity):

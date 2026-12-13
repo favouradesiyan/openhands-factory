@@ -147,13 +147,15 @@ def test_terminal_safe_failure(tmp_path, unknown):
 @pytest.mark.parametrize("drain", [False, True])
 @pytest.mark.parametrize("lost", [False, True])
 def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, lost):
+    job = "autofix:demo:" + "a" * 32 + ":hunter"
+    key = "autofix:demo:scan"
     cfg = config(tmp_path)
     store = StateStore(cfg.state_db)
-    store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
+    store.seed_job(job, "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
     if drain:
-        store.save_delivery("j", {"initial_repair": {"receipts": [], "dispatch": {"stage": "implement"}}})
-    assert store.claim("scan", "owner", 60)
-    lease = SimpleNamespace(job_id="scan", owner="owner", check=lambda: None)
+        store.save_delivery(job, {"initial_repair": {"receipts": [], "dispatch": {"stage": "implement"}}})
+    assert store.claim(key, "owner", 60)
+    lease = SimpleNamespace(job_id=key, owner="owner", check=lambda: None)
     built = []
     runner = scripted(cfg, store, built, [ProviderFailure("PRIVATE", "UsageLimit")])
     method = "trip_circuit" if drain else "fallback"
@@ -162,7 +164,7 @@ def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, l
         return [list(map(tuple, store.db.execute("SELECT * FROM " + table)))
                 for table in ("attempts", "stage_events", "stages", "profile_circuits")]
     def race(*args, **kwargs):
-        assert kwargs["lease"] == ("scan", "owner")
+        assert kwargs["lease"] == (key, "owner")
         if lost:
             with store.db:
                 store.db.execute("UPDATE leases SET owner='replacement'")
@@ -181,9 +183,9 @@ def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, l
             log(job, stage, outcome, detail)
         monkeypatch.setattr(store, "_log_attempt", fail)
     with pytest.raises(StageBlocked if lost or drain else OSError) as error:
-        runner.execute_stage("demo", "j", "implement", "task", tmp_path, lease=lease)
+        runner.execute_stage("demo", job, "implement", "task", tmp_path, lease=lease)
     if lost:
-        assert error.value.code == "LeaseLost" and store.stages("j")[0].status == "running"
+        assert error.value.code == "LeaseLost" and store.stages(job)[0].status == "running"
     elif drain:
         assert error.value.code == "WorkspaceDrainRequired" and isinstance(error.value.__cause__, OSError)
     assert not store.circuits() and built == ["primary"]

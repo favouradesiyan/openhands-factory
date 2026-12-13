@@ -295,23 +295,21 @@ class FeatureFactory:
         attempt_token = attempt["token"] if attempt else None
         if not found:
             if confirmed:
-                with self.store.db:
-                    self.store.finish_mirror(attempt_token, "confirmed-unsent", confirmed[1])
+                self.store.settle_mirror(fid, attempt_token, "confirmed-unsent", confirmed[1], lease=lease)
                 return
             if attempt:
                 raise StageBlocked("mirror create is uncertain; reconcile its exact marker or token",
                                    "MirrorCreateUncertain")
             # GitLab creation keeps the existing delivery contract pending #27.
             if p.scm == "github":
-                attempt_token = self.store.start_mirror(fid, slot, attempt_target)
+                attempt_token = self.store.start_mirror(fid, slot, attempt_target, lease=lease)
             if lease:
                 lease.check()
             try:
                 found = scm.create_issue(title, expected_body)
             except StageBlocked as exc:
                 if attempt_token and exc.code == "MirrorCreateRejected":
-                    with self.store.db:
-                        self.store.finish_mirror(attempt_token, "rejected", "HTTP 422")
+                    self.store.settle_mirror(fid, attempt_token, "rejected", "HTTP 422", lease=lease)
                 elif attempt_token and exc.code != "MirrorCreateUncertain":
                     raise StageBlocked("GitHub mirror create outcome is uncertain",
                                        "MirrorCreateUncertain") from None
@@ -429,9 +427,12 @@ class FeatureFactory:
         try:
             p = self._project(data["spec"]["project"])
         except StageBlocked as exc:
-            data.update(status="blocked", error_code=exc.code, error=str(exc))
-            self.store.save_feature(feature_id, data)
-            return data
+            try:
+                return self.store.block_feature_if_current(feature_id, data, exc.code, str(exc))
+            except StageBlocked as blocked:
+                if blocked.code != "LeaseActive":
+                    raise
+                return self.store.feature(feature_id)
         owner, lease_id = uuid.uuid4().hex, f"feature:{feature_id}:scheduler"
         if not self.store.claim(lease_id, owner, p.lease_seconds):
             return data
@@ -460,7 +461,8 @@ class FeatureFactory:
                         continue
                     saved = self.store.delivery(f"{task['project']}:issue-{task['issue']}")
                     if saved and ((saved["status"] == "blocked"
-                                   and saved.get("error_code") != "MRNotReady") or
+                                   and saved.get("error_code") != "MRNotReady"
+                                   and not (saved.get("recovery") and saved.get("error_code") is None)) or
                                   (saved["status"] == "dry-run" and
                                    self._project(task["project"]).publication == "dry-run")):
                         task.update(status=saved["status"], error=saved.get("error"),
@@ -478,7 +480,7 @@ class FeatureFactory:
                     ready.append((key, task))
                 lease.check()
                 data.update(status="running" if ready else "waiting", error=None, error_code=None)
-                self.store.save_feature(feature_id, data)
+                self.store.save_feature(feature_id, data, lease=lease)
                 if ready:
                     if self.store.path == ":memory:":
                         raise StageBlocked("parallel features require a persistent state_db", "PersistentStateRequired")

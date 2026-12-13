@@ -500,10 +500,10 @@ def test_unfinished_dispatch_checks_all_role_attempts(initial, monkeypatch, role
     def historical_dispatch(project, job, stage, *args, **kwargs):
         if stage == role:
             # Reproduce a prior runner crashing after an uncertain turn and a no-turn fallback.
-            store.start_attempt(job, stage)
-            store.stage_metadata(job, stage, {'model': 'uncertain-writer'})
-            store.start_attempt(job, stage)
-            store.stage_metadata(job, stage, {'model': None, 'models': [], 'contributed': False})
+            store.start_attempt(job, stage, lease=kwargs["lease"])
+            store.stage_metadata(job, stage, {'model': 'uncertain-writer'}, lease=kwargs["lease"])
+            store.start_attempt(job, stage, lease=kwargs["lease"])
+            store.stage_metadata(job, stage, {'model': None, 'models': [], 'contributed': False}, lease=kwargs["lease"])
             raise KeyboardInterrupt
         return original(project, job, stage, *args, **kwargs)
     monkeypatch.setattr(coord, 'execute_stage', historical_dispatch)
