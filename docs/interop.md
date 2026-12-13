@@ -87,8 +87,10 @@ coordination and credential boundaries. Existing SDK execution, SCM injection,
 ownership checks, leases and review protocols remain in use.
 
 The pinned dependency-parser adapter uses an injected callback without constructing
-the upstream repository or calling its transport. Skill loading, broader transport
-reuse and commit-status publication remain follow-up work. The durable graph and
+the upstream repository. JSON GET reads reuse the pinned `github_request` and
+`github_paginate` helpers with local redirect and pagination safeguards. Write
+transport, role skills, watchdog lifecycle and revision ownership from #15 remain
+follow-up work; `gh` still handles mutations and raw logs. The durable graph and
 parallel workers are described in [feature coordination](features.md).
 GitLab reuses its pinned upstream transport; see below.
 
@@ -116,3 +118,6 @@ publication remains external; reading CI does not authorize merging.
 Work Item hierarchy is read-only, with namespace/project identities retained;
 child scheduling, dependency resolution and tracker writes are not part of this
 adapter slice. Unsupported instance schema/widgets block explicitly.
+
+JSON transport verification is credential-free; live GitHub acceptance is a later
+maintainer step.

@@ -8,8 +8,8 @@ import subprocess
 from functools import cached_property
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qsl, urlencode, urlsplit, urljoin
+from urllib.request import Request, urlopen, HTTPRedirectHandler, build_opener
 
 
 # The secret name of the GitHub token an OpenHands Cloud or Enterprise user's
@@ -73,6 +73,26 @@ def _load_secret(name: str) -> str:
     return value
 
 
+class RedirectRefused(ValueError):
+    pass
+
+
+class _SameOriginRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(urljoin(req.full_url, newurl))
+        if (target.scheme != "https" or target.hostname != "api.github.com"
+                or target.port not in (None, 443) or target.username is not None
+                or target.password is not None):
+            raise RedirectRefused("GitHub redirect refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _has_next(headers):
+    link = next((v for k, v in headers.items() if k.lower() == "link"), "")
+    return any("next" in match.group(1).lower().split()
+               for match in re.finditer(r';\s*rel\s*=\s*"?([^";,]+)', link, re.IGNORECASE))
+
+
 def github_request(
     token: str,
     method: str,
@@ -92,9 +112,13 @@ def github_request(
     }
     data = json.dumps(body).encode() if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=90) as r:
+    with build_opener(_SameOriginRedirect()).open(req, timeout=90) as r:
         raw = r.read()
-        return (json.loads(raw) if raw.strip() else {}), dict(r.headers)
+        headers = {k: v for k, v in r.headers.items() if k.lower() != "link"}
+        links = [v for k, v in r.headers.items() if k.lower() == "link"]
+        if links:
+            headers["Link"] = ", ".join(links)
+        return (json.loads(raw) if raw.strip() else {}), headers
 
 
 def github_paginate(token: str, path: str, params: dict | None = None) -> list:
@@ -103,11 +127,11 @@ def github_paginate(token: str, path: str, params: dict | None = None) -> list:
     base_params.setdefault("per_page", 100)
     for page in range(1, 101):
         base_params["page"] = page
-        data, _ = github_request(token, "GET", path, params=base_params)
+        data, headers = github_request(token, "GET", path, params=base_params)
         if not isinstance(data, list):
             raise TypeError("Expected a paginated GitHub list")
         results.extend(data)
-        if len(data) < int(base_params["per_page"]):
+        if not _has_next(headers) and len(data) < int(base_params["per_page"]):
             return results
     raise RuntimeError("GitHub pagination exceeded limit")
 

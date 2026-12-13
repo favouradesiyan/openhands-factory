@@ -4,15 +4,25 @@ import json
 
 import pytest
 
+from github_router import GitHubRouter
 from oh_factory.feedback import DIAGNOSTIC_LIMIT, diagnostic_text
+from oh_factory.errors import StageBlocked
 
-from test_scm import github, draft_json as gh_draft
+from test_scm import github, draft_json as base_gh_draft
 from test_gitlab import gitlab, draft_json as gl_draft, PROJECT
 from test_delivery import delivery
 
 
 BOTS = {"qodo[bot]": 42}
 ACTOR = {"login": "qodo[bot]", "id": 42, "type": "Bot"}
+HEAD_SHA = "a" * 40
+OLD_SHA = "b" * 40
+
+
+def gh_draft(**extra):
+    data = base_gh_draft(**extra)
+    data["head"]["sha"] = HEAD_SHA
+    return data
 
 
 @pytest.mark.parametrize("text,token", [
@@ -26,12 +36,12 @@ def test_diagnostic_bounds_and_truncation_survive_redaction(text, token):
 
 
 def check(id=1, **extra):
-    return {"id": id, "head_sha": "reviewed", "name": "tests", "status": "completed",
+    return {"id": id, "head_sha": HEAD_SHA, "name": "tests", "status": "completed",
             "conclusion": "failure", "app": {"id": 15368, "slug": "github-actions"}, **extra}
 
 
 def workflow(id=1, **extra):
-    return {"id": id, "run_number": id, "run_attempt": 1, "head_sha": "reviewed",
+    return {"id": id, "run_number": id, "run_attempt": 1, "head_sha": HEAD_SHA,
             "workflow_id": 123, "event": "pull_request", "head_branch": "factory/issue-3",
             "status": "completed", "conclusion": "failure", "name": "tests",
             "repository": {"full_name": "owner/repo"},
@@ -39,46 +49,49 @@ def workflow(id=1, **extra):
 
 
 def github_records(github, monkeypatch, *, reviews=(), comments=(), checks=(), workflows=(), total=None,
-                   jobs=(), logs=None, annotations=(), sha="reviewed"):
+                   jobs=(), logs=None, annotations=(), sha=HEAD_SHA):
     calls = []
-    def api(path, method="GET", data=None, pages=False, raw=False):
-        assert method == "GET" and data is None
+    router = GitHubRouter(monkeypatch)
+    prefix = f"/repos/{github.repo}"
+    for resource, records in (("reviews", reviews), ("comments", comments)):
+        router.add(f"{prefix}/pulls/7/{resource}", list(records), {"per_page": 100, "page": 1})
+    router.add(f"{prefix}/commits/{sha}/check-runs", {"check_runs": list(checks), "total_count": len(checks)},
+               {"per_page": 100, "page": 1, "filter": "all"})
+    router.add(f"{prefix}/actions/runs", lambda: {"workflow_runs": list(workflows),
+               "total_count": len(workflows) if total is None else total},
+               {"head_sha": sha, "per_page": 100, "page": 1})
+    if total is not None and total > len(workflows):
+        router.add(f"{prefix}/actions/runs", {"workflow_runs": [], "total_count": total},
+                   {"head_sha": sha, "per_page": 100, "page": 2})
+    for run in workflows:
+        for attempt in (1, 2):
+            router.add(f"{prefix}/actions/runs/{run['id']}/attempts/{attempt}/jobs",
+                       {"jobs": list(jobs), "total_count": len(jobs)}, {"per_page": 100, "page": 1})
+    for run in checks:
+        router.add(f"{prefix}/check-runs/{run['id']}/annotations", list(annotations), {"per_page": 100})
+    original = router.request
+    def request(token, method, path, params=None, **kwargs):
+        from urllib.parse import urlencode
+        visible = {k: v for k, v in (params or {}).items() if k != "page" or "/actions/runs" in path and "/jobs" not in path}
+        calls.append(path.lstrip("/") + ("?" + urlencode(visible) if visible else ""))
+        return original(token, method, path, params, **kwargs)
+    monkeypatch.setattr("oh_factory._vendor.github_client.github_request", request)
+    def api(path, method="GET", data=None, raw=False):
+        assert method == "GET" and data is None and raw and path.endswith("/logs")
         calls.append(path)
-        if "/reviews?" in path:
-            assert pages
-            return [list(reviews)]
-        if "/comments?" in path:
-            assert pages
-            return [list(comments)]
-        if "/check-runs?" in path:
-            assert pages
-            return [{"check_runs": list(checks)}]
-        if "/actions/runs?" in path:
-            assert f"head_sha={sha}" in path
-            return {"workflow_runs": list(workflows),
-                    "total_count": len(workflows) if total is None else total}
-        if "/annotations?" in path:
-            assert not pages and not raw and path.endswith("?per_page=100")
-            return list(annotations)
-        if "/attempts/" in path and "/jobs?" in path:
-            assert pages
-            return [{"jobs": list(jobs)}]
-        if path.endswith("/logs"):
-            assert raw and not pages
-            return diagnostic_text((logs or {})[int(path.split("/")[-2])], github.token)
-        pytest.fail(f"Unexpected API read: {path}")
+        return diagnostic_text((logs or {})[int(path.split("/")[-2])], github.token)
     monkeypatch.setattr(github, "_api", api)
     return calls
 
 
 @pytest.mark.parametrize("actor,sha,state,count", [
-    (ACTOR, "reviewed", "CHANGES_REQUESTED", 1),
-    ({**ACTOR, "id": 43}, "reviewed", "CHANGES_REQUESTED", 0),
-    ({**ACTOR, "login": "qodo-lookalike[bot]"}, "reviewed", "CHANGES_REQUESTED", 0),
-    ({**ACTOR, "type": "User"}, "reviewed", "CHANGES_REQUESTED", 0),
-    (ACTOR, "old", "CHANGES_REQUESTED", 0),
-    (ACTOR, "reviewed", "DISMISSED", 0),
-    (ACTOR, "reviewed", "APPROVED", 0),
+    (ACTOR, HEAD_SHA, "CHANGES_REQUESTED", 1),
+    ({**ACTOR, "id": 43}, HEAD_SHA, "CHANGES_REQUESTED", 0),
+    ({**ACTOR, "login": "qodo-lookalike[bot]"}, HEAD_SHA, "CHANGES_REQUESTED", 0),
+    ({**ACTOR, "type": "User"}, HEAD_SHA, "CHANGES_REQUESTED", 0),
+    (ACTOR, OLD_SHA, "CHANGES_REQUESTED", 0),
+    (ACTOR, HEAD_SHA, "DISMISSED", 0),
+    (ACTOR, HEAD_SHA, "APPROVED", 0),
 ])
 def test_github_verifies_bot_metadata_and_native_review_commit(github, monkeypatch, actor, sha, state, count):
     review = {"id": 7, "user": actor, "commit_id": sha, "state": state,
@@ -88,20 +101,20 @@ def test_github_verifies_bot_metadata_and_native_review_commit(github, monkeypat
     assert len(snapshot.findings) == count
     if count:
         f = snapshot.findings[0]
-        assert f.actor_id == 42 and f.bot and f.sha == "reviewed"
+        assert f.actor_id == 42 and f.bot and f.sha == HEAD_SHA
         assert f.trusted(github._draft(gh_draft()), BOTS)
 
 
 def test_new_github_review_supersedes_a_request_for_changes(github, monkeypatch):
-    reviews = [{"id": 7, "user": ACTOR, "commit_id": "reviewed", "state": "CHANGES_REQUESTED", "body": "Fix"},
-               {"id": 8, "user": ACTOR, "commit_id": "reviewed", "state": "APPROVED", "body": "Fixed"}]
+    reviews = [{"id": 7, "user": ACTOR, "commit_id": HEAD_SHA, "state": "CHANGES_REQUESTED", "body": "Fix"},
+               {"id": 8, "user": ACTOR, "commit_id": HEAD_SHA, "state": "APPROVED", "body": "Fixed"}]
     github_records(github, monkeypatch, reviews=reviews)
     assert not github.feedback(github._draft(gh_draft()), BOTS).findings
 
 
 def test_github_inline_comments_need_exact_original_head(github, monkeypatch):
-    comments = [{"id": 9, "user": ACTOR, "commit_id": "reviewed", "body": "Fix this"},
-                {"id": 10, "user": ACTOR, "commit_id": "reviewed", "original_commit_id": "old", "body": "Old"},
+    comments = [{"id": 9, "user": ACTOR, "commit_id": HEAD_SHA, "body": "Fix this"},
+                {"id": 10, "user": ACTOR, "commit_id": HEAD_SHA, "original_commit_id": OLD_SHA, "body": "Old"},
                 {"id": 11, "user": ACTOR, "body": "SHA: reviewed"}]
     github_records(github, monkeypatch, comments=comments)
     snapshot = github.feedback(github._draft(gh_draft()), BOTS)
@@ -110,14 +123,14 @@ def test_github_inline_comments_need_exact_original_head(github, monkeypatch):
 
 @pytest.mark.parametrize("new", [check(2, status="queued", conclusion=None), check(2, conclusion="success")])
 def test_latest_check_supersedes_failure_without_a_start_timestamp(github, monkeypatch, new):
-    github_records(github, monkeypatch, checks=[check(), new, check(3, head_sha="old")])
+    github_records(github, monkeypatch, checks=[check(), new, check(3, head_sha=OLD_SHA)])
     snapshot = github.feedback(github._draft(gh_draft()), {})
     assert not snapshot.findings
     assert snapshot.ci == ("passed" if new["conclusion"] == "success" else "pending")
 
 
 def test_distinct_check_apps_do_not_mask_failures(github, monkeypatch):
-    github_records(github, monkeypatch, checks=[check(), check(2, conclusion="success", app={"id": 99})])
+    github_records(github, monkeypatch, checks=[check(), check(2, conclusion="success", app={"id": 99, "slug": "other-app"})])
     snapshot = github.feedback(github._draft(gh_draft()), {})
     assert len(snapshot.findings) == 1 and snapshot.ci == "failed"
     assert snapshot.findings[0].source == "github-check"
@@ -130,16 +143,16 @@ def test_non_actionable_ci_never_starts_a_code_repair(github, monkeypatch, concl
 
 
 def test_old_sha_never_proves_current_ci_green(github, monkeypatch):
-    github_records(github, monkeypatch, workflows=[workflow(head_sha="old", conclusion="success")],
-                   checks=[check(head_sha="old", conclusion="success")])
+    github_records(github, monkeypatch, workflows=[workflow(head_sha=OLD_SHA, conclusion="success")],
+                   checks=[check(head_sha=OLD_SHA, conclusion="success")])
     snapshot = github.feedback(github._draft(gh_draft()), {})
     assert not snapshot.findings and snapshot.ci == "pending"
 
 
 def test_watchdog_incomplete_workflow_inventory_fails_closed(github, monkeypatch):
     github_records(github, monkeypatch, workflows=[workflow(conclusion="success")], total=2)
-    snapshot = github.feedback(github._draft(gh_draft()), {})
-    assert snapshot.ci == "pending"
+    with pytest.raises(StageBlocked, match="incomplete workflow_runs inventory"):
+        github.feedback(github._draft(gh_draft()), {})
 
 
 def test_green_push_cannot_hide_failing_pr_workflow(github, monkeypatch):
@@ -160,10 +173,13 @@ def test_github_workflow_origin_is_verified_before_repair(github, monkeypatch, e
 
 def test_github_rerun_attempt_is_a_distinct_receipt(github, monkeypatch):
     run = workflow()
-    github_records(github, monkeypatch, workflows=[run])
+    calls = github_records(github, monkeypatch, workflows=[run])
     first = github.feedback(github._draft(gh_draft()), {}).findings[0]
     run["run_attempt"] = 2
     second = github.feedback(github._draft(gh_draft()), {}).findings[0]
+    assert first.id == "1:1" and second.id == "1:2"
+    assert "repos/owner/repo/actions/runs/1/attempts/1/jobs?per_page=100" in calls
+    assert "repos/owner/repo/actions/runs/1/attempts/2/jobs?per_page=100" in calls
     assert first.key != second.key
 
 
@@ -288,13 +304,13 @@ def test_pending_workflow_rerun_supersedes_leftover_failed_checks(github, monkey
 
 
 def job(id=9, **extra):
-    return {"id": id, "run_id": 1, "run_attempt": 1, "head_sha": "reviewed",
+    return {"id": id, "run_id": 1, "run_attempt": 1, "head_sha": HEAD_SHA,
             "name": "integration", "status": "completed", "conclusion": "failure", **extra}
 
 
 def test_github_workflow_fetches_only_verified_failed_attempt_logs(github, monkeypatch):
     calls = github_records(github, monkeypatch, workflows=[workflow(run_attempt=2)], jobs=[
-        job(run_attempt=2), job(10), job(11, run_attempt=2, head_sha="old"),
+        job(run_attempt=2), job(10), job(11, run_attempt=2, head_sha=OLD_SHA),
         job(12, run_attempt=2, run_id=99), job(13, run_attempt=2, conclusion="success"),
         job(14, run_attempt=2, status="in_progress"),
     ], logs={9: "AssertionError: integration expected validation error"})
@@ -335,11 +351,11 @@ def test_github_workflow_diagnostics_limit_failed_jobs(github, monkeypatch):
 def test_untrusted_or_stale_ci_does_not_fetch_diagnostics(github, gitlab, monkeypatch, provider):
     if provider == "github":
         calls = github_records(github, monkeypatch,
-            workflows=[workflow(head_repository={"full_name": "fork/repo"}), workflow(2, head_sha="old")],
-            checks=[check(app={}), check(2, head_sha="old")])
+            workflows=[workflow(head_repository={"full_name": "fork/repo"}), workflow(2, head_sha=OLD_SHA)],
+            checks=[check(2, head_sha=OLD_SHA)])
         snapshot = github.feedback(github._draft(gh_draft()), {})
     else:
-        calls = gitlab_records(gitlab, monkeypatch, pipelines=[pipeline(project_id=99), pipeline(2, sha="old")])
+        calls = gitlab_records(gitlab, monkeypatch, pipelines=[pipeline(project_id=99), pipeline(2, sha=OLD_SHA)])
         snapshot = gitlab.feedback(gitlab._draft(gl_draft()), {})
     assert not snapshot.findings
     assert not any("/logs" in c or "/trace" in c or "/annotations" in c or "/attempts/" in c for c in calls)
@@ -425,13 +441,14 @@ def test_diagnostic_read_failure_is_retryable_without_consuming_receipt(
             workflows=[workflow(head_sha=sha)] if provider == "github-workflow" else [],
             checks=[check(head_sha=sha)] if provider == "github-check" else [],
             jobs=[job(head_sha=sha)], logs={9: "failure evidence"})
-        original = adapter._api
-        def unavailable(path, **kwargs):
-            if path.endswith("/logs") or "/annotations?" in path:
+        seam = "_get" if provider == "github-check" else "_api"
+        original = getattr(adapter, seam)
+        def unavailable(path, *args, **kwargs):
+            if path.endswith("/logs") or path.endswith("/annotations"):
                 raise StageBlocked("diagnostics unavailable", "SCMFailed")
-            return original(path, **kwargs)
-        monkeypatch.setattr(adapter, "_api", unavailable)
-        restore = lambda: monkeypatch.setattr(adapter, "_api", original)
+            return original(path, *args, **kwargs)
+        monkeypatch.setattr(adapter, seam, unavailable)
+        restore = lambda: monkeypatch.setattr(adapter, seam, original)
     monkeypatch.setattr(scm, "feedback", adapter.feedback)
     result = delivery[-1].submit("demo", 3, scm)
     assert result["error_code"] == "SCMFailed"

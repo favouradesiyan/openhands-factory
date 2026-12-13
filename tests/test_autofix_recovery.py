@@ -276,26 +276,36 @@ def test_real_github_auth_adapter_recovers_with_local_git_and_one_issue(autofix,
     def issue_json():
         return {"number": number, "title": issue.title, "body": issue.body, "html_url": issue.url,
                 "labels": [{"name": label} for label in issue.labels], "state": "open"}
+    from github_router import GitHubRouter
+    from urllib.error import HTTPError
+    from io import BytesIO
+    router = GitHubRouter(monkeypatch)
+    auth_failures = []
+    label = f.c.config.projects["demo"].ready_label
+    branch = f"factory/issue-{number}"
+    def read_issue():
+        if armed[0]:
+            armed[0] = False
+            auth_failures.append(True)
+            raise HTTPError("https://api.github.com/", 401, "Unauthorized", {}, BytesIO(b"credential-fixture-only"))
+        return issue_json()
+    router.add(f"/repos/owner/repo/issues/{number}", read_issue)
+    router.add("/repos/owner/repo/issues", lambda: [issue_json()],
+               {"state": "open", "labels": label, "per_page": 100, "page": 1})
+    for ref in (branch, "main"):
+        router.add(f"/repos/owner/repo/git/matching-refs/heads/{ref}",
+                   lambda ref=ref: [{"ref": f"refs/heads/{ref}", "object": {"sha": head(ref)}}] if head(ref) else [])
+    router.add("/repos/owner/repo/pulls", lambda: [
+        {**draft, "head": {**draft["head"], "sha": head(draft["head"]["ref"])}} for draft in drafts],
+        {"state": "all", "head": f"owner:{branch}", "per_page": 100, "page": 1})
     def wire(command, **kwargs):
         if command[0] != "gh":
             if command[0] == "git" and "push" in command and "refs/heads/factory/" in command[-1]:
                 pushes.append(command[-1])
             return actual_run(command, **kwargs)
         path = command[4]
-        if path == f"repos/owner/repo/issues/{number}":
-            if armed[0]:
-                armed[0] = False
-                return subprocess.CompletedProcess(command, 1, "", "Bad credentials credential-fixture-only (HTTP 401)")
-            output = issue_json()
-        elif path.startswith("repos/owner/repo/issues?"):
-            output = [[issue_json()]]
-        elif "/git/matching-refs/heads/" in path:
-            branch = path.split("/git/matching-refs/heads/", 1)[1]
-            sha = head(branch)
-            output = [{"ref": f"refs/heads/{branch}", "object": {"sha": sha}}] if sha else []
-        elif path.startswith("repos/owner/repo/pulls?"):
-            output = [[{**draft, "head": {**draft["head"], "sha": head(draft["head"]["ref"])}} for draft in drafts]]
-        elif path == "repos/owner/repo/pulls":
+        if path == "repos/owner/repo/pulls" and command[-1] == "-":
+            assert "POST" in command
             data = json.loads(kwargs["input"])
             draft = {"number": 7, "html_url": "https://github.com/owner/repo/pull/7", "state": "open", "draft": True,
                      "body": data["body"], "base": {"repo": {"full_name": "owner/repo"}, "ref": data["base"]},
@@ -326,6 +336,8 @@ def test_real_github_auth_adapter_recovers_with_local_git_and_one_issue(autofix,
     assert result["issue"] == issue.url and result["draft_number"] == 7
     assert result["reviewed_sha"] == head(result["branch"]) == result["checks"]["sha"]
     assert len(pushes) == len(drafts) == 1 and tracker.writes == 1
+    assert len(auth_failures) == 1
+    assert any(c[2] == "/repos/owner/repo/issues" and c[3]["labels"] == label for c in router.calls)
 
 
 @pytest.mark.parametrize("kind", ["timeout", "model"])
