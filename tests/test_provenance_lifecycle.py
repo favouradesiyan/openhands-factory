@@ -49,6 +49,8 @@ def test_incomplete_reset_cannot_discard_unknown_delivery_author(delivery, monke
                         nested = workspace / "nested"
                         nested.mkdir()
                         git(nested, "init")
+                        git(nested, "config", "user.name", "Fixture")
+                        git(nested, "config", "user.email", "fixture@example.test")
                         (nested / "partial.py").write_text("unknown = True\n")
                         git(nested, "add", ".")
                         git(nested, "commit", "-m", "unknown work")
