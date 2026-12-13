@@ -721,3 +721,51 @@ def test_initial_restart_during_pre_dispatch_backoff(initial, monkeypatch, stale
         assert agents.calls.count("planner") == 1
         assert resumed[1].contributing_models(job, "planner") == ["plan-model"]
         assert "clean_retry" not in result["initial_repair"]
+
+
+@pytest.mark.parametrize('boundary', ['crash', 'lease_loss'])
+def test_initial_no_contribution_fallback_restart_retains_checkpoint(initial, monkeypatch, boundary):
+    from oh_factory.fallback import ProviderFailure
+    d, _, factory = initial
+    cfg, store, scm, agents, coordinator = d
+    cfg.profiles['planner'] = AcpProfile(kind='acp', provider='codex', model='plan-model',
+                                       num_retries=0, fallback=['alternate'])
+    cfg.profiles['alternate'] = AcpProfile(kind='acp', provider='codex', model='other')
+    def build(name, *args):
+        agent = factory(name, *args)
+        if name == 'planner':
+            def unavailable(*unused):
+                error = ProviderFailure('PRIVATE', 'UsageLimit')
+                error.stage_metadata = {'contributed': False}
+                raise error
+            agent.run_stage = unavailable
+        return agent
+    coordinator.executor_factory = build
+    original = store.fallback
+    def stop(*args, **kwargs):
+        original(*args, **kwargs)
+        if boundary == 'crash':
+            raise KeyboardInterrupt
+        with store.db:
+            store.db.execute('UPDATE leases SET expires=0')
+    monkeypatch.setattr(store, 'fallback', stop)
+    with pytest.raises(KeyboardInterrupt if boundary == 'crash' else StageBlocked) as exc:
+        submit(d)
+    if boundary == 'lease_loss':
+        assert exc.value.code == 'LeaseLost'
+    job = 'demo:issue-3'
+    before = store.delivery(job)
+    assert store.stages(job)[0].status == 'pending'
+    assert store.interrupted_items(job) == []
+    assert before['initial_repair']['clean_retry'] == {'proof_version': 1, 'stage': 'planner', 'attempt': 1}
+    history = [dict(r) for r in store.attempt_log(job, 'planner')]
+    assert store.contributing_models(job, 'planner') == []
+    resumed = reopen(initial)
+    result = submit(resumed)
+    assert result['status'] == 'dry-run'
+    assert resumed[1].stages(job)[0].profile == 'alternate'
+    assert resumed[1].contributing_models(job, 'planner') == ['other']
+    assert result['initial_repair']['receipts'] == before['initial_repair']['receipts'] == []
+    assert result['initial_repair']['limit'] == before['initial_repair']['limit']
+    assert [dict(r) for r in resumed[1].attempt_log(job, 'planner')][:len(history)] == history
+    assert agents.calls.count('alternate') == 1 and 'planner' not in agents.calls

@@ -292,6 +292,8 @@ The command checks the checkout lock, recorded identities and fingerprint. The o
 worker-exit evidence is required: an expired lease or available lock alone is insufficient.
 Reviewers require a clean checkout at their original input; their interrupted attempt is
 discarded but retained in history. Writers preserve partial files and unknown contributors.
+That preservation lasts until the stage completes, including no-contribution failures,
+provider cooldowns and resumed backoff waits; reset policy cannot erase reconciled work.
 Enrolled deliveries require a clean checkout and retain the original repair budget/receipts.
 Fresh discovery restarts wait until recovered work advances. A fingerprint mismatch can be
 resolved by restoring the recorded checkout; do not discard its recovery history.

@@ -71,7 +71,9 @@ outage with retries remaining can require drain without opening a circuit.
 If initial delivery stops during backoff, resubmit the same issue. The remaining
 wait resumes when the pending attempt has a matching checkpoint proving that
 no writer contributed during that dispatch. Follow the drain guidance if the
-checkpoint is missing or stale.
+checkpoint is missing or stale. A proven no-contribution fallback saves the same checkpoint
+atomically with its circuit and attempt record, so interruption before the next profile starts
+can resume without consuming a repair reservation.
 
 For isolated `Blocked`, `ConversationRunError` or `IsolationUnavailable`,
 check the disposable server and provider availability before retrying the scan.

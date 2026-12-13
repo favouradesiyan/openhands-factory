@@ -714,3 +714,70 @@ def test_reconciliation_preserves_unstaged_directory_to_file_replacement(deliver
     assert factory.workspace_fingerprint(workspace) == manifest['fingerprint']
     assert submit(delivery)['status'] == 'dry-run'
     assert (workspace / 'tracked-directory').read_bytes() == content
+
+
+@pytest.mark.parametrize('failure_kind', ['cooldown', 'backoff'])
+def test_reconciled_reset_writer_survives_no_contribution_restart(delivery, monkeypatch, failure_kind):
+    import time
+    from oh_factory.config import AcpProfile
+    from oh_factory.coordinator import Coordinator
+    from oh_factory.fallback import ProviderFailure
+    cfg, store, scm, agents, coordinator = delivery
+    cfg.profiles['implementer'] = AcpProfile(kind='acp', provider='codex', model='implementation-model',
+        partial_work='reset', num_retries=1 if failure_kind == 'backoff' else 0, cooldown=60)
+    now = [time.time()]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    interrupt(delivery, 'implementer', partial=True)
+    data = reconcile_delivery(delivery)
+    partial = Path(data['workspace']) / 'partial.txt'
+    history = [dict(r) for r in store.attempt_log('demo:issue-3', 'implementer')]
+    models = store.contributing_models('demo:issue-3', 'implementer')
+    original = agents.factory
+    def build(name, *args):
+        executor = original(name, *args)
+        if name == 'implementer':
+            def unavailable(*unused):
+                assert partial.read_text() == 'preserved partial work'
+                error = ProviderFailure('PRIVATE', 'ProviderUnavailable' if failure_kind == 'backoff' else 'UsageLimit',
+                                        transient=failure_kind == 'backoff', retry_after=9)
+                error.stage_metadata = {'contributed': False}
+                raise error
+            executor.run_stage = unavailable
+        return executor
+    coordinator.executor_factory = build
+    if failure_kind == 'backoff':
+        def stop_wait(delay, lease):
+            assert delay == 9
+            raise KeyboardInterrupt
+        coordinator._wait = stop_wait
+        with pytest.raises(KeyboardInterrupt):
+            submit(delivery)
+    else:
+        assert submit(delivery)['error_code'] == 'UsageLimit'
+    assert partial.read_text() == 'preserved partial work'
+    assert store.contributing_models('demo:issue-3', 'implementer') == models
+    store.close()
+    store = StateStore(cfg.state_db)
+    coordinator = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    resumed = cfg, store, scm, agents, coordinator
+    waits = []
+    coordinator._wait = lambda delay, lease: waits.append(delay)
+    if failure_kind == 'cooldown':
+        calls = list(agents.calls)
+        assert submit(resumed)['error_code'] == 'ProfileUnavailable'
+        assert agents.calls == calls
+        assert partial.read_text() == 'preserved partial work'
+        assert store.contributing_models('demo:issue-3', 'implementer') == models
+        now[0] += 61
+    else:
+        now[0] += 3
+    result = submit(resumed)
+    assert result['status'] == 'dry-run'
+    assert partial.read_text() == 'preserved partial work'
+    assert store.contributing_models('demo:issue-3', 'implementer') == models
+    prompt = [prompt for name, prompt in agents.prompts if name == 'implementer'][-1]
+    assert 'Partial working-tree changes are preserved' in prompt
+    assert 'reset to the clean stage baseline' not in prompt
+    assert waits == ([6] if failure_kind == 'backoff' else [])
+    assert [dict(r) for r in store.attempt_log('demo:issue-3', 'implementer')][:len(history)] == history
+    assert result.get('repairs', []) == data.get('repairs', [])

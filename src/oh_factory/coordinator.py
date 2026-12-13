@@ -265,10 +265,12 @@ class Coordinator:
             if row.model is None:
                 self.store.stage_metadata(job_id, stage, {"model": None}, lease=lease)
         findings = []
+        preserved = False
         for attempt in reversed(self.store.attempt_log(job_id, stage)):
             if attempt["outcome"] == "completed":
                 break
             if attempt["outcome"] == "reconciled":
+                preserved = True
                 receipt = json.loads(attempt["detail"])
                 if receipt["snapshot"]["input_sha"] == row.input_sha and receipt.get("findings"):
                     findings.append(receipt["findings"])
@@ -292,9 +294,7 @@ class Coordinator:
             if self.store.path != ":memory:" else None
         env = self.project_environment(project_name)
         reset = (executor_factory is None and isinstance(primary, AcpProfile)
-                 and primary.partial_work == "reset"
-                 and not any(a["outcome"] == "reconciled" and a["attempt"] == row.attempts
-                             for a in self.store.attempt_log(job_id, stage)))
+                 and primary.partial_work == "reset" and not preserved)
         defer_assignment = (discovery_retry and stage == "verifier" and executor_factory
                             and require_effective_model and independent_conversation)
         if lease:
@@ -459,11 +459,11 @@ class Coordinator:
                     if reset:
                         self._baseline(job_id, stage, workspace, restore=True, lease=lease)
                         no_retained_work = exc.no_retained_work = True
+                    clean_retry = None
+                    if initial and dispatch_no_contribution and attempt is not None:
+                        clean_retry = (row.attempts, attempt)
                     if retryable:
                         delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
-                        clean_retry = None
-                        if initial and dispatch_no_contribution and attempt is not None:
-                            clean_retry = (row.attempts, attempt)
                         # Record before waiting; a restart does not erase a failed attempt.
                         self.store.log_attempt(job_id, stage, "retry", json.dumps(
                             {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
@@ -474,7 +474,7 @@ class Coordinator:
                         self._wait(delay, lease)
                         continue
                     self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
-                                        code=exc.code, lease=ownership)
+                                        code=exc.code, lease=ownership, clean_retry=clean_retry)
                     break
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
         error.no_retained_work = no_retained_work

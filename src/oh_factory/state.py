@@ -234,7 +234,7 @@ class StateStore:
             self._log_attempt(job_id, stage, "circuit", f"{profile}: {code} until {expiry}")
             self._stage_event(job_id, stage, "circuit")
 
-    def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None):
+    def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None, clean_retry=None):
         """Atomically persist a provider failure and its circuit before selecting another."""
         with self.db:
             self._owned(lease, job_id)
@@ -243,6 +243,7 @@ class StateStore:
             self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
                             (reason, job_id, stage))
             self._log_attempt(job_id, stage, "fallback", f"{profile}: {reason}")
+            self._checkpoint_clean_retry(job_id, stage, lease, clean_retry)
             self._stage_event(job_id, stage, "fallback")
 
     def stage_metadata(self, job_id, stage, metadata, *, lease=None):
@@ -383,18 +384,21 @@ class StateStore:
             self._owned(lease, job_id)
             self._log_attempt(job_id, stage, outcome, detail)
             if outcome == "retry":
-                if clean_retry is not None and lease and _reservation(lease)[0] == job_id:
-                    # Only this dispatch's owner can attest to every attempt since it began.
-                    after, attempt = clean_retry
-                    data = self.delivery(job_id)
-                    policy = data["initial_repair"]
-                    if (policy.get("dispatch") == {"stage": stage, "after_attempt": after}
-                            and self.db.execute("SELECT 1 FROM stages WHERE job_id=? AND stage=?"
-                                                " AND attempts=? AND status='pending'",
-                                                (job_id, stage, attempt)).fetchone()):
-                        policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempt}
-                        self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+                self._checkpoint_clean_retry(job_id, stage, lease, clean_retry)
                 self._stage_event(job_id, stage, "retry")
+
+    def _checkpoint_clean_retry(self, job_id, stage, lease, clean_retry):
+        if clean_retry is not None and lease and _reservation(lease)[0] == job_id:
+            # Only this dispatch's owner can attest to every attempt since it began.
+            after, attempt = clean_retry
+            data = self.delivery(job_id)
+            policy = data["initial_repair"]
+            if (policy.get("dispatch") == {"stage": stage, "after_attempt": after}
+                    and self.db.execute("SELECT 1 FROM stages WHERE job_id=? AND stage=?"
+                                        " AND attempts=? AND status='pending'",
+                                        (job_id, stage, attempt)).fetchone()):
+                policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempt}
+                self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
     def capture_environment(self, *environments, credential_vars=()):
         from .redaction import fingerprints, is_secret_key
