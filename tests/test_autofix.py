@@ -910,35 +910,6 @@ def test_promotion_crash_reconciles_one_unlabeled_issue(autofix):
     assert not scm.issues[linked["issue_number"]].labels
 
 
-@pytest.mark.parametrize("stored", [False, True])
-def test_stale_promotion_intent_reconciles_or_releases_capacity(autofix, monkeypatch, stored):
-    f, _, scm, _, base = autofix
-    f.policy.max_outstanding = 1
-    original = discover_one(autofix)
-    create = scm.create_issue
-
-    def fail_creation(title, body):
-        if stored:
-            create(title, body)
-        raise RuntimeError("tracker write failed")
-
-    monkeypatch.setattr(scm, "create_issue", fail_creation)
-    with pytest.raises(RuntimeError, match="tracker write failed"):
-        f.promote(original["fingerprint"])
-    assert f.store.finding(original["fingerprint"])["promotion_intent"] == "create"
-    monkeypatch.setattr(scm, "create_issue", create)
-
-    (base / "README").write_text("Updated example\n")
-    git(base, "commit", "-am", "docs: advance base")
-    refreshed = discover_one(autofix)
-    assert refreshed["status"] == "verified"
-    assert refreshed["fingerprint"] == original["fingerprint"]
-    assert refreshed["source_sha"] != original["source_sha"]
-    assert bool(refreshed.get("issue_number")) == stored
-    assert bool(refreshed.get("promotion_intent")) == stored
-    assert f.promote(original["fingerprint"])["issue_number"]
-    assert scm.writes == len(scm.issues) == 1
-
 
 def test_promotion_rejects_stale_finding_after_another_fills_the_slot(autofix):
     f, sandbox, scm, _, base = autofix

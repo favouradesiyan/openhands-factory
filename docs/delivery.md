@@ -82,6 +82,49 @@ existing slot. Delivery then runs the stages, checks, and review on the new
 base before publishing. Changes, including feedback repairs, must satisfy both
 the allowed paths recorded at promotion and the current project policy.
 
+### Uncertain issue creation
+
+Before creating an Autofix issue, the factory saves a unique attempt token, its
+canonical tracker destination and the exact title/body under the discovery scan
+lease. If the response is lost, `finding-promote` searches for the existing marker
+and binds only the exact saved request. An empty search returns
+`PromotionCreateUncertain`; it never authorizes another POST. The reservation
+continues counting toward `max_outstanding` across restarts and source changes.
+This also applies to old saved `promotion_intent = "create"` records. A typed
+`MirrorCreateRejected` response (the GitHub adapter's HTTP 422 rejection) is
+settled as `rejected` and releases the create reservation automatically. Fix the
+tracker rejection before retrying normal promotion; it gets a new token and
+retains the rejected receipt. Other failures remain uncertain.
+
+Inspect `finding-status --finding FINDING_ID` for `promotion_attempt`. If tracker
+receipts independently confirm that this exact request was **never sent**, drain
+any active discovery scan and record that incident with the saved token:
+
+```bash
+oh-factory finding-reconcile-promotion -c examples/github.toml --project sandbox --finding FINDING_ID --token ATTEMPT_TOKEN --confirmed-unsent INCIDENT_REFERENCE
+```
+
+This command searches once more. An exact match is associated with the finding;
+otherwise it records `confirmed-unsent` and releases only that create reservation.
+It does not send a create request. A later `finding-promote` must pass the normal
+source, evidence and capacity checks again. The settled receipt remains in the
+finding, and a subsequent attempt has a new token; replaying an old confirmation
+cannot clear it. An empty search or elapsed time alone is not a confirmed-unsent
+incident. Do not use this command when a request might still be in flight.
+
+Legacy intents without an original token cannot use this recovery command. They
+remain reserved. There is currently no supported recovery command for a legacy
+tokenless intent whose exact original issue cannot be found, or for a marked
+issue whose title/body changed after the create. Explicit `--issue` promotion
+cannot bypass a pending intent. Record the tracker evidence for a future
+reconciliation tool; do not invent a token, edit the database, clear the intent or
+reset budgets. Legacy GitLab intents also lack a canonical destination receipt
+required for automatic marker binding. `SourceMismatch` requires restoring the
+recorded destination or inspecting the original tracker. `RequirementsChanged`
+keeps the reservation when the marked issue was edited; reviewing that edit alone
+does not unblock association in this version. These checks preserve the saved
+request and finding evidence.
+
 ### Delivery stages
 
 Delivery projects default to `planner`, `plan_reviewer`, `implementer`, and

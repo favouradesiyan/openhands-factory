@@ -215,7 +215,11 @@ def _cmd_autofix(args) -> int:
                 result = store.findings(args.project)
         else:
             factory = AutofixFactory(Coordinator(cfg, store), args.project)
-            result = factory.discover() if args.cmd == "discover" else factory.promote(args.finding, args.issue)
+            if args.cmd == "finding-reconcile-promotion":
+                result = factory.reconcile_promotion(args.finding, args.token,
+                                                     confirmed_unsent=args.confirmed_unsent)
+            else:
+                result = factory.discover() if args.cmd == "discover" else factory.promote(args.finding, args.issue)
         print(json.dumps(result, indent=2))
         return 2 if isinstance(result, dict) and result.get("status") == "blocked" else 0
     finally:
@@ -325,14 +329,18 @@ def main(argv: list[str] | None = None) -> int:
         ("discover", "run one bounded functional defect scan"),
         ("finding-status", "inspect findings stored for a project"),
         ("finding-promote", "attach a verified finding to a tracker issue"),
+        ("finding-reconcile-promotion", "reconcile an uncertain tracker issue creation"),
     ):
         sp = add(name, _cmd_autofix, help_text)
         sp.add_argument("--project", required=True)
         sp.add_argument("--state-db")
         if name != "discover":
-            sp.add_argument("--finding", required=name == "finding-promote")
+            sp.add_argument("--finding", required=name != "finding-status")
         if name == "finding-promote":
             sp.add_argument("--issue", type=int)
+        if name == "finding-reconcile-promotion":
+            sp.add_argument("--token", required=True)
+            sp.add_argument("--confirmed-unsent", required=True, metavar="INCIDENT")
 
     args = parser.parse_args(argv)
     try:

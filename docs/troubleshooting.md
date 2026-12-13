@@ -158,6 +158,7 @@ result as a code defect or automatically restart all jobs.
 | `RepoMappingAmbiguous` | Multiple routes/aliases match. Make mappings unique, including numeric GitLab aliases. |
 | `ReviewEvidenceMissing` | Saved dependency/delivery cannot prove exact reviewed head. Recover historical evidence or obtain fresh review; closure alone is insufficient. |
 | `MirrorCreateRejected` | Tracker rejected child mirror creation. Fix the actual request/permissions before retry. |
+| `PromotionCreateUncertain` | An Autofix issue POST may have succeeded. Keep its reservation; use `finding-promote` to reconcile its exact saved marker/title/body. Only independently confirmed never-sent requests can use `finding-reconcile-promotion --token ... --confirmed-unsent INCIDENT_REFERENCE`; see [delivery recovery](delivery.md#uncertain-issue-creation). Legacy tokenless intents with no exact match and edited marked issues remain reserved: this version has no supported manual association/recovery command for them; record evidence for follow-up tooling rather than editing the database. |
 | `MirrorCreateUncertain` | Creation may have succeeded before response loss. Inspect tracker receipts and use the documented explicit mirror reconciliation; do not blindly create again. |
 | `InvalidJiraKey` | Issue key format invalid. Use a real Jira key such as `PAY-123`. |
 | `JiraAuthRequired` | Dedicated Jira identity/token is unavailable or invalid. Restore approved reader access. |
