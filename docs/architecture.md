@@ -100,3 +100,21 @@ provider evidence. Merges remain a maintainer/upstream delivery responsibility.
 
 The detailed contracts are in [delivery](delivery.md), [features](features.md),
 [feedback](feedback-plan.md) and [fallback integration](fallback-sdk-prerequisites.md).
+
+Delivery evidence mutations validate current lease ownership in the same SQLite write
+transaction as the mutation. The supplied token must govern the target: feedback children
+use their issue parent's lease, autofix stages use their project's scan lease, and feature
+and mirror writes use their feature scheduler lease. Feedback children are recognized by the
+complete issue ID and finding digest; embedded markers in project names confer no ownership.
+Reconciliation validates every item's governing lease before settlement. Mirror tokens also
+bind to the feature.
+An unowned initialization or operator write is refused while that governing lease is live.
+Initial repair admission retains its stronger exclusive transaction and final ownership check.
+
+Lease expiry or release does not establish worker shutdown. An interrupted delivery stage
+or check is blocked until explicit operator reconciliation. The receipt preserves attempts,
+conversations, findings and contributor identity. Its workspace fingerprint remains active
+until the reconciled work starts a new attempt/check run, completes, or its feedback receipt
+is durably retired as obsolete. A changed fingerprint blocks resumption; restoring it allows
+resumption using the same drain receipt. The separate #26 runtime safety gate and #46
+executor lifecycle investigation remain required; this durable-state fence does not close them.

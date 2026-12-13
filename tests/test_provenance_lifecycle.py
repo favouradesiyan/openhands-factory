@@ -63,8 +63,13 @@ def test_incomplete_reset_cannot_discard_unknown_delivery_author(delivery, monke
     store.close()
     store = StateStore(cfg.state_db)
     cfg.profiles["implementer"].model = "replacement-author"
-    result = Coordinator(cfg, store, factory, skip_preflight=True).submit("demo", 3, scm)
-    assert result["error_code"] == "DirtyWorkspace"
+    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    result = coordinator.submit("demo", 3, scm)
+    assert result["error_code"] == "WorkspaceDrainRequired"
+    # The interruption gate precedes reset; the reset guard must still retain unknown work.
+    with pytest.raises(StageBlocked) as exc:
+        coordinator._baseline("demo:issue-3", "implementer", Path(result["workspace"]), restore=True)
+    assert exc.value.code == "DirtyWorkspace"
     assert store.contributing_models("demo:issue-3", "implementer") == [None]
     assert (Path(result["workspace"]) / ("nested/partial.py" if residual == "nested-repository" else "ignored.py")).exists()
     assert "implementer" not in agents.calls and "diff_reviewer" not in agents.calls

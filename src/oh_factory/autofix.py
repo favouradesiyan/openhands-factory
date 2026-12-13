@@ -133,15 +133,15 @@ class AutofixFactory:
         if time.time() >= scan["deadline"]:
             raise StageBlocked("discovery deadline exhausted", "DiscoveryDeadline")
 
-    def _seed(self, job, task, role):
+    def _seed(self, job, task, role, lease=None):
         a = self.p.roles[role]
         self.store.seed_job(job, self.name, task, [{"stage": role, "role": role,
-            "profile": a.profile, "model": a.model or self.c.config.profiles[a.profile].model}])
+            "profile": a.profile, "model": a.model or self.c.config.profiles[a.profile].model}], lease=lease)
 
     def _role(self, scan, role, prompt, lease, job, peer=None, *, retry=False, attempt=None):
         self._check(lease, scan)
-        self._seed(job, prompt, role)
-        self.store.bind_input(job, role, scan["source_hash"])
+        self._seed(job, prompt, role, lease)
+        self.store.bind_input(job, role, scan["source_hash"], lease=lease)
         sandbox = self.sandbox_factory(scan["source"], self.policy, scan["deadline"], self.env)
         metadata = {}
         try:
@@ -154,7 +154,7 @@ class AutofixFactory:
         except StageBlocked as exc:
             lease.check()
             if self.store.stages(job)[0].status == "running":
-                self.store.block(job, role, exc.code, str(exc))
+                self.store.block(job, role, exc.code, str(exc), lease=lease)
             raise
         finally:
             if attempt is not None:

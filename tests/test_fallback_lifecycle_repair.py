@@ -210,7 +210,7 @@ def test_obsolete_finding_retires_only_unfinished_verifier(delivery, monkeypatch
             if completed:
                 original(*args, **kwargs)
             else:
-                store.start_attempt(args[1], args[2])
+                store.start_attempt(args[1], args[2], lease=kwargs["lease"])
             raise KeyboardInterrupt
         return original(*args, **kwargs)
     monkeypatch.setattr(coordinator, "execute_stage", interrupted)
@@ -218,6 +218,9 @@ def test_obsolete_finding_retires_only_unfinished_verifier(delivery, monkeypatch
         coordinator.submit("demo", 3, scm)
     child = f"{old['job_id']}:feedback:{feedback.key}"
     scm.findings = []
+    if not completed:
+        from conftest import reconcile_delivery
+        reconcile_delivery(delivery)
     result = coordinator.submit("demo", 3, scm)
     assert result["status"] == "published"
     expected = "completed" if completed else "blocked"

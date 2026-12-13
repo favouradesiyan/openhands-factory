@@ -84,40 +84,50 @@ def test_retry_restart_preserves_wait_and_primary(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("lost", [False, True])
-def test_initial_retry_checkpoint_is_owned_and_atomic(tmp_path, monkeypatch, lost):
+@pytest.mark.parametrize("outcome", ["retry", "fallback"])
+def test_initial_retry_checkpoint_is_owned_and_atomic(tmp_path, monkeypatch, lost, outcome):
+    from test_lease_ownership import snapshot
     cfg = config(tmp_path)
     store = StateStore(cfg.state_db)
     store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
     store.save_delivery("j", {"initial_repair": {"dispatch": {"stage": "implement", "after_attempt": 0}}})
     assert store.claim("j", "owner", 60)
     lease = SimpleNamespace(job_id="j", owner="owner", check=lambda: None)
-    error = ProviderFailure("PRIVATE", "ProviderUnavailable", transient=True)
+    error = ProviderFailure("PRIVATE", "ProviderUnavailable" if outcome == "retry" else "UsageLimit",
+                            transient=outcome == "retry")
     error.stage_metadata = {"contributed": False}
     built = []
     runner = scripted(cfg, store, built, [error])
-    original = store.log_attempt
+    method = "log_attempt" if outcome == "retry" else "fallback"
+    original = getattr(store, method)
 
     def race(*args, **kwargs):
+        before = snapshot(store)
         if lost:
             with store.db:
                 store.db.execute("UPDATE leases SET owner='replacement'")
-        return original(*args, **kwargs)
+        try:
+            return original(*args, **kwargs)
+        finally:
+            assert snapshot(store) == before
 
     event = store._stage_event
     def fail(job, stage, kind):
-        if kind == "retry":
+        if kind == outcome:
             assert store.delivery(job)["initial_repair"]["clean_retry"]["attempt"] == 1
             raise OSError("write failure")
         event(job, stage, kind)
 
-    monkeypatch.setattr(store, "log_attempt", race)
+    monkeypatch.setattr(store, method, race)
     monkeypatch.setattr(store, "_stage_event", fail)
     with pytest.raises(StageBlocked if lost else OSError) as caught:
         runner.execute_stage("demo", "j", "implement", "task", tmp_path, lease=lease)
     if lost:
         assert caught.value.code == "LeaseLost"
     assert built == ["primary"] and "clean_retry" not in store.delivery("j")["initial_repair"]
-    assert not any(a["outcome"] == "retry" for a in store.attempt_log("j", "implement"))
+    assert not any(a["outcome"] == outcome for a in store.attempt_log("j", "implement"))
+    assert not store.circuits()
+    assert store.stages("j")[0].fallback_reason is None
 
 
 @pytest.mark.parametrize("unknown", [True, False])
@@ -147,13 +157,15 @@ def test_terminal_safe_failure(tmp_path, unknown):
 @pytest.mark.parametrize("drain", [False, True])
 @pytest.mark.parametrize("lost", [False, True])
 def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, lost):
+    job = "autofix:demo:" + "a" * 32 + ":hunter"
+    key = "autofix:demo:scan"
     cfg = config(tmp_path)
     store = StateStore(cfg.state_db)
-    store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
+    store.seed_job(job, "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
     if drain:
-        store.save_delivery("j", {"initial_repair": {"receipts": [], "dispatch": {"stage": "implement"}}})
-    assert store.claim("scan", "owner", 60)
-    lease = SimpleNamespace(job_id="scan", owner="owner", check=lambda: None)
+        store.save_delivery(job, {"initial_repair": {"receipts": [], "dispatch": {"stage": "implement"}}})
+    assert store.claim(key, "owner", 60)
+    lease = SimpleNamespace(job_id=key, owner="owner", check=lambda: None)
     built = []
     runner = scripted(cfg, store, built, [ProviderFailure("PRIVATE", "UsageLimit")])
     method = "trip_circuit" if drain else "fallback"
@@ -162,7 +174,7 @@ def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, l
         return [list(map(tuple, store.db.execute("SELECT * FROM " + table)))
                 for table in ("attempts", "stage_events", "stages", "profile_circuits")]
     def race(*args, **kwargs):
-        assert kwargs["lease"] == ("scan", "owner")
+        assert kwargs["lease"] == (key, "owner")
         if lost:
             with store.db:
                 store.db.execute("UPDATE leases SET owner='replacement'")
@@ -181,9 +193,9 @@ def test_scan_lease_race_or_transaction_rollback(tmp_path, monkeypatch, drain, l
             log(job, stage, outcome, detail)
         monkeypatch.setattr(store, "_log_attempt", fail)
     with pytest.raises(StageBlocked if lost or drain else OSError) as error:
-        runner.execute_stage("demo", "j", "implement", "task", tmp_path, lease=lease)
+        runner.execute_stage("demo", job, "implement", "task", tmp_path, lease=lease)
     if lost:
-        assert error.value.code == "LeaseLost" and store.stages("j")[0].status == "running"
+        assert error.value.code == "LeaseLost" and store.stages(job)[0].status == "running"
     elif drain:
         assert error.value.code == "WorkspaceDrainRequired" and isinstance(error.value.__cause__, OSError)
     assert not store.circuits() and built == ["primary"]

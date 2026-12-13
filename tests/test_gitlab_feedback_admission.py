@@ -24,6 +24,8 @@ def test_interrupted_verifier_is_settled_on_admission_failure(delivery, monkeypa
     store = reopened[1]
     calls = list(agents.calls)
     job = f"{published['job_id']}:feedback:{feedback.key}"
+    from conftest import reconcile_delivery
+    reconcile_delivery(reopened)
     prior = store.stages(job)[0]
     def deny():
         raise StageBlocked("fixture denial", "GitLabPublicationUnverified")

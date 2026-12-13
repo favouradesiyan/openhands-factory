@@ -71,7 +71,9 @@ outage with retries remaining can require drain without opening a circuit.
 If initial delivery stops during backoff, resubmit the same issue. The remaining
 wait resumes when the pending attempt has a matching checkpoint proving that
 no writer contributed during that dispatch. Follow the drain guidance if the
-checkpoint is missing or stale.
+checkpoint is missing or stale. A proven no-contribution fallback saves the same checkpoint
+atomically with its circuit and attempt record, so interruption before the next profile starts
+can resume without consuming a repair reservation.
 
 For isolated `Blocked`, `ConversationRunError` or `IsolationUnavailable`,
 check the disposable server and provider availability before retrying the scan.
@@ -96,7 +98,8 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `InitialRepairBudgetExhausted` | Five shared initial reservations are consumed. Diagnose recurring defects/scope or orchestration; do not increase beyond the three-plus-two cap or reset state. |
 | `RepairBudgetExhausted` | Persisted published-draft repair budget is consumed. Review the confirmed finding and explicitly plan recovery; config changes do not replenish it. |
 | `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
-| `InitialRepairHistoryTooLarge` | Complete feedback cannot fit the bounded prompt. Narrow the task or explicitly reconcile the history; do not silently omit earlier findings. |
+| `PromptRedactionLimit` | A role or feedback-verifier prompt exceeded the redaction bound and was not sent. Saved checks and evidence stay unchanged. `tick` does not resume it; repeating `submit` blocks again. Use the replacement recovery below. |
+| `InitialRepairHistoryTooLarge` | Complete initial-repair history or any prompt on that path (including check output, preserved recovery findings and continuation instructions) exceeds the redaction/prompt bound. Preserve evidence and use the replacement recovery below. |
 | `InitialRepairNoProgress` | Repair would repeat unchanged failed work. Diagnose why feedback was not applied before retrying. |
 | `WorkspaceDrainRequired` | A prior writer/check may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
@@ -196,6 +199,82 @@ log; classify it as availability, task failure or uncertain writer ownership bef
 retrying. Unknown errors must not be converted into an approval or unbounded retry.
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
+
+For `WorkspaceDrainRequired` on interrupted stages/checks, confirm the coordinator and all
+executor children exited, retain their logs/findings, generate a `reconcile-interrupted --plan`
+manifest, add explicit worker-drain evidence and the findings choice for every stage, apply
+with `--manifest`, then submit the same job without editing its checkout. See
+[usage](usage.md). Reviewer/enrolled checkout changes must first be reconciled manually;
+partial writer files and unknown author evidence are retained. Fingerprint mismatch after a
+receipt requires restoring that fingerprint; the original drain receipt remains usable.
+An unsupported directory or submodule also raises `WorkspaceDrainRequired`: reconciliation
+cannot fingerprint its contents safely. Preserve the checkout and history for manual
+reconciliation; do not delete nested work or reset state to bypass the refusal.
+`HeadMismatch` during reconciliation means the saved workspace or branch differs; restore
+that owned workspace and branch before obtaining a plan. A check whose checkout moved must
+also retain its saved checked SHA: preserve the moved head, restore the checked SHA, then
+generate and apply a new manifest. Reconciliation refuses the
+moved checkout before changing check state. Inline `findings` or unknown item fields are
+invalid; use `findings_file` or `no_findings: true`. Repeated recoveries carry all findings
+for the same input SHA since the last completed attempt into the next prompt in order; the
+combined findings count toward the complete prompt budget.
+Timed-out checks and pending commit intents are deliberately refused by this command.
+
+`LeaseLost` means an owned mutation's lease expired, moved, or does not govern its target
+(or a mirror token belongs to another feature); stop the former coordinator.
+`LeaseActive` means an unowned write/reconciliation collided with a live owner; wait for the
+owner to exit and retain affirmative worker-drain evidence before recovery.
+`ConfigError` from reconciliation means the manifest, findings choice, or recorded identities
+changed; generate a fresh plan after inspecting state. `InitialRepairHistoryTooLarge` also
+covers oversized recovery findings or redaction-budget exhaustion: keep the original log and
+provide a smaller findings file. An omission refuses reconciliation without settling the attempt.
+Dashboard `stale` with `lease_missing` is evidence of missing ownership, never worker exit.
+
+## Retained raw evidence
+
+`status` identifies stages, conversations and evidence IDs; it does **not** print raw
+stage output or check output. An `[output omitted: ... full output is retained in
+local evidence]` draft notice means the redaction budget was exhausted. Inspect the
+operator-owned SQLite database selected by `--state-db`, or `state_db` in CONFIG
+(default `.oh-factory/state.db`), read-only. For example, using the job identified by
+`status`:
+
+```sh
+sqlite3 -readonly PATH_TO_STATE_DB \
+  "SELECT stage, evidence_id, model, fallback_reason, output FROM stages WHERE job_id = 'demo:issue-3' ORDER BY seq;"
+sqlite3 -readonly PATH_TO_STATE_DB \
+  "SELECT data FROM deliveries WHERE job_id = 'demo:issue-3';"
+```
+
+The delivery JSON contains `workspace`, raw `checks.commands` and `checks.results`
+(stdout/stderr), and repair `prior_checks`/`feedback_receipts` when present. Stage
+rows retain raw output, model and fallback fields. Treat these reads as sensitive
+local evidence; do not paste their raw output into tracker comments. Keep the DB,
+checkout and conversation evidence together; do not rewrite checks or stage rows.
+Persisted SDK conversations are under `conversations/` beside the state database;
+use the conversation IDs shown by `status` to locate the corresponding artifacts.
+
+For `PromptRedactionLimit` or `InitialRepairHistoryTooLarge`, inspect the evidence,
+replace the work with a narrower issue, then archive the old run after the replacement
+has resolved it:
+
+```sh
+oh-factory status -c CONFIG --job-id BLOCKED_JOB_ID
+# Narrow the work into a new issue. If checks need quieter output (e.g. pytest -q),
+# change them only when no other unfinished delivery has pinned that check input.
+oh-factory submit -c CONFIG --project PROJECT --issue NEW_ISSUE
+oh-factory archive-run -c CONFIG --job-id BLOCKED_JOB_ID \
+  --resolved-by https://github.com/OWNER/REPO/pull/NUMBER \
+  --reason 'PromptRedactionLimit: replaced by narrower issue'
+```
+
+`--state-db PATH` is optional on each command. Changing checks for an unfinished
+pinned delivery can block it with `HeadMismatch`/`InitialRepairConflict`. Keep the
+blocked run's original database, checkout and evidence, and never bypass redaction.
+
+If a check fails because a non-secret variable is absent, set it inline (for example,
+`MODE=test pytest -q`) or use a wrapper script that holds no credentials. See the
+[check environment allowlist](security.md#credentials-and-environment).
 
 GitHub JSON transport verification is credential-free; live GitHub acceptance is a later
 maintainer step.

@@ -66,6 +66,20 @@ def json_fragments(value):
         yield start, end, parsed
 
 
+def quoted_spans(value):
+    # A log prefix can escape an opening quote; try every opener at each real close.
+    starts = []
+    escaped = False
+    for index, char in enumerate(value):
+        if char == '"':
+            if not escaped:
+                for start in starts:
+                    yield start, index + 1
+                starts = []
+            starts.append(index)
+        escaped = char == '\\' and not escaped
+
+
 def masked_spans(value, spans):
     pieces = []
     cursor = 0
@@ -181,6 +195,7 @@ class Redactor:
         if work > self.remaining_windows:
             self.omissions += 1
             return None
+        self.remaining_windows -= work
         spans = []
         # Match canonical objects before a raw match can change one of their members.
         def match_object(parsed, start, end):
@@ -189,14 +204,44 @@ class Redactor:
                 spans.append((start, end))
 
         if self.hashes:
+            structured = []
             for start, end, parsed in json_fragments(value):
+                structured.append((start, end))
                 match_object(parsed, start, end)
                 # Decode quoted strings separately so an invalid nested field stays local.
                 for token in JSON_TOKEN.finditer(value, start + 1, end):
                     if token[0] in ('{', '['):
                         child, stop = JSON_DECODER.raw_decode(value, token.start())
                         match_object(child, token.start(), stop)
-        self.remaining_windows -= work
+            structure_index = 0
+            structure_starts = [start for start, _ in structured]
+            masked_until = 0
+            for start, end in quoted_spans(value):
+                if end <= masked_until:
+                    continue
+                while structure_index < len(structured) and structured[structure_index][1] <= start:
+                    structure_index += 1
+                if structure_index < len(structured) and structured[structure_index][0] < end:
+                    # Parsed structures identify string boundaries; avoid rescanning enclosed fragments.
+                    last = bisect_left(structure_starts, end) - 1
+                    if structured[structure_index][0] <= start or structured[last][1] >= end:
+                        continue
+                # Fully enclosed fragments may belong to an escaped enclosing credential.
+                if end - start > self.remaining_windows:
+                    self.omissions += 1
+                    return None
+                self.remaining_windows -= end - start
+                try:
+                    decoded = JSON_DECODER.decode(value[start:end])
+                except ValueError:
+                    continue
+                omissions = self.omissions
+                cleaned = self.text(decoded)
+                if self.omissions != omissions:
+                    return None
+                if cleaned != decoded:
+                    spans.append((start, end))
+                    masked_until = end
         for length, hashes in self.hashes.items():
             for i in range(len(value) - length + 1):
                 if hashlib.sha256(value[i:i + length].encode()).hexdigest() in hashes:
@@ -360,3 +405,10 @@ class Redactor:
         except (ValueError, RecursionError):
             pass
         return JSON_OMITTED
+
+
+def outbound_redactor(hashes, *, max_text=200_000):
+    redactor = Redactor(hashes, max_text=max_text)
+    redactor.remaining_text = 2_000_000
+    redactor.remaining_windows = 8_000_000
+    return redactor

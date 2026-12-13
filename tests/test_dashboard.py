@@ -1592,3 +1592,42 @@ def test_invalid_activity_and_nested_nonfinite_values_are_ignored(dashboard, mon
         "started_at": None, "finished_at": 0, "cost": None,
         "tokens": {"prompt_tokens": 98, "completion_tokens": None},
     }
+
+
+@pytest.mark.parametrize('extra', ['x', [1, 2], {}, [{'empty': {}}, []]])
+@pytest.mark.parametrize('depth', [0, 1, 3])
+@pytest.mark.parametrize('prefix', ['', 'Captured credential: ', 'inch 12" log: ', 'C:\\'])
+def test_escaped_reordered_structured_credential_is_redacted(extra, depth, prefix):
+    secret = json.dumps({'account': 'synth-cloud-0004', 'region': extra})
+    encoded = json.dumps({'region': extra, 'account': 'synth-cloud-0004'})
+    for _ in range(depth):
+        encoded = json.dumps(encoded)
+    for method in ('text', 'clean'):
+        redactor = Redactor(environments=[{'CLOUD_SECRET': secret}])
+        assert 'synth-cloud-0004' not in getattr(redactor, method)(prefix + encoded)
+        assert redactor.omissions == 0
+        assert json.loads(redactor.text(json.dumps({'public': [17, {}], 'result': encoded}))) == {
+            'public': [17, {}], 'result': '[REDACTED]'}
+
+
+def test_malformed_escaped_quotes_have_bounded_redaction_work():
+    from time import perf_counter
+    from oh_factory.redaction import OMITTED, quoted_spans
+    value = '"' + '\\"' * 20_000
+    start = perf_counter()
+    redactor = Redactor(environments=[{'CLOUD_SECRET': '{"account":"synth-cloud-0004"}'}], max_text=200_000)
+    redactor.remaining_windows = 8_000_000
+    assert redactor.text(value) == value
+    assert not list(quoted_spans(value))
+    assert perf_counter() - start < 2  # The former quote regex took quadratic time.
+    redactor = Redactor(environments=[{'CLOUD_SECRET': '{"account":"synth-cloud-0004"}'}], max_text=200_000)
+    redactor.remaining_windows = 1
+    assert redactor.text(value) == OMITTED
+    assert redactor.omissions == 1
+    # A closing delimiter creates many possible openers; bound those attempts too.
+    redactor = Redactor(environments=[{'CLOUD_SECRET': '{"account":"synth-cloud-0004"}'}], max_text=200_000)
+    redactor.remaining_windows = 100_000
+    start = perf_counter()
+    assert redactor.text('"' + '\\"' * 5_000 + '"') == OMITTED
+    assert redactor.omissions == 1
+    assert perf_counter() - start < 2

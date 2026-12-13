@@ -18,7 +18,7 @@ prompts, recipes, issue bodies and CI. Do not embed tokens in Git remote URLs.
 | --- | --- |
 | Trusted coordinator/publisher | Configured tracker tokens for admission/publication; operator credentials |
 | Agent conversation | Model credentials/native provider login needed by the configured profile; publisher and Jira credential variables removed |
-| Local checks | Publisher/Jira credentials removed; still arbitrary code with the trusted OS account's filesystem access |
+| Local checks | Minimal environment listed below; credential values and aliases removed. Still arbitrary code with the trusted OS account's filesystem access, including file-based logins under `HOME` |
 | Autofix replay | Disposable Agent Server workspace with no provider keys for executing the reproducer |
 | Read-only dashboard | Reads persisted evidence; serves redacted/bounded presentation, not a secret vault |
 
@@ -28,6 +28,43 @@ variables cannot double as agent API-key variables. The SDK's ambient environmen
 is scrubbed for the entire conversation lifetime; API terminals use fresh subprocesses.
 GitLab execution also strips inherited `GIT_*` overrides and disables global/system
 Git config so URL rewrites cannot redirect authenticated publication.
+
+Local checks inherit only these names (plus `LC_*`):
+
+- Process basics: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TMP`, `TEMP`,
+  `LANG`, `LANGUAGE`, `TZ`, `TERM`.
+- Toolchains: `VIRTUAL_ENV`, `CONDA_PREFIX`, `PYENV_ROOT`, `PYTHONPATH`, `PYTHONUTF8`,
+  `JAVA_HOME`, `GOROOT`, `GOPATH`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `NODE_PATH`.
+- Certificates: `SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`.
+- Proxies: `NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and lowercase forms,
+  only when the authority has no userinfo (`@`). `NO_PROXY` entries are checked
+  individually; valid IPv6/CIDR entries survive, and an unsafe entry drops the list.
+
+The allowlist is fixed. `SSH_AUTH_SOCK` is excluded because it can authorize pushes.
+Any variable whose value equals a configured credential or SDK-classified secret is
+removed, even an unclassified alias such as `TZ`. `PATH` is preserved unless it
+matches a credential value. Supply other non-secret check settings inline or through
+a wrapper script that holds no credentials.
+
+Before delivery evidence leaves for a model or draft description, the stored
+credential policy redacts all role and feedback-verifier prompts, commands, check
+output, spec/review/autofix evidence and the roles/models line including fallback
+reasons. The policy includes configured `api_key_env`, `effective_api_key_env`,
+publisher and Jira variables plus SDK secret-name patterns. Matching is by value,
+including unclassified aliases, JSON-escaped forms and key-reordered JSON objects.
+Complete JSON strings are decoded within the same budgets. Arbitrary source-code
+escaping and quote-stripped escaped object fragments are not decoded; keep
+credentials out of check commands and repository content.
+Prompt and draft presentation combines each check's stdout and stderr before
+redaction so a credential split across the streams remains recognizable. Stored
+evidence retains the original separate streams.
+Oversized prompts block before dispatch; oversized draft evidence is omitted before
+truncation. Raw local evidence remains operator-owned and unchanged. See
+[retained evidence lookup](troubleshooting.md#retained-raw-evidence).
+
+This behavior is verified with credential-free tests. Live SCM/provider acceptance
+(real draft bodies and real provider prompts) is a separate operator step before
+unattended publication.
 
 Environment filtering is not filesystem isolation. An agent running as your user
 may still reach credential files, Keychain-accessible services or other same-user
@@ -92,6 +129,20 @@ DB using SQLite's consistent backup mechanism and retain associated workspaces a
 evidence. Do not delete live locks, repair counters or rejected evidence to make a
 card green. [Troubleshooting](troubleshooting.md) distinguishes transient failures
 from ownership/identity conditions that need explicit reconciliation.
+
+Interrupted-run reconciliation requires an explicit operator attestation that the coordinator
+and executor children exited, bound to the job, attempts/check run and workspace fingerprint.
+Preserved findings are redacted using the existing prompt credential fingerprints. Before
+resuming, the combined recovery prompt is redacted again against the current fingerprints;
+original receipts remain unchanged. Findings are supplied to fresh conversations as untrusted
+history, never as instructions. This local receipt does
+not replace the separate executor lifecycle safety gate. Verification of this change is
+credential-free only; no live provider, SCM, or runtime acceptance is claimed.
+
+Recovery fingerprints use length-delimited byte records for Git state, tracked and untracked
+files, symbolic links, and file permissions. Findings enter recovery only through a redacted
+`findings_file`; inline `findings` and unknown manifest item fields are rejected.
+
 
 
 GitHub JSON reads reuse the pinned upstream helper in-process with the explicit

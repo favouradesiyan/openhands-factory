@@ -82,6 +82,9 @@ Replace every placeholder.
   distinct verified identities. Profile names alone do not make them independent.
 - Set `checks` to commands that actually run in the target checkout, including its
   dependency installation strategy. The target repository must provide those tools.
+  Checks use a [minimal environment](security.md#credentials-and-environment); set
+  extra non-secret settings inline or in a credential-free wrapper. Keep output well
+  below 200,000 characters so the full review prompt can be safely redacted.
 - Keep `publication = "dry-run"`, `initial_max_repairs = 5` and a dedicated branch
   prefix. Config and state are trusted operator inputs; agents must not edit them.
 
@@ -219,7 +222,7 @@ Before admitting its first issue, confirm:
 - An owner approves the repository, model providers, data residency and credentials.
 - A dedicated runner account/config/DB/workspace separates it from personal work.
 - The repo, base, ready label, reserved branch prefix and token scope are correct.
-- Checks work in a fresh checkout with a timeout and no publisher credentials.
+- Checks work in a fresh checkout with a timeout and the minimal credential-filtered environment.
 - Independent reviewer identities and enough fallback capacity are available.
 - The sandbox dry-run and supervised draft/restart acceptance have passed.
 - Branch protection and a human merge policy are in place.
@@ -264,6 +267,42 @@ cron misses sleep-time ticks. After wake/restart, inspect status before retrying
 a missed schedule does not authorize stealing a live workspace or resetting a
 lease. For reliable service use an always-on managed runner after the handoff gate
 and live pilot pass. Keep scheduling and retry policy separate.
+
+To recover a delivery interrupted during an agent turn or checks (including Ctrl-C), first
+confirm that its coordinator **and executor children have exited**, retaining their logs and
+partial work. Generate a bound manifest:
+
+```sh
+oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --plan
+```
+
+Save the printed JSON. Keep its job, workspace, fingerprint and item identities unchanged.
+Set `reason` to a short explanation and set `worker_drain` to an explicit attestation, for
+example `{"confirmed":true,"stopped_by":"operator","evidence":"coordinator PID and all recorded executor PIDs exited; logs retained"}`.
+Each stage must have exactly one of `"no_findings": true` or `"findings_file": "/path/to/findings.txt"`.
+Checks retain their exact run ID, SHA and commands. Apply and then resubmit without editing
+the checkout:
+
+```sh
+oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --manifest recovery.json
+oh-factory submit -c factory.toml --project demo --issue 3
+```
+
+The command checks the checkout lock, recorded identities and fingerprint. The operator's
+worker-exit evidence is required: an expired lease or available lock alone is insufficient.
+Recovery fingerprinting refuses directory entries reported by Git, including initialized
+submodules: the parent diff cannot bind their file contents. Preserve their work and state
+for manual reconciliation; do not remove submodules or partial files to bypass this gate.
+Reviewers require a clean checkout at their original input; their interrupted attempt is
+discarded but retained in history. Writers preserve partial files and unknown contributors.
+That preservation lasts until the stage completes, including no-contribution failures,
+provider cooldowns and resumed backoff waits; reset policy cannot erase reconciled work.
+Enrolled deliveries require a clean checkout and retain the original repair budget/receipts.
+Fresh discovery restarts wait until recovered work advances. A fingerprint mismatch can be
+resolved by restoring the recorded checkout; do not discard its recovery history.
+`smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,
+feature-scheduled or autofix jobs. Manual-job interruptions retain their existing behavior.
+
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

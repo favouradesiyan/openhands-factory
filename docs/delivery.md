@@ -348,5 +348,19 @@ preview without verification turns, edits, consumed attempts or remote writes.
 Initial unpublished delivery still runs locally as before. See the
 [reuse survey and implementation boundary](feedback-plan.md).
 
+Interrupted delivery stages and checks now require `reconcile-interrupted` before retry,
+including after Ctrl-C. Follow the manifest and explicit worker-drain procedure in
+[usage](usage.md). Reconciliation preserves the existing repair budget and attempt history;
+it does not prove executor shutdown automatically. Changed fingerprints must be restored
+before resuming, and fresh discovery evidence waits until recovery has advanced.
+
+Reconciliation first validates the saved workspace and branch. Interrupted checks must also
+be at their saved checked SHA. Preserve any moved head and restore the owned workspace,
+branch and checked SHA before generating a new manifest; mismatches are rejected without
+settling the work. Reconciliation also settles interrupted feedback child runs as blocked.
+Recovery receipts snapshot the current stage and reference the original attempt history,
+which stays in the attempts table; repeated recovery does not copy earlier receipts recursively.
+
+
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.
