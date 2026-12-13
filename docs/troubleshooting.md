@@ -88,7 +88,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
 | `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
 | `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. |
-| `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved. Inspect ownership and obtain new checks/review for approved changes. |
+| `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
 | `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |

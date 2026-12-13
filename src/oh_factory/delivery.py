@@ -662,8 +662,10 @@ class Delivery:
         source_finding = self.store.finding_for_issue(data["issue_identity"])
         self._check_requirements(fresh, data)
         self._admit(fresh, check_source=True, delivery_base=data["base_sha"])
-        if not source_finding and self.scm.remote_head(data["base"]) != data["base_sha"]:
-            raise StageBlocked("base changed before initial repair admission", "HeadMismatch")
+        # Ordinary issue evidence belongs to the pinned checkout, not today's main.
+        # Autofix reproduction freshness is checked separately by _admit above.
+        if not source_finding and not self.scm.remote_head(data["base"]):
+            raise StageBlocked("base unavailable before initial repair admission", "HeadMismatch")
         lease.check()
         expected = source if stage == "checks" else {
             k: getattr(source, k) for k in ("attempts", "input_sha", "evidence_id", "output")}
