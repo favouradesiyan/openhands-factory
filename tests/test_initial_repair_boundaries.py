@@ -570,3 +570,154 @@ def test_initial_dispatch_reconciliation_error_has_no_terminal_writes(initial, m
     assert calls == 2 and not d[3].calls
     assert snapshots == {name: [tuple(r) for r in store.db.execute(f'SELECT * FROM {name}')]
                          for name in tables}
+
+
+@pytest.mark.parametrize("code,retries,sdk,due", [
+    ("UsageLimit", 2, False, True), ("ProviderUnavailable", 1, False, False),
+    ("ProviderUnavailable", 0, False, True), ("ProviderUnavailable", 1, True, True),
+])
+def test_availability_never_releases_writer(initial, code, retries, sdk, due):
+    from oh_factory.fallback import ProviderFailure
+
+    d, _, factory = initial
+    cfg, store, _, agents, coord = d
+    cfg.profiles["planner"] = AcpProfile(kind="acp", provider="codex", model="plan-model",
+                                         num_retries=retries, fallback=["alternate"])
+    cfg.profiles["alternate"] = AcpProfile(kind="acp", provider="codex", model="other")
+    constructed, paths = [], []
+
+    def build(name, *args):
+        constructed.append(name)
+        return factory(name, *args)
+
+    def uncertain(workspace):
+        paths.append(workspace / "partial")
+        paths[-1].write_text("retained")
+        raise ProviderFailure("SECRET-FIXTURE", code, transient=True, sdk_retried=sdk)
+
+    coord.executor_factory = build
+    agents.hooks["planner"] = uncertain
+    stopped = submit(d)
+    job = stopped["job_id"]
+    assert stopped["error_code"] == "WorkspaceDrainRequired"
+    assert stopped["initial_repair"]["drain_required"] and not stopped["initial_repair"]["receipts"]
+    assert store.stages(job)[0].fallback_reason is None
+    assert store.contributing_models(job, "planner") == ["plan-model"]
+    assert bool(store.circuit("planner")) == due
+    outcomes = [a["outcome"] for a in store.attempt_log(job, "planner")]
+    assert outcomes.count("circuit") == int(due) and not {"retry", "fallback"}.intersection(outcomes)
+    assert store.db.execute("SELECT count(*) FROM stage_events WHERE event='circuit'").fetchone()[0] == int(due)
+    assert "SECRET-FIXTURE" not in "\n".join(store.db.iterdump())
+    assert submit(reopen(initial))["error_code"] == "WorkspaceDrainRequired"
+    assert paths[0].read_text() == "retained" and constructed == agents.calls == ["planner"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_pre_dispatch_quota_discloses_only_actual_backup(initial, monkeypatch, capsys, legacy):
+    from types import SimpleNamespace
+    from oh_factory import cli
+    from oh_factory.fallback import ProviderFailure
+    from test_delivery import enable
+
+    d, _, factory = initial
+    cfg, store, scm, agents, coord = d
+    enable(d)
+    cfg.profiles["planner"] = AcpProfile(kind="acp", provider="codex", model="plan-model",
+                                         fallback=["alternate"])
+    cfg.profiles["alternate"] = AcpProfile(kind="acp", provider="codex", model="other")
+    built = []
+
+    def unavailable(prompt, workspace, model, on_conversation, persistence_dir):
+        on_conversation("unavailable")
+        failure = ProviderFailure("SECRET-FIXTURE", "UsageLimit")
+        failure.stage_metadata = {"contributed": False}
+        raise failure
+
+    def build(name, *args):
+        built.append(name)
+        return SimpleNamespace(run_stage=unavailable) if name == "planner" else factory(name, *args)
+
+    coord.executor_factory = build
+    if legacy:
+        raw = ("planner", time.time() + 900, "UsageLimit: planner: SECRET-FIXTURE")
+        with store.db:
+            store.db.execute("INSERT INTO profile_circuits VALUES (?,?,?)", raw)
+    result = submit(d)
+    job = result["job_id"]
+    assert result["status"] == "published"
+    assert [n for n in built if n in ("planner", "alternate")] == (
+        ["alternate"] if legacy else ["planner", "alternate"])
+    row = store.stages(job)[0]
+    assert (row.profile, row.model, row.configured_profile, row.configured_model) == (
+        "alternate", "other", "planner", "plan-model")
+    assert row.conversation_id != "unavailable" and store.contributing_models(job, "planner") == ["other"]
+    if legacy:
+        assert row.fallback_reason == f"planner: unavailable until {raw[1]} (provider unavailable)"
+        assert tuple(store.db.execute("SELECT * FROM profile_circuits").fetchone()) == raw
+        assert store.circuits()[0]["reason"] == "provider unavailable"
+        for table in ("attempts", "stage_events"):
+            assert "SECRET-FIXTURE" not in repr(list(map(tuple, store.db.execute("SELECT * FROM " + table))))
+    else:
+        assert row.fallback_reason == "UsageLimit: planner: provider usage limit reached"
+    outcomes = [r["outcome"] for r in store.attempt_log(job, "planner")]
+    assert outcomes.count("fallback") == 1 and "circuit" not in outcomes
+    monkeypatch.setattr(cli, "load_config", lambda _: cfg)
+    cli._cmd_status(SimpleNamespace(job_id=job, config=None, state_db=None))
+    status = capsys.readouterr().out
+    for text in (status, scm.draft.body):
+        assert "planner/plan-model" in text and "other" in text and row.fallback_reason in text
+        assert "SECRET-FIXTURE" not in text
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_initial_restart_during_pre_dispatch_backoff(initial, monkeypatch, stale):
+    from oh_factory.fallback import ProviderFailure
+
+    d, _, factory = initial
+    cfg, store, _, agents, coord = d
+    job = "demo:issue-3"
+    cfg.profiles["planner"] = AcpProfile(kind="acp", provider="codex", model="plan-model", num_retries=1)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def unavailable(*args):
+        error = ProviderFailure("PRIVATE", "ProviderUnavailable", transient=True, retry_after=9)
+        error.stage_metadata = {"contributed": False}
+        raise error
+
+    def build(name, *args):
+        agent = factory(name, *args)
+        assert name == "planner"
+        agent.run_stage = unavailable
+        return agent
+
+    def interrupt(delay, lease):
+        assert delay == 9
+        raise KeyboardInterrupt
+
+    coord.executor_factory = build
+    coord._wait = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        submit(d)
+    row = store.stages(job)[0]
+    assert row.status == "pending" and row.attempts == 1
+    assert store.contributing_models(job, "planner") == [] and not store.circuits()
+    assert [a["attempt"] for a in store.attempt_log(job, "planner") if a["outcome"] == "retry"] == [1]
+    if stale:
+        # A later pending attempt cannot borrow the earlier proof.
+        store.start_attempt(job, "planner")
+        store.stage_metadata(job, "planner", {"contributed": False})
+    now += 3
+    resumed = reopen(initial)
+    waits = []
+    resumed[-1]._wait = lambda delay, lease: waits.append(delay)
+    result = submit(resumed)
+    assert result["initial_repair"]["receipts"] == []
+    if stale:
+        assert result["error_code"] == "WorkspaceDrainRequired"
+        assert not waits and not agents.calls
+    else:
+        assert result["status"] == "dry-run" and waits == [6]
+        assert agents.calls.count("planner") == 1
+        assert resumed[1].contributing_models(job, "planner") == ["plan-model"]
+        assert "clean_retry" not in result["initial_repair"]

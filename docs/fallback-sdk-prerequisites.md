@@ -47,12 +47,28 @@ a model at different endpoints retain truthful provenance. A later primary call
 records the primary again; response model evidence still determines independence.
 
 The initial prerequisite investigation missed two usable public boundaries:
-`ConversationRunError.original_exception` preserves structured ACP error data;
+local `ConversationRunError.original_exception` preserves structured ACP error data;
 `ACPAgent.step` runs after session initialization and can verify
 raw selection responses before sending a provider prompt. The executor extends
 that method and the per-attempt `_do_acp_prompt` hook without copying the SDK turn
 implementation. The latter is a version-specific compatibility boundary covered
 by actual SDK/ACP round-trip tests.
+
+## Isolated discovery on SDK and Agent Server 1.67.0
+
+The stock server accepts `ACPAgent` and rejects the local verified subclass.
+A completed conversation's `current_model_id` can echo the requested alias.
+Remote quota and overload events also lose typed request data. Only verified
+typed originals may trigger provider recovery. Rendered errors, transport
+loss and missing adapter identity block automatic recovery or approval.
+
+Credential-free checks cover the creation POST against the stock validator,
+the accepted-alias adapter fixture, SDK error rendering and status handling,
+and injected typed failures through a spawned worker and pipe. Positive backup
+proof uses a controlled executor. [Issue 16 remains open](issue-16-fallback-plan.md)
+until a server preserves both turn-bound identity and failure evidence through
+the whole path. These checks provide no live provider, SCM or runtime acceptance.
+Real reset and Retry-After payloads remain unverified.
 
 ## Configuration and behavior
 

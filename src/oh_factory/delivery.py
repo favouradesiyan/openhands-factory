@@ -641,9 +641,11 @@ class Delivery:
             dispatch = policy.get("dispatch")
             if dispatch and not (dispatch["stage"] == "implementer" and policy.get("commit_intent")):
                 row = rows[dispatch["stage"]]
-                no_start = row.status == "pending" or (row.status == "blocked" and
-                    policy.get("clean_retry") == {"proof_version": 1, "stage": row.stage, "attempt": row.attempts})
-                if not no_start or row.attempts != dispatch["after_attempt"]:
+                clean = policy.get("clean_retry") == {"proof_version": 1, "stage": row.stage, "attempt": row.attempts}
+                unchanged = row.attempts == dispatch["after_attempt"]
+                no_start = unchanged and (row.status == "pending" or (row.status == "blocked" and clean))
+                backoff = row.status == "pending" and row.attempts > dispatch["after_attempt"] and clean
+                if not (no_start or backoff):
                     raise StageBlocked("writer outcome lacks a saved artifact checkpoint", "WorkspaceDrainRequired")
         while True:
             try:

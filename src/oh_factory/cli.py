@@ -94,7 +94,7 @@ def _cmd_status(args) -> int:
         if r.fallback_reason:
             print(f"  fallback: {r.fallback_reason}")
         for attempt in store.attempt_log(args.job_id, r.stage):
-            if attempt["outcome"] in ("fallback", "retry"):
+            if attempt["outcome"] in ("fallback", "retry", "circuit"):
                 print(f"  {attempt['outcome']}: {attempt['detail']}")
     for circuit in store.circuits():
         print(f"circuit {circuit['profile']} unavailable_until={circuit['unavailable_until']} {circuit['reason']}")

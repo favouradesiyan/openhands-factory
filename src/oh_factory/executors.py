@@ -247,7 +247,12 @@ def _persist(d: Path | None) -> str | None:
     return str(d) if d else None
 
 
-def _classify(exc: BaseException, label: str, *, in_turn=False) -> Exception:
+@dataclass
+class RemoteDispatch:
+    started: bool = False
+
+
+def _classify(exc: BaseException, label: str, *, in_turn=False, remote=False) -> Exception:
     """Turn auth/launch/timeout failures into actionable StageBlocked errors.
 
     ``Conversation.run()`` wraps in-turn failures in ``ConversationRunError``, so
@@ -255,19 +260,28 @@ def _classify(exc: BaseException, label: str, *, in_turn=False) -> Exception:
     """
     if isinstance(exc, ConversationRunError):
         if isinstance(exc.original_exception, Exception):
-            return _classify(exc.original_exception, label, in_turn=in_turn)
+            original = _classify(exc.original_exception, label, in_turn=in_turn, remote=remote)
+            if not remote or isinstance(original, StageBlocked) or exc.conversation_error is None:
+                return original
+        # The remote event contains rendered detail, never a typed provider failure.
+        if remote or label.startswith("acp:"):
+            return StageBlocked(f"{label}: conversation failed", "ConversationRunError")
         err = exc.conversation_error
         return StageBlocked(f"{label}: {err.detail if err else exc}",
                             err.code if err else "ConversationRunError")
+    if remote and isinstance(exc, (ConnectionError, EOFError, OSError)):
+        return StageBlocked("isolated conversation unavailable", "IsolationUnavailable")
     failure = acp_failure(exc, label, in_turn=in_turn) if label.startswith("acp:") else None
     if failure:
         return failure
     if isinstance(exc, RequestError) and exc.code == -32000:
         return StageBlocked(
-            f"{label}: the provider reports it is not signed in ({exc}). Sign in on "
+            f"{label}: the provider reports it is not signed in. Sign in on "
             f"this host (e.g. `codex login`, or export the approved API key) and retry.",
             "ACPAuthRequired",
         )
+    if isinstance(exc, RequestError):
+        return StageBlocked(f"{label}: unclassified provider failure", "Blocked")
     if isinstance(exc, AuthenticationError) or "authentication" in type(exc).__name__.lower():
         return StageBlocked(
             f"{label}: the LLM endpoint rejected the credentials ({exc}). Check the "
@@ -286,7 +300,8 @@ def _classify(exc: BaseException, label: str, *, in_turn=False) -> Exception:
     return exc if isinstance(exc, Exception) else RuntimeError(str(exc))
 
 
-def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist: str | None, before_run=None) -> StageResult:
+def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist: str | None,
+                before_run=None, remote=None) -> StageResult:
     """Send one message, run to completion, and map any non-success to StageBlocked."""
     cid = str(conversation.id)
     on_conversation(cid)
@@ -294,20 +309,24 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
         conversation.send_message(prompt)
         if before_run:
             before_run()
+        if remote is not None:
+            remote.started = True
         conversation.run()
     except Exception as exc:
-        raise _classify(exc, label, in_turn=getattr(conversation.agent, "turn_started", False)) from exc
+        started = remote.started if remote is not None else getattr(conversation.agent, "turn_started", False)
+        raise _classify(exc, label, in_turn=started, remote=remote is not None) from exc
     events = list(conversation.state.events)
     errors = [e for e in events if isinstance(e, ConversationErrorEvent)]
     if errors:
+        if remote is not None or label.startswith("acp:"):
+            raise StageBlocked(f"{label}: conversation failed", "ConversationRunError")
         raise StageBlocked(f"{label}: {errors[-1].detail}", errors[-1].code)
     output = get_agent_final_response(events)
     status = conversation.state.execution_status
     if status != ConversationExecutionStatus.FINISHED:
         # Idle timeouts and stuck loops end run() without raising.
         raise StageBlocked(
-            f"{label}: run ended as {status.value!r}, not finished. Last output: "
-            f"{output[:500]!r}",
+            f"{label}: run ended as {status.value!r}, not finished.",
             "ACPTimeout" if label.startswith("acp:") and status == ConversationExecutionStatus.ERROR
                 and output.startswith("ACP prompt timed out") else f"Run{status.value.title()}",
         )
@@ -318,14 +337,23 @@ def _drive_turn(conversation, prompt: str, on_conversation, label: str, persist:
     )
 
 
-def _metadata(conversation, models=None, contributed=True, rejected=False):
+def _metadata(conversation, models=None, contributed=True, rejected=False, remote=None):
+    stats = getattr(conversation, "conversation_stats", None)
+    metrics = stats.get_combined_metrics() if stats is not None else None
+    usage = metrics.accumulated_token_usage if metrics is not None and metrics.token_usages else None
+    accounting = {
+        "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
+            "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
+        "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None,
+    }
+    if remote is not None:
+        return {"model": None, "models": [None] if remote.started else [],
+                "contributed": remote.started, **accounting}
     agent = getattr(conversation, "agent", None)
     model = (agent.verified_model_id if isinstance(agent, VerifiedACPAgent)
              else getattr(agent, "current_model_id", None))
     contributed = getattr(agent, "turn_started", contributed)
     api_models = models is not None
-    stats = getattr(conversation, "conversation_stats", None)
-    metrics = stats.get_combined_metrics() if stats is not None else None
     if api_models:
         # Every successful SDK call records a response latency, including auxiliary calls.
         if metrics is not None and len(metrics.response_latencies) > len(models):
@@ -338,36 +366,33 @@ def _metadata(conversation, models=None, contributed=True, rejected=False):
     else:
         models = (agent.turn.get("models", [model]) if isinstance(agent, VerifiedACPAgent)
                   else [model]) if contributed else []
-    usage = metrics.accumulated_token_usage if metrics is not None and metrics.token_usages else None
     return {"model": model, "models": list(dict.fromkeys(models)), "contributed": contributed,
             **({"model_identity_source": ACP_IDENTITY_SOURCE}
                if isinstance(agent, VerifiedACPAgent) and contributed else {}),
-            "tokens": usage.model_dump(include={"prompt_tokens", "completion_tokens",
-                "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"}) if usage else None,
-            "cost": metrics.accumulated_cost if metrics is not None and metrics.costs else None}
+            **accounting}
 
 
 def _drive(conversation, prompt, on_conversation, label, persist, *, models=None,
-           requested=None, forbidden=()):
+           requested=None, remote=None):
     contributed = False
 
     def before_run():
         nonlocal contributed
-        if label.startswith("acp:") and not isinstance(conversation.agent, VerifiedACPAgent):
+        if remote is None and label.startswith("acp:") and not isinstance(conversation.agent, VerifiedACPAgent):
             actual = getattr(conversation.agent, "current_model_id", None)
             if requested and actual != requested:
                 raise StageBlocked(f"{label}: requested {requested!r}, effective {actual!r}", "ModelMismatch")
-            if forbidden and (not actual or actual in forbidden):
-                raise StageBlocked("independent review requires a verified different model", "ModelConflict")
+            raise StageBlocked("ACP adapter identity evidence unavailable", "ModelIdentityMissing")
         contributed = True
 
     try:
-        result = _drive_turn(conversation, prompt, on_conversation, label, persist, before_run)
+        result = _drive_turn(conversation, prompt, on_conversation, label, persist, before_run, remote)
     except BaseException as exc:
-        exc.stage_metadata = _metadata(conversation, models, contributed,
-                                       rejected=getattr(exc, "code", None) == "ApiAuthRequired")
+        # Fetching remote stats can fail again and mask the original typed error.
+        exc.stage_metadata = _metadata(conversation if remote is None else None, models, contributed,
+                                       rejected=getattr(exc, "code", None) == "ApiAuthRequired", remote=remote)
         raise
-    result.metadata = _metadata(conversation, models, contributed)
+    result.metadata = _metadata(conversation, models, contributed, remote=remote)
     if label.startswith("acp:") and requested and result.metadata["model"] != requested:
         error = StageBlocked("effective ACP model changed during the stage", "ModelMismatch")
         error.stage_metadata = result.metadata
@@ -525,17 +550,20 @@ class AcpExecutor:
         self.on_metadata = self.before_prompt = None
         self.conversation = self.outcome = None
 
-    def build_agent(self, model: str | None) -> ACPAgent:
+    def build_agent(self, model: str | None, *, remote=False) -> ACPAgent:
         p = self.profile
-        return VerifiedACPAgent(
-            required_model=model or p.model, forbidden_models=self.independent_models,
-            identity_callback=self.on_metadata, prompt_guard=self.before_prompt,
+        options = dict(
             acp_command=p.argv,
             acp_server=p.provider,
             acp_model=model or p.model,
             acp_startup_timeout=p.startup_timeout,
             acp_prompt_timeout=p.prompt_timeout,
         )
+        if remote:
+            return ACPAgent(**options)
+        return VerifiedACPAgent(
+            required_model=model or p.model, forbidden_models=self.independent_models,
+            identity_callback=self.on_metadata, prompt_guard=self.before_prompt, **options)
 
     def secrets(self) -> dict[str, str]:
         """Per-conversation credentials; these override ambient environment."""
@@ -577,8 +605,7 @@ class AcpExecutor:
                 persistence_dir=_persist(persistence_dir),
             )
             result = _drive(conversation, prompt, on_conversation, f"acp:{self.name}",
-                            _persist(persistence_dir), requested=model or self.profile.model,
-                            forbidden=self.independent_models)
+                            _persist(persistence_dir), requested=model or self.profile.model)
             result.evidence["model_identity_source"] = "acp_config_option_response"
             self.outcome = result.metadata
             return result

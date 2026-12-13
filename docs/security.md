@@ -73,6 +73,13 @@ over. [Issue #26](https://github.com/favouradesiyan/openhands-factory/issues/26)
 the private-checkout/live runtime pilot remain required for unattended publication.
 The Automation wrapper currently fails closed for enabled publication.
 
+Discovery worker errors carry allowlisted codes and typed flags, validated
+timing and, only before dispatch, proof of no contribution. The coordinator
+records fixed provider reasons. A rendered exception, an accepted alias or
+a refreshed SDK model field cannot prove provider failure or turn identity.
+When reading older cooldowns, the factory displays only a recognized code or
+`provider unavailable`. Historical records and raw SDK logs remain untouched.
+
 Keep config, installed code, DB and parent directories operator-owned. Review
 retention/access for raw conversation files: dashboard redaction is a presentation
 layer, not proof that persisted SDK logs contain no sensitive data. Keep the dashboard

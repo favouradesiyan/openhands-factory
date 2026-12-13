@@ -20,7 +20,12 @@ The example Codex profiles request `gpt-6.1-sol` and `gpt-6-astra`, which were
 verified with the earlier native client. The newer `gpt-6.2-*` IDs require the
 updated native client described below. Cache membership is not evidence that
 a session honored its model selection.
-The ACP server's `session/set_config_option` response must report a model matching
+For isolated discovery on 1.67.0 use API roles with response-backed proof.
+An ACP backup alias can resolve to the hunter's model even when a completed
+conversation reports the alias. The factory rejects legacy `acp-live` proofs
+and blocks approval without adapter evidence tied to that completed turn.
+
+For local execution the ACP server's `session/set_config_option` response must report a model matching
 the requested ID before every agent turn. SDK `current_model_id` can echo an accepted
 request and is not independent proof. A missing protocol identity blocks with
 `ModelIdentityMissing`; a substituted ID blocks with `ModelMismatch`. Model updates

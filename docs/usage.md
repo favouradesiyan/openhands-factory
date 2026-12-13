@@ -183,6 +183,19 @@ normal repair rounds and two buffer rounds. Invalid review formatting retries th
 reviewer only. Authors and reviewers receive chronological feedback. Model outages
 have a separate retry/fallback policy and do not replenish repair budgets.
 
+In `status`, a `retry` records a scheduled wait. A `fallback` records a handoff
+decision or a skipped candidate. A `circuit` attempt records a cooldown while
+handoff is blocked. The active list shows each profile's expiry across jobs.
+After expiry another eligible job may use that profile. If the original job
+shows `WorkspaceDrainRequired`, stop intake and follow the
+[drain guidance](troubleshooting.md) even after the cooldown ends.
+
+For isolated discovery use API roles with distinct response-backed models.
+Successful turns retain SDK-reported token counts and cost when available.
+Only the completion response can establish the API model's identity.
+On SDK 1.67.0 an ACP turn can finish without proving its model. Check availability
+or change the affected role before retrying discovery.
+
 After resolving a recoverable external condition, retry **the same** `submit` and
 job ID with the original state/workspace. Completed evidence is reused only when
 its inputs still match. Ordinary `tick` skips most blocked deliveries. It rechecks ordinary GitHub

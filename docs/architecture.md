@@ -46,11 +46,17 @@ adapter through `ACPAgent`. Each role has an ordered same-kind fallback chain.
 Reviewers exclude every retained author contributor, including partial attempts.
 A fresh profile name or new conversation does not make the same model independent.
 
-ACP selection is checked against the raw server `session/set_config_option`
+Local ACP selection is checked against the raw server `session/set_config_option`
 response before each turn. Unknown, conflicting or changed identity fails closed.
 API reviewers validate model identity from responses. Requested settings, effective
 identity and contributing attempts are distinct state. Legacy unknown provenance
 cannot become approved merely by rerunning a different model.
+
+Isolated discovery serializes the SDK's stock `ACPAgent` for Agent Server.
+Sending a message queues it with `run=False`. Immediately before triggering
+`run()`, the worker marks possible contribution. From then on even a failed
+trigger retains unknown authorship unless the completed response proves identity.
+SDK 1.67.0 exports no equivalent of the local adapter checks.
 
 ## State, leases and repair
 
@@ -71,7 +77,10 @@ An expired lease is not proof that an agent process stopped. Uncertain writers o
 checks require `WorkspaceDrainRequired`; replacing them safely is the remaining
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) runtime gate.
 Provider fallback handles availability only when the attempt's contribution and
-handoff state permit it. It cannot skip this boundary.
+handoff state permit it. A separate transaction checks the owning lease
+(including a parent scan lease), saves the cooldown and records a `circuit`
+attempt and event before an initial writer stops for drain. Ordinary fallback
+records its reason and circuit together. Neither path grants a repair round.
 
 ## Publication and restart reconciliation
 

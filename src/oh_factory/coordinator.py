@@ -15,7 +15,7 @@ from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
 from .environment import agent_environment, gitlab_environment
-from .fallback import ProviderFailure, FALLBACK_CODES, conflicts
+from .fallback import ProviderFailure, FALLBACK_CODES, PROVIDER_REASONS, conflicts, safe_failure
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
 
@@ -273,9 +273,11 @@ class Coordinator:
             lease.check()
         no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts)) if reset else False
         delivery = self.store.delivery(job_id) or {}
+        initial = delivery.get("initial_repair") if not delivery.get("draft_url") else None
         repair_epoch = len(delivery.get("repairs", []))
         initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
+        ownership = (lease.job_id, lease.owner) if lease else None
         dispatch_no_contribution = True
         for name in chain:
             profile = self.config.profiles[name]
@@ -283,13 +285,13 @@ class Coordinator:
             if (require_independent and not defer_assignment
                     and conflicts(model, forbidden, api=True)):
                 last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
-                self.store.fallback(job_id, stage, name, str(last_error))
+                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership)
                 continue
             circuit = self.store.circuit(name)
             if circuit:
                 last_error = StageBlocked(f"{name}: unavailable until {circuit['unavailable_until']} "
                                           f"({circuit['reason']})", "ProfileUnavailable")
-                self.store.fallback(job_id, stage, name, str(last_error))
+                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership)
                 continue
             # API per-call fallback belongs to the SDK, never this stage loop.
             retries = profile.num_retries if isinstance(profile, AcpProfile) else 0
@@ -306,12 +308,11 @@ class Coordinator:
                     lease.check()
                 executor = None
                 entered = False
-                attempt_started = False
+                attempt = None
                 try:
                     if not self.skip_preflight and executor_factory is None:
                         check_profile(name, profile, self.env)
-                    self.store.start_attempt(job_id, stage, profile=name)
-                    attempt_started = True
+                    attempt = self.store.start_attempt(job_id, stage, profile=name)
                     no_retained_work = False
                     with agent_environment(env):
                         executor = (executor_factory or self.executor_factory)(name, profile, env)
@@ -370,7 +371,13 @@ class Coordinator:
                          "requested_model": requested[1], "usage": result.metadata})
                     return next(r for r in self.store.stages(job_id) if r.stage == stage)
                 except BaseException as exc:
-                    if attempt_started and getattr(exc, "stage_metadata", {}).get("contributed") is not False:
+                    cause = exc
+                    if isinstance(exc, ProviderFailure):
+                        exc = safe_failure(cause, name)
+                        exc.__cause__ = cause
+                        if hasattr(cause, "stage_metadata"):
+                            exc.stage_metadata = cause.stage_metadata
+                    if attempt is not None and getattr(exc, "stage_metadata", {}).get("contributed") is not False:
                         dispatch_no_contribution = False
                     exc.dispatch_no_contribution = dispatch_no_contribution
                     if lease:
@@ -389,36 +396,55 @@ class Coordinator:
                     if isinstance(profile, ApiProfile):
                         if executor is None and getattr(exc, "code", None) == "ApiKeyMissing":
                             last_error = exc
-                            self.store.fallback(job_id, stage, name, f"ApiKeyMissing: {exc}")
+                            self.store.fallback(job_id, stage, name, f"ApiKeyMissing: {exc}", lease=ownership)
                             break
-                        raise
-                    if not isinstance(exc, ProviderFailure) and getattr(exc, "code", None) not in FALLBACK_CODES:
-                        raise
+                        raise exc
+                    provider = isinstance(exc, ProviderFailure)
+                    if not provider and getattr(exc, "code", None) not in FALLBACK_CODES:
+                        raise exc
                     last_error = exc
-                    if delivery.get("initial_repair") and not delivery.get("draft_url") and not dispatch_no_contribution:
-                        raise StageBlocked("uncertain writer must drain before retry or fallback",
-                                           "WorkspaceDrainRequired") from exc
+                    retryable = (provider and exc.code != "UsageLimit" and exc.transient
+                                 and not exc.sdk_retried and retry < retries)
+                    until = None
+                    if provider and exc.code in PROVIDER_REASONS and not retryable:
+                        now = time.time()
+                        until = exc.reset_at if exc.reset_at and exc.reset_at > now else now + profile.cooldown
+                    if initial and not dispatch_no_contribution:
+                        message = "uncertain writer must drain before retry or fallback"
+                        if until is not None:
+                            try:
+                                self.store.trip_circuit(job_id, stage, name, exc.code, until, lease=ownership)
+                            except Exception as write_error:
+                                if getattr(write_error, "code", None) == "LeaseLost":
+                                    raise
+                                # Keep the durable drain gate even if terminal writes recover first.
+                                message = "could not save provider cooldown. " + message
+                                cause = write_error
+                        drain = StageBlocked(message, "WorkspaceDrainRequired")
+                        drain.dispatch_no_contribution = dispatch_no_contribution
+                        drain.no_retained_work = no_retained_work
+                        raise drain from cause
                     if lease:
                         lease.check()
                     if reset:
                         self._baseline(job_id, stage, workspace, restore=True)
                         no_retained_work = exc.no_retained_work = True
-                    if (isinstance(exc, ProviderFailure) and exc.transient and not exc.sdk_retried
-                            and retry < retries):
+                    if retryable:
                         delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
+                        clean_retry = None
+                        if initial and dispatch_no_contribution and attempt is not None:
+                            clean_retry = (row.attempts, attempt)
                         # Record before waiting; a restart does not erase a failed attempt.
                         self.store.log_attempt(job_id, stage, "retry", json.dumps(
                             {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
                              "initial_revision": initial_epoch,
-                             "not_before": time.time() + delay}))
+                             "not_before": time.time() + delay}), lease=ownership, clean_retry=clean_retry)
                         if lease:
                             lease.check()
                         self._wait(delay, lease)
                         continue
-                    until = None
-                    if isinstance(exc, ProviderFailure) and exc.code in ("UsageLimit", "ProviderUnavailable"):
-                        until = exc.reset_at if exc.reset_at and exc.reset_at > time.time() else time.time() + profile.cooldown
-                    self.store.fallback(job_id, stage, name, f"{getattr(exc, 'code', type(exc).__name__)}: {exc}", until)
+                    self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
+                                        code=exc.code, lease=ownership)
                     break
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
         error.no_retained_work = no_retained_work

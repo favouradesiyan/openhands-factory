@@ -1,6 +1,7 @@
 """Discovery keeps its isolated executor and runtime proof during profile fallback."""
 
 import json
+import time
 
 import pytest
 
@@ -103,3 +104,72 @@ def test_owned_restart_keeps_unknown_contributors_and_attempts(autofix, monkeypa
         assert row.attempts == before[row.stage].attempts
         assert row.models == before[row.stage].models
         assert [dict(a) for a in factory.store.attempt_log(job, row.stage)] == history[row.stage]
+
+
+def _spawn_quota(connection, host, key, name, profile, env, prompt, model, iterations, deadline):
+    """Inject a typed original at the SDK boundary in a real spawned process."""
+    import openhands.sdk
+    import openhands.sdk.workspace
+    from acp.exceptions import RequestError
+    from oh_factory.discovery import _remote_turn
+
+    class Conversation:
+        id = "unavailable-primary"
+        def __init__(self, **kwargs):
+            self.agent = kwargs["agent"]
+        def send_message(self, prompt):
+            if host == "before":
+                self.fail()
+        def fail(self):
+            raise RequestError(-32603, "PRIVATE", {"codexErrorInfo": "usageLimitExceeded"})
+        def run(self):
+            self.fail()
+        def close(self):
+            pass
+
+    openhands.sdk.Conversation = Conversation
+    openhands.sdk.workspace.RemoteWorkspace = lambda **kw: None
+    _remote_turn(connection, host, key, name, profile, env, prompt, model, iterations, deadline)
+
+
+@pytest.mark.parametrize("role,phase", [("hunter", "before"), ("verifier", "before"), ("verifier", "during")])
+def test_spawned_quota_preserves_independence(autofix, monkeypatch, role, phase):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from oh_factory import discovery
+
+    f, sandbox, *_ = autofix
+    profiles = f.c.config.profiles
+    profiles[role] = AcpProfile(kind="acp", provider="codex", model="primary", auth="api_key",
+                                fallback=["backup"])
+    profiles["backup"] = AcpProfile(kind="acp", provider="codex", model="independent", auth="api_key")
+    f.c.agent_env["OPENAI_API_KEY"] = "fixture-only"
+    built = []
+    original = sandbox.executor
+
+    @contextmanager
+    def workspace(self):
+        yield SimpleNamespace(host=phase, api_key="workspace-only")
+
+    def executor(self, name, profile, env):
+        built.append(name)
+        if name == role:
+            isolated = discovery.DiscoverySandbox(self.source, f.policy, time.time() + 60, env)
+            return isolated.executor(name, profile, env)
+        # The fixture supplies completed response evidence independently of the stock ACP transport.
+        return original(self, role if name == "backup" else name, profile, env)
+
+    monkeypatch.setattr(discovery, "_remote_turn", _spawn_quota)
+    monkeypatch.setattr(discovery.DiscoverySandbox, "workspace", workspace)
+    monkeypatch.setattr(sandbox, "executor", executor)
+    f.discover()
+    finding, = f.store.findings("demo")
+    assert f.store.circuit(role)["reason"] == "UsageLimit"
+    assert built == (["hunter", "backup", "verifier"] if role == "hunter" else ["hunter", "verifier", "backup"])
+    row = f.store.db.execute("SELECT * FROM stages WHERE role=?", (role,)).fetchone()
+    assert row["profile"] == "backup"
+    if phase == "before":
+        assert finding["status"] == "verified" and json.loads(row["models"]) == ["independent"]
+    else:
+        assert finding["error_code"] == "ModelConflict" and None in json.loads(row["models"])
+    assert "PRIVATE" not in "\n".join(f.store.db.iterdump())
