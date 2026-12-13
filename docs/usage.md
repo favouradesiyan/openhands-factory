@@ -12,8 +12,9 @@ desktop backend, because a localhost-only desktop cannot receive public webhooks
 
 ## 1. Install on a clean Mac
 
-Install Python 3.12 or later, Git and, for GitHub delivery, GitHub CLI (`gh`). Install
-Node.js/`npx` for the SDK's default ACP commands. Use the official installers or
+Install Python 3.12 or later, Git and, for GitHub publication, issue creation and
+job-log reads, GitHub CLI (`gh`). JSON reads use the pinned in-process transport.
+Install Node.js/`npx` for the SDK's default ACP commands. Use the official installers or
 your organization's package manager; do not install tools inside the application
 bundle of Agent Canvas. Follow [OpenHands SDK setup](https://docs.openhands.dev/sdk)
 for its supported runtime requirements.
@@ -250,3 +251,6 @@ cron misses sleep-time ticks. After wake/restart, inspect status before retrying
 a missed schedule does not authorize stealing a live workspace or resetting a
 lease. For reliable service use an always-on managed runner after the handoff gate
 and live pilot pass. Keep scheduling and retry policy separate.
+
+The GitHub JSON transport change has credential-free verification only; live GitHub
+acceptance is a later maintainer step.

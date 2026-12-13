@@ -102,8 +102,8 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | Code | Meaning and recovery |
 | --- | --- |
 | `SCMConfigInvalid` | Tracker configuration is unsupported/invalid. Correct repo, API root and token-variable mapping. |
-| `SCMAuthRequired` | Publisher credentials missing/rejected. Restore scoped access in the coordinator, not agent environments. |
-| `SCMFailed` | Tracker/API request failed. Inspect response details, permissions, connectivity and rate limits without exposing tokens. |
+| `SCMAuthRequired` | Publisher credentials missing/rejected; GitHub GET 401 or 403 that is not a rate limit. Restore scoped access in the coordinator, not agent environments. |
+| `SCMFailed` | Tracker/API request failed. GitHub reads include rate limits (retry later), timeouts, malformed HTTP/JSON or issue/review/check/workflow records, the 100-page bound, incomplete, changing or conflicting check-run/job inventories, and refused redirects. Check connectivity and retry transient failures; investigate persistent malformed responses without exposing tokens. |
 | `IneligibleIssue` | Issue is closed, lacks the exact ready label or otherwise fails admission. Re-establish explicit admission only if the work is still intended. |
 | `RequirementsChanged` | Issue/spec changed after intake. Reconcile saved requirements and get fresh implementation/check/review evidence. |
 | `SourceMismatch` | Saved source/project binding differs or legacy identity is missing. Use trusted historical numeric evidence; never infer ownership from a reused path. |
@@ -181,3 +181,6 @@ log; classify it as availability, task failure or uncertain writer ownership bef
 retrying. Unknown errors must not be converted into an approval or unbounded retry.
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
+
+GitHub JSON transport verification is credential-free; live GitHub acceptance is a later
+maintainer step.

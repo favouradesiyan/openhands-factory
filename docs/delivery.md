@@ -14,8 +14,9 @@ See [OpenHands station interoperability](interop.md) for triage, review and
 watchdog integration, current handoff limits and revision ownership.
 
 Start with [examples/github.toml](../examples/github.toml). Set the allowlisted `repo`,
-explicit model IDs and check commands for your sandbox. Install `git` and `gh` and
-export the configured publisher token and agent API keys on the trusted runner.
+explicit model IDs and check commands for your sandbox. Install `git` and `gh`
+(required for publication, issue creation and job logs; JSON reads use the pinned
+in-process transport) and export the configured publisher token and agent API keys on the trusted runner.
 The publisher needs issue/PR read access, contents write, and pull-request write.
 `workspace` is the parent of isolated task checkouts, not a checkout to modify.
 Keep both the SQLite database and workspaces on persistent disk.
@@ -346,3 +347,6 @@ With `publication = "dry-run"`, feedback on an already published draft records a
 preview without verification turns, edits, consumed attempts or remote writes.
 Initial unpublished delivery still runs locally as before. See the
 [reuse survey and implementation boundary](feedback-plan.md).
+
+The GitHub JSON transport change has credential-free verification only; live GitHub
+acceptance is a later maintainer step.

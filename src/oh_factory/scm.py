@@ -9,11 +9,14 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, urlsplit
 
 from .errors import StageBlocked
+from ._vendor import github_client
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 from ._vendor.feedback_checks import DeliveryWatchdog, ReviewChecks
 
@@ -158,12 +161,10 @@ class GitHub(GitRemote):
         self.env["GH_PROMPT_DISABLED"] = "1"
         self.remote = f"https://github.com/{repo}.git"
 
-    def _api(self, path, method="GET", data=None, pages=False, raw=False, issue_create=False):
+    def _api(self, path, method="GET", data=None, raw=False, issue_create=False):
         command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
         if issue_create:
             command.append("--include")
-        if pages:
-            command += ["--paginate", "--slurp"]
         if data is not None:
             command += ["--input", "-"]
         try:
@@ -209,11 +210,167 @@ class GitHub(GitRemote):
                                "SCMAuthRequired" if denied else "SCMFailed")
         return json.loads(result.stdout)
 
+    @staticmethod
+    def _malformed(resource):
+        return StageBlocked(f"GitHub returned a malformed {resource} response", "SCMFailed")
+
+    def _read_error(self, error, resource):
+        code = "SCMFailed"
+        if isinstance(error, HTTPError):
+            status = error.code
+            headers = {k.lower(): v for k, v in (error.headers or {}).items()}
+            limited = headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
+            try:
+                if status in (403, 429):
+                    try:
+                        limited |= bool(re.search(rb"rate[ -]?limit", error.read(4096), re.IGNORECASE))
+                    except (OSError, HTTPException, ValueError):
+                        pass
+            finally:
+                error.close()
+            if status == 401:
+                code, message = "SCMAuthRequired", "GitHub GET failed (HTTP 401); check publisher token"
+            elif status == 429 or status == 403 and limited:
+                message = f"GitHub GET rate limited (HTTP {status}); retry later"
+            elif status == 403:
+                code, message = "SCMAuthRequired", "GitHub GET failed (HTTP 403); check token scope"
+            else:
+                message = f"GitHub GET failed (HTTP {status})"
+        elif isinstance(error, github_client.RedirectRefused):
+            message = "GitHub redirected a read away from https://api.github.com; request refused"
+        elif isinstance(error, HTTPException):
+            message = "GitHub returned a malformed HTTP response; retry later"
+        elif isinstance(error, (URLError, OSError)):
+            message = "GitHub request could not run; check connectivity"
+        elif isinstance(error, RuntimeError):
+            message = "GitHub pagination exceeded 100 pages; retry later"
+        else:
+            message = f"GitHub returned a malformed {resource} response"
+        raise StageBlocked(message, code) from None
+
+    def _get(self, path, resource, params=None):
+        try:
+            return github_client.github_request(self.token, "GET", "/" + path, params=params)[0]
+        except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+            self._read_error(error, resource)
+
+    def _list(self, path, resource, params):
+        try:
+            return github_client.github_paginate(self.token, "/" + path, params)
+        except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+            self._read_error(error, resource)
+
+    def _wrapped_pages(self, path, resource, params, key):
+        records, total = {}, None
+        for page in range(1, 101):
+            try:
+                data, headers = github_client.github_request(
+                    self.token, "GET", "/" + path, params={**params, "per_page": 100, "page": page})
+            except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+                self._read_error(error, resource)
+            if (not isinstance(data, dict) or not isinstance(data.get(key), list)
+                    or type(data.get("total_count")) is not int or data["total_count"] < 0):
+                raise self._malformed(resource)
+            if total is not None and total != data["total_count"]:
+                raise StageBlocked(f"GitHub returned an incomplete {key} inventory; retry later", "SCMFailed")
+            total = data["total_count"]
+            batch = data[key]
+            for record in batch:
+                if not isinstance(record, dict) or type(record.get("id")) is not int:
+                    raise self._malformed(resource)
+                self._feedback_record(record, key)
+                if record["id"] in records and records[record["id"]] != record:
+                    raise StageBlocked(f"GitHub returned a conflicting {key} inventory; retry later", "SCMFailed")
+                records[record["id"]] = record
+            if (github_client._has_next(headers)
+                    or batch and (len(batch) >= 100 or len(records) < total)):
+                continue
+            if len(records) != total:
+                raise StageBlocked(f"GitHub returned an incomplete {key} inventory; retry later", "SCMFailed")
+            return list(records.values())
+        raise StageBlocked("GitHub pagination exceeded 100 pages; retry later", "SCMFailed")
+
+    def _fields(self, data, resource, *, required=(), optional=()):
+        if not isinstance(data, dict):
+            raise self._malformed(resource)
+        for key, kind in required:
+            if key not in data or type(data[key]) is not kind:
+                raise self._malformed(resource)
+        for key, kind in optional:
+            if data.get(key) is not None and type(data[key]) is not kind:
+                raise self._malformed(resource)
+
+    def _read_issue(self, data, resource):
+        self._fields(data, resource, required=(("number", int), ("title", str), ("html_url", str),
+                     ("state", str), ("labels", list)), optional=(("body", str),))
+        for label in data["labels"]:
+            self._fields(label, resource, required=(("name", str),))
+        if "body" not in data:
+            raise self._malformed(resource)
+        return self._issue(data)
+
+    def _read_draft(self, data, resource):
+        self._fields(data, resource, required=(("number", int), ("html_url", str), ("state", str),
+                     ("draft", bool), ("base", dict), ("head", dict)),
+                     optional=(("body", str), ("merged_at", str)))
+        self._fields(data["base"], resource, required=(("ref", str), ("repo", dict)))
+        self._fields(data["base"]["repo"], resource, required=(("full_name", str),))
+        self._fields(data["head"], resource, required=(("ref", str), ("sha", str)), optional=(("repo", dict),))
+        if data["head"].get("repo") is not None:
+            self._fields(data["head"]["repo"], resource, required=(("full_name", str),))
+        if "body" not in data or "repo" not in data["head"]:
+            raise self._malformed(resource)
+        return self._draft(data)
+
+    def _feedback_record(self, record, resource):
+        self._fields(record, resource, required=(("id", int),))
+        if record["id"] <= 0:
+            raise self._malformed(resource)
+        if resource in ("reviews", "comments"):
+            self._fields(record, resource, optional=tuple((k, str) for k in
+                         ("body", "commit_id", "original_commit_id", "state")) + (("user", dict),))
+            if record.get("user") is not None:
+                self._fields(record["user"], resource, optional=(("login", str), ("id", int), ("type", str)))
+        elif resource == "check_runs":
+            self._fields(record, resource, required=(("head_sha", str), ("name", str), ("app", dict)),
+                         optional=tuple((k, str) for k in ("status", "conclusion", "started_at", "html_url"))
+                         + (("check_suite", dict),))
+            self._fields(record["app"], resource, required=(("slug", str), ("id", int)), optional=(("name", str),))
+            if (not record["name"].strip() or not record["app"]["slug"].strip()
+                    or record["app"]["slug"] != record["app"]["slug"].strip() or record["app"]["id"] <= 0):
+                raise self._malformed(resource)
+            if record.get("check_suite") is not None:
+                self._fields(record["check_suite"], resource, optional=(("id", int),))
+                if record["check_suite"].get("id") is not None and record["check_suite"]["id"] <= 0:
+                    raise self._malformed(resource)
+        elif resource == "workflow_runs":
+            self._fields(record, resource, required=(("run_number", int), ("workflow_id", int), ("head_sha", str), ("event", str)),
+                         optional=tuple((k, str) for k in ("head_branch", "status", "conclusion", "name",
+                                                          "html_url", "run_started_at", "created_at"))
+                         + (("run_attempt", int), ("check_suite_id", int), ("repository", dict), ("head_repository", dict)))
+            if (any(k not in record for k in ("head_branch", "status", "conclusion"))
+                    or record["run_number"] <= 0 or record["workflow_id"] <= 0 or not record["event"].strip()
+                    or record.get("head_branch") is not None and not record["head_branch"].strip()):
+                raise self._malformed(resource)
+            for key in ("repository", "head_repository"):
+                if record.get(key) is not None:
+                    self._fields(record[key], resource, optional=(("full_name", str),))
+        elif resource == "jobs":
+            self._fields(record, resource, optional=(("run_id", int), ("run_attempt", int))
+                         + tuple((k, str) for k in ("head_sha", "status", "conclusion", "name", "html_url")))
+        identity_keys = {"workflow_runs": ("run_attempt", "check_suite_id"), "jobs": ("run_attempt", "run_id")}
+        for key in identity_keys.get(resource, ()):
+            if record.get(key) is not None and record[key] <= 0:
+                raise self._malformed(resource)
+        if (resource in ("check_runs", "workflow_runs", "jobs") and record.get("head_sha") is not None
+                and not re.fullmatch(r"[0-9a-f]{40}", record["head_sha"])):
+            raise self._malformed(resource)
+
     def _workflow_diagnostics(self, run, draft):
         attempt = run.get("run_attempt", 1)
-        pages = self._api(f"repos/{self.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100",
-                          pages=True)
-        failed = sorted((j for page in pages for j in page["jobs"]
+        jobs = self._wrapped_pages(f"repos/{self.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs",
+                                   "jobs", {"per_page": 100}, "jobs")
+        failed = sorted((j for j in jobs
                          if j.get("run_id") == run["id"] and j.get("head_sha") == draft.sha
                          and j.get("run_attempt") == attempt and j.get("status") == "completed"
                          and j.get("conclusion") in ("failure", "timed_out", "startup_failure")),
@@ -231,20 +388,27 @@ class GitHub(GitRemote):
                      tuple(l["name"] for l in data["labels"]), data["state"] == "open")
 
     def eligible_issues(self, label):
-        query = urlencode({"state": "open", "labels": label, "per_page": 100})
-        pages = self._api(f"repos/{self.repo}/issues?{query}", pages=True)
-        return [self._issue(i) for page in pages for i in page if "pull_request" not in i]
+        records = self._list(f"repos/{self.repo}/issues", "issues",
+                             {"state": "open", "labels": label, "per_page": 100})
+        return self._read_issues(records)
+
+    def _read_issues(self, records):
+        if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
+            raise self._malformed("issues")
+        return [self._read_issue(r, "issues") for r in records if "pull_request" not in r]
 
     def get_issue(self, number):
-        data = self._api(f"repos/{self.repo}/issues/{number}")
+        data = self._get(f"repos/{self.repo}/issues/{number}", "issue")
+        if not isinstance(data, dict):
+            raise self._malformed("issue")
         if "pull_request" in data:
             raise StageBlocked("source must be an issue", "IneligibleIssue")
-        return self._issue(data)
+        return self._read_issue(data, "issue")
 
     def completed_dependency(self, number):
         try:
-            data = self._api(f"repos/{self.repo}/issues/{number}")
-        except (StageBlocked, ValueError):
+            data = self._get(f"repos/{self.repo}/issues/{number}", "issue")
+        except (StageBlocked, ValueError, TypeError):
             raise StageBlocked(f"cannot verify GitHub prerequisite #{number}; check repository access "
                                "and connectivity, then retry", "DependencyUnavailable") from None
         expected = f"https://github.com/{self.repo}/issues/{number}"
@@ -258,9 +422,8 @@ class GitHub(GitRemote):
         return data["state"] == "closed" and data.get("state_reason") == "completed"
 
     def find_issue(self, marker):
-        pages = self._api(f"repos/{self.repo}/issues?state=all&per_page=100", pages=True)
-        matches = [self._issue(i) for page in pages for i in page
-                   if "pull_request" not in i and marker in (i["body"] or "")]
+        records = self._list(f"repos/{self.repo}/issues", "issues", {"state": "all", "per_page": 100})
+        matches = [issue for issue in self._read_issues(records) if marker in issue.body]
         if len(matches) > 1:
             raise StageBlocked("multiple issues match the feature task marker", "FeatureConflict")
         return matches[0] if matches else None
@@ -289,10 +452,9 @@ class GitHub(GitRemote):
                      p["body"] or "", p["draft"], p["state"] == "open", bool(p.get("merged_at")))
 
     def find_draft(self, branch):
-        query = urlencode({"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}",
-                           "per_page": 100})
-        pages = self._api(f"repos/{self.repo}/pulls?{query}", pages=True)
-        drafts = [self._draft(p) for page in pages for p in page]
+        records = self._list(f"repos/{self.repo}/pulls", "pulls",
+                             {"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}", "per_page": 100})
+        drafts = [self._read_draft(p, "pulls") for p in records]
         if len(drafts) > 1:
             raise StageBlocked("multiple PRs match the delivery branch", "DraftMismatch")
         return drafts[0] if drafts else None
@@ -307,90 +469,111 @@ class GitHub(GitRemote):
     def remote_head(self, branch):
         # matching-refs returns [] for an absent branch, without suppressing API errors.
         from urllib.parse import quote
-        refs = self._api(f"repos/{self.repo}/git/matching-refs/{quote('heads/' + branch, safe='/')}")
+        refs = self._get(f"repos/{self.repo}/git/matching-refs/{quote('heads/' + branch, safe='/')}", "refs")
+        if not isinstance(refs, list):
+            raise self._malformed("refs")
+        for ref in refs:
+            self._fields(ref, "refs", required=(("ref", str), ("object", dict)))
+            self._fields(ref["object"], "refs", required=(("sha", str),))
         matches = [r["object"]["sha"] for r in refs if r["ref"] == f"refs/heads/{branch}"]
         return matches[0] if matches else None
 
     def feedback(self, draft, bots):
         """Read provider records, never infer identity or commit from comment text."""
-        prefix = f"repos/{self.repo}"
-        findings = []
-        if bots:
-            for resource in ("reviews", "comments"):
-                pages = self._api(f"{prefix}/pulls/{draft.number}/{resource}?per_page=100", pages=True)
-                records = [r for page in pages for r in page]
-                if resource == "reviews":
-                    latest = {}
-                    for record in sorted(records, key=lambda r: r["id"]):
-                        if record.get("commit_id") == draft.sha:
-                            latest[(record.get("user") or {}).get("id")] = record
-                    records = list(latest.values())
-                for record in records:
-                    actor = record.get("user") or {}
-                    if (not bot_matches(actor, bots) or record.get("commit_id") != draft.sha
-                            or record.get("state", "COMMENTED") not in ("COMMENTED", "CHANGES_REQUESTED")
-                            or record.get("original_commit_id", draft.sha) != draft.sha):
-                        continue
-                    findings.append(Finding(self.repo, draft.number, draft.sha, "pr-agent",
-                        f"{resource}:{record['id']}", record.get("body") or "", actor["login"], actor["id"], True))
+        try:
+            prefix = f"repos/{self.repo}"
+            findings = []
+            if bots:
+                for resource in ("reviews", "comments"):
+                    records = self._list(f"{prefix}/pulls/{draft.number}/{resource}", resource, {"per_page": 100})
+                    for record in records:
+                        self._feedback_record(record, resource)
+                    if resource == "reviews":
+                        latest = {}
+                        for record in sorted(records, key=lambda r: r["id"]):
+                            if record.get("commit_id") == draft.sha:
+                                latest[(record.get("user") or {}).get("id")] = record
+                        records = list(latest.values())
+                    for record in records:
+                        actor = record.get("user") or {}
+                        if (not bot_matches(actor, bots) or record.get("commit_id") != draft.sha
+                                or record.get("state", "COMMENTED") not in ("COMMENTED", "CHANGES_REQUESTED")
+                                or record.get("original_commit_id", draft.sha) != draft.sha):
+                            continue
+                        findings.append(Finding(self.repo, draft.number, draft.sha, "pr-agent",
+                            f"{resource}:{record['id']}", record.get("body") or "", actor["login"], actor["id"], True))
 
-        # Inject the existing transport into the pinned watchdog's read-only CI gate.
-        workflows = []
-        def gh(method, path):
-            result = self._api(prefix + path)
-            workflows.extend(result["workflow_runs"])
-            return result
-        watchdog = DeliveryWatchdog()
-        watchdog.gh, watchdog.config = gh, {}
-        passed = watchdog.ci_passed(draft.sha)
-        pages = self._api(f"{prefix}/commits/{draft.sha}/check-runs?per_page=100&filter=all", pages=True)
-        checks = [r for page in pages for r in page["check_runs"]]
-        selector = ReviewChecks()
-        current_checks = selector._latest_check_runs(draft.sha, checks)
-        # Watchdog groups triggers independently: a green push cannot hide a red PR run.
-        current_workflows = selector._latest_by_group(workflows, draft.sha,
-            selector._workflow_run_order,
-            lambda run: (run.get("workflow_id"), run.get("event"), run.get("head_branch")))
-        known_suites = {r.get("check_suite_id") for r in workflows if r.get("head_sha") == draft.sha}
-        completed_suites = {r.get("check_suite_id") for r in current_workflows if r.get("status") == "completed"}
-        stale_suites = (known_suites - completed_suites) - {None}
-        # A queued workflow rerun may not have created replacement check runs yet.
-        current_checks = [r for r in current_checks
-                          if (r.get("check_suite") or {}).get("id") not in stale_suites]
-        reporters = current_checks + current_workflows
-        classification, _ = selector._classify_runs(reporters)
-        for run in reporters:
-            if run.get("status") != "completed" or run.get("conclusion") not in (
-                    "failure", "timed_out", "startup_failure"):
-                continue
-            is_check = "app" in run
-            if is_check:
-                app = run.get("app") or {}
-                if not app.get("id"):
+            # Feed one validated inventory to both the pinned watchdog and selector.
+            workflows = self._wrapped_pages(f"{prefix}/actions/runs", "workflow_runs",
+                                             {"head_sha": draft.sha}, "workflow_runs")
+            def gh(method, path):
+                parsed = urlsplit(path)
+                pairs = parse_qsl(parsed.query, keep_blank_values=True)
+                params = dict(pairs)
+                page = int(params.get("page", "0"))
+                if (method != "GET" or parsed.path != "/actions/runs" or len(params) != len(pairs)
+                        or not 1 <= page <= 10 or params != {
+                            "head_sha": draft.sha, "per_page": "100", "page": str(page)}):
+                    raise self._malformed("workflow_runs")
+                return {"workflow_runs": workflows[(page - 1) * 100:page * 100], "total_count": len(workflows)}
+            watchdog = DeliveryWatchdog()
+            watchdog.gh, watchdog.config = gh, {}
+            passed = watchdog.ci_passed(draft.sha)
+            checks = self._wrapped_pages(f"{prefix}/commits/{draft.sha}/check-runs", "check_runs",
+                                         {"per_page": 100, "filter": "all"}, "check_runs")
+            selector = ReviewChecks()
+            current_checks = selector._latest_by_group(checks, draft.sha, selector._check_run_order,
+                                                       lambda run: (run["name"], run["app"]["id"]))
+            # Watchdog groups triggers independently: a green push cannot hide a red PR run.
+            current_workflows = selector._latest_by_group(workflows, draft.sha,
+                selector._workflow_run_order,
+                lambda run: (run.get("workflow_id"), run.get("event"), run.get("head_branch")))
+            known_suites = {r.get("check_suite_id") for r in workflows if r.get("head_sha") == draft.sha}
+            completed_suites = {r.get("check_suite_id") for r in current_workflows if r.get("status") == "completed"}
+            stale_suites = (known_suites - completed_suites) - {None}
+            # A queued workflow rerun may not have created replacement check runs yet.
+            current_checks = [r for r in current_checks
+                              if (r.get("check_suite") or {}).get("id") not in stale_suites]
+            reporters = current_checks + current_workflows
+            classification, _ = selector._classify_runs(reporters)
+            for run in reporters:
+                if run.get("status") != "completed" or run.get("conclusion") not in (
+                        "failure", "timed_out", "startup_failure"):
                     continue
-                actor, actor_id = app.get("slug") or "check-app", app["id"]
-                source = "github-check"
-            else:
-                if (run.get("repository", {}).get("full_name") != self.repo
-                        or run.get("head_repository", {}).get("full_name") != self.repo
-                        or run.get("head_branch") != draft.branch):
-                    continue
-                actor, actor_id = "github-actions", run.get("workflow_id", 0)
-                source = "github-workflow"
-            body = {k: run.get(k) for k in ("name", "conclusion", "html_url", "run_attempt")}
-            if is_check:
-                annotations = self._api(f"{prefix}/check-runs/{run['id']}/annotations?per_page=100")
-                body.update(output=diagnostic_text(json.dumps(run.get("output"), sort_keys=True), self.token),
-                            annotations=diagnostic_text(json.dumps(annotations, sort_keys=True), self.token),
-                            annotations_truncated=len(annotations) == 100)
-            else:
-                body.update(self._workflow_diagnostics(run, draft))
-            findings.append(Finding(self.repo, draft.number, draft.sha, source,
-                f"{run['id']}:{run.get('run_attempt', 1)}", json.dumps(body, sort_keys=True).replace(self.token, "[REDACTED]"),
-                actor, actor_id, True))
-        ci = ("passed" if passed and reporters and classification == "green" else
-              "failed" if classification == "blocked" else "pending")
-        return FeedbackSnapshot(draft.sha, tuple(findings), ci)
+                is_check = "app" in run
+                if is_check:
+                    app = run.get("app") or {}
+                    if not app.get("id"):
+                        continue
+                    actor, actor_id = app.get("slug") or "check-app", app["id"]
+                    source = "github-check"
+                else:
+                    if ((run.get("repository") or {}).get("full_name") != self.repo
+                            or (run.get("head_repository") or {}).get("full_name") != self.repo
+                            or run.get("head_branch") != draft.branch):
+                        continue
+                    actor, actor_id = "github-actions", run.get("workflow_id", 0)
+                    source = "github-workflow"
+                body = {k: run.get(k) for k in ("name", "conclusion", "html_url", "run_attempt")}
+                if is_check:
+                    annotations = self._get(f"{prefix}/check-runs/{run['id']}/annotations", "annotations", {"per_page": 100})
+                    if not isinstance(annotations, list) or any(not isinstance(a, dict) for a in annotations):
+                        raise self._malformed("annotations")
+                    body.update(output=diagnostic_text(json.dumps(run.get("output"), sort_keys=True), self.token),
+                                annotations=diagnostic_text(json.dumps(annotations, sort_keys=True), self.token),
+                                annotations_truncated=len(annotations) == 100)
+                else:
+                    body.update(self._workflow_diagnostics(run, draft))
+                findings.append(Finding(self.repo, draft.number, draft.sha, source,
+                    f"{run['id']}:{run.get('run_attempt', 1)}", json.dumps(body, sort_keys=True).replace(self.token, "[REDACTED]"),
+                    actor, actor_id, True))
+            ci = ("passed" if passed and reporters and classification == "green" else
+                  "failed" if classification == "blocked" else "pending")
+            return FeedbackSnapshot(draft.sha, tuple(findings), ci)
+        except StageBlocked:
+            raise
+        except (AttributeError, TypeError, KeyError, ValueError):
+            raise self._malformed("feedback") from None
 
     def publish(self, issue, base, branch, sha, body):
         existing = self.find_draft(branch)
