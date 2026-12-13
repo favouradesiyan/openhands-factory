@@ -135,6 +135,10 @@ accepted there. The delivery coordinator constructs its own evidence-bound promp
 Capacity limits compose: a feature cannot exceed global, target project or its own
 feature cap. Saved repair policy/budgets cannot be replenished by increasing config.
 Changing requirements, destination or evidence inputs requires reconciliation.
+The initial cap includes reviewer-only verdict/progress-format corrections. Three
+normal reservations precede two buffer reservations; status/dashboard report the
+persisted usage, not the configured value on a later restart. Review-progress
+reports add no separate retry budget or LLM scorer.
 
 ## Feature policy (`FeaturePolicy`)
 

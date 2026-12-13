@@ -464,6 +464,8 @@ class Dashboard:
                 'error': (None if delivery_running else delivery.get('error') if delivery else record.get('error') or
                           (active.get('error') if active else None)),
             }
+            from .review_progress import progress
+            run['review_progress'] = progress(delivery)
             if job_id is not None:
                 run['checks'] = delivery.get('checks')
                 run['interrupted_items'] = delivery.get('interrupted_items', [])

@@ -92,7 +92,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | Code | Meaning and recovery |
 | --- | --- |
 | `ReviewRejected` | Reviewer found unresolved defects. Read and address the actual feedback; new eligible deliveries carry it through bounded repairs. |
-| `ReviewFormat` | Final verdict is missing, duplicated or malformed. Require one final `VERDICT: APPROVE` or `VERDICT: REJECT`; the repair loop retries only the reviewer. |
+| `ReviewFormat` | Final verdict is missing, duplicated or malformed. Require one final `VERDICT: APPROVE` or `VERDICT: REJECT` and, after rejection, the prompted `REVIEW_PROGRESS` report with every receipt disposition; the repair loop retries only the reviewer within the same cap. |
 | `ReviewLimit` | Historical runner exhausted its review rounds. Inspect preserved feedback and subsequent replacement work; current policy does not silently reset legacy runs. |
 | `CheckFailed` | A configured local check failed. Reproduce its command/output and fix the implementation or approved environment. |
 | `InitialRepairBudgetExhausted` | Five shared initial reservations are consumed. Diagnose recurring defects/scope or orchestration; do not increase beyond the three-plus-two cap or reset state. |
@@ -100,7 +100,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
 | `PromptRedactionLimit` | A role or feedback-verifier prompt exceeded the redaction bound and was not sent. Saved checks and evidence stay unchanged. `tick` does not resume it; repeating `submit` blocks again. Use the replacement recovery below. |
 | `InitialRepairHistoryTooLarge` | Complete initial-repair history or any prompt on that path (including check output, preserved recovery findings and continuation instructions) exceeds the redaction/prompt bound. Preserve evidence and use the replacement recovery below. |
-| `InitialRepairNoProgress` | Repair would repeat unchanged failed work. Diagnose why feedback was not applied before retrying. |
+| `InitialRepairNoProgress` | An implementation repair left the commit that failed checks unchanged. Stop intake and inspect the failing check or implementation. Resubmitting may report `WorkspaceDrainRequired` while the saved dispatch remains; complete explicit worker-drain and checkout/ownership reconciliation before retrying. Preserve all receipts and the remaining budget; do not rerun flaky checks until they pass. Diff-review rejections separately permit explicit evidence-backed reversal of identical content. |
 | `WorkspaceDrainRequired` | A prior writer/check may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |

@@ -650,6 +650,14 @@ def test_repeated_recovery_keeps_all_uncompleted_findings(delivery, tmp_path, fi
                 prompts.append(prompt)
                 agents.replies[name] = ('fix requirement\nVERDICT: REJECT'
                                         if reject_once and len(prompts) == 1 else 'VERDICT: APPROVE')
+                if reject_once and len(prompts) > 1:
+                    from oh_factory.review_progress import findings as review_findings
+                    policy = store.delivery('demo:issue-3')['initial_repair']
+                    report = {'dispositions': [{'id': item['id'], 'status': 'reversed',
+                              'evidence': 'Rechecked current spec against preserved findings: acceptance is present.'}
+                              for item in review_findings(policy, name)], 'new_blockers': [], 'suggestions': []}
+                    agents.replies[name] = 'REVIEW_PROGRESS: ' + json.dumps(report) + '\nVERDICT: APPROVE'
+
             return run(prompt, *args, **kwargs)
         executor.run_stage = capture
         return executor

@@ -101,6 +101,11 @@ def _cmd_status(args) -> int:
     if delivery:
         print(f"delivery {delivery['status']} branch={delivery['branch']}"
               f" reviewed_sha={delivery.get('reviewed_sha')} draft={delivery.get('draft_url')}")
+        from .review_progress import progress
+        if summary := progress(delivery):
+            from .redaction import outbound_redactor
+            redactor = outbound_redactor(store.db.execute("SELECT length,digest FROM prompt_redactions"))
+            print("review_progress " + json.dumps(redactor.clean(summary, redact_keys=False)))
         if delivery.get("error"):
             print(f"[{delivery['error_code']}] {delivery['error']}")
     for r in rows:
