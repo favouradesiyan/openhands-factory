@@ -290,6 +290,9 @@ oh-factory submit -c factory.toml --project demo --issue 3
 
 The command checks the checkout lock, recorded identities and fingerprint. The operator's
 worker-exit evidence is required: an expired lease or available lock alone is insufficient.
+Recovery fingerprinting refuses directory entries reported by Git, including initialized
+submodules: the parent diff cannot bind their file contents. Preserve their work and state
+for manual reconciliation; do not remove submodules or partial files to bypass this gate.
 Reviewers require a clean checkout at their original input; their interrupted attempt is
 discarded but retained in history. Writers preserve partial files and unknown contributors.
 That preservation lasts until the stage completes, including no-contribution failures,

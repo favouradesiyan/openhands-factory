@@ -207,6 +207,9 @@ with `--manifest`, then submit the same job without editing its checkout. See
 [usage](usage.md). Reviewer/enrolled checkout changes must first be reconciled manually;
 partial writer files and unknown author evidence are retained. Fingerprint mismatch after a
 receipt requires restoring that fingerprint; the original drain receipt remains usable.
+An unsupported directory or submodule also raises `WorkspaceDrainRequired`: reconciliation
+cannot fingerprint its contents safely. Preserve the checkout and history for manual
+reconciliation; do not delete nested work or reset state to bypass the refusal.
 `HeadMismatch` during reconciliation means the saved workspace or branch differs; restore
 that owned workspace and branch before obtaining a plan. A check whose checkout moved must
 also retain its saved checked SHA: preserve the moved head, restore the checked SHA, then

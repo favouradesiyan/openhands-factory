@@ -676,6 +676,48 @@ def test_repeated_recovery_keeps_all_uncompleted_findings(delivery, tmp_path, fi
     assert [path.read_text() for path in files] == findings
 
 
+def test_reconciliation_refuses_submodule_without_changing_state_or_files(delivery, monkeypatch, tmp_path):
+    from oh_factory.scm import git
+    source = tmp_path / 'local-submodule'
+    source.mkdir()
+    git(source, 'init')
+    git(source, 'config', 'user.name', 'Fixture')
+    git(source, 'config', 'user.email', 'fixture@example.invalid')
+    (source / 'work.txt').write_bytes(b'baseline\n')
+    git(source, 'add', '.')
+    git(source, 'commit', '-m', 'test: local submodule')
+    scm = delivery[2]
+    original = scm.checkout
+    def checkout(workspace, base, branch):
+        result = original(workspace, base, branch)
+        git(workspace, '-c', 'protocol.file.allow=always', 'submodule', 'add', str(source), 'nested')
+        git(workspace, 'commit', '-am', 'test: track submodule')
+        scm.base_heads[base] = git(workspace, 'rev-parse', 'HEAD')
+        return result
+    monkeypatch.setattr(scm, 'checkout', checkout)
+    interrupt(delivery, 'implementer', partial=True)
+    store = delivery[1]
+    workspace = Path(store.delivery('demo:issue-3')['workspace'])
+    nested = workspace / 'nested' / 'work.txt'
+    nested.write_bytes(b'first partial work\0\xff')
+    first_diff = git(workspace, 'diff', 'HEAD', '--binary', raw=True)
+    content = b'different partial work\0\xfe'
+    nested.write_bytes(content)
+    assert git(workspace, 'diff', 'HEAD', '--binary', raw=True) == first_diff
+    assert b'-dirty' in first_diff
+    before = list(store.db.iterdump())
+    index = (workspace / '.git/index').read_bytes()
+    factory = Delivery(delivery[-1], 'demo', scm)
+    for manifest in (None, attest({'job_id': 'demo:issue-3'})):
+        with pytest.raises(StageBlocked, match='unsupported directory or submodule') as exc:
+            factory.reconcile_interrupted('demo:issue-3', manifest)
+        assert exc.value.code == 'WorkspaceDrainRequired'
+        assert list(store.db.iterdump()) == before
+        assert nested.read_bytes() == content
+        assert (workspace / 'partial.txt').read_text() == 'preserved partial work'
+        assert (workspace / '.git/index').read_bytes() == index
+
+
 def test_reconciliation_preserves_unstaged_directory_to_file_replacement(delivery, monkeypatch):
     from oh_factory.scm import git
     scm, agents = delivery[2], delivery[3]

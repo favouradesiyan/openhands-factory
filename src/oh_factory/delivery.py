@@ -432,7 +432,8 @@ class Delivery:
             elif stat.S_ISREG(mode):
                 field(path.read_bytes())
             elif stat.S_ISDIR(mode):
-                field(b"")  # Git's binary diff above records submodule changes.
+                raise StageBlocked("unsupported directory or submodule in recovery checkout; "
+                                   "preserve its work for manual reconciliation", "WorkspaceDrainRequired")
             else:
                 raise StageBlocked("unsupported file type in recovery checkout", "WorkspaceDrainRequired")
         return digest.hexdigest()
