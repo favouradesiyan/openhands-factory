@@ -616,6 +616,10 @@ def test_complete_recovery_prompt_is_bounded_before_attempt(delivery, tmp_path,
 def test_repeated_recovery_keeps_all_uncompleted_findings(delivery, tmp_path, findings_size, reject_once):
     delivery[0].projects['demo'].initial_max_repairs = 5
     store, agents, coordinator = delivery[1], delivery[3], delivery[-1]
+    # Exercise cumulative prompt size independently of ambient credential lengths.
+    with store.db:
+        store.db.execute('DELETE FROM prompt_redactions')
+    store.capture_environment({'FIXTURE_API_KEY': 'synthetic-recovery-secret'})
     factory = Delivery(coordinator, 'demo', delivery[2])
     findings = ['first:' + 'a' * (findings_size - 6), 'second:' + 'b' * (findings_size - 7)]
     files = []
