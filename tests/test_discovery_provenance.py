@@ -9,9 +9,11 @@ import pytest
 from litellm import ModelResponse
 from litellm.llms.openai.openai import OpenAIGPTConfig
 from openhands.sdk import LLM, Message, TextContent
+from openhands.sdk.conversation.conversation_stats import ConversationStats
 from openhands.sdk.event import MessageEvent
 from openhands.sdk.event.llm_completion_log import LLMCompletionLogEvent
 from openhands.sdk.llm.llm_registry import LLMRegistry
+from openhands.sdk.llm.utils.metrics import Metrics
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 
 from test_delivery import delivery
@@ -85,6 +87,10 @@ def api_boundary(autofix, monkeypatch):
             assert response.model == behavior[self.role]  # Never an inferred configured model.
             self.switched.telemetry._req_ctx["log_only"] = "completion-log-only-sentinel"
             self.switched.telemetry.log_llm_call(response, cost=None)
+            metrics = Metrics(model_name="untrusted-metrics-model")
+            metrics.add_token_usage(11, 2, 0, 0, 4096, response_id)
+            metrics.add_cost(0.25)
+            self.conversation_stats = ConversationStats(usage_to_metrics={self.switched.usage_id: metrics})
             self.events.append(MessageEvent(source="agent", llm_response_id=response_id,
                 llm_message=Message(role="assistant", content=[TextContent(text=output)])))
             self.execution_status = ConversationExecutionStatus.FINISHED
@@ -130,6 +136,10 @@ def test_discover_uses_switched_response_backed_identity_without_host_logs(api_b
         assert finding["evidence"]["verifier_proof"]["model"] == "provider-verifier"
         assert finding["hunter_proof"]["source"] == "openai-chat"
         assert finding["evidence"]["verifier_proof"]["response_id"].startswith("wire-")
+        for role, model in behavior.items():
+            row = f.store.db.execute("SELECT * FROM stages WHERE role=?", (role,)).fetchone()
+            assert json.loads(row["tokens"])["prompt_tokens"] == 11 and row["cost"] == 0.25
+            assert row["model"] == model and json.loads(row["models"]) == [model]
     assert len(switches) == 2 and all(c.closed for c in conversations.values())
     persisted = f.store.db.serialize()
     for forbidden in (b"credential-only-", b"completion-log-only-sentinel", b"workspace-only-key"):
@@ -198,3 +208,258 @@ def test_response_backed_api_roles_reacquire_after_auth_checkpoint(api_boundary,
 def test_response_backed_api_roles_refresh_moved_implementation(api_boundary):
     from test_autofix_recovery import test_linked_public_call_moves_only_within_recorded_and_current_scope
     test_linked_public_call_moves_only_within_recorded_and_current_scope(api_boundary[0], "recorded")
+
+
+def _acp_turn(profile):
+    values = []
+    pipe = SimpleNamespace(send=values.append, close=lambda: None)
+    _remote_turn(pipe, "http://server.fixture.invalid", "workspace-private", "test", profile,
+                 {"OPENAI_API_KEY": "provider-private"}, "check", profile.model, 3, time.time() + 30)
+    return values[-1]
+
+
+@pytest.fixture
+def acp_profile():
+    from conftest import fixture_command
+    from oh_factory.config import AcpProfile
+    return AcpProfile(kind="acp", provider="codex", command=fixture_command("--accepted-alias"),
+                      model="backup-alias", auth="api_key", startup_timeout=12, prompt_timeout=17)
+
+
+def test_stock_creation_post(acp_profile, monkeypatch):
+    import subprocess
+    import sys
+    from oh_factory.executors import AcpExecutor, VerifiedACPAgent
+
+    requests = []
+    def capture(self, request, **kwargs):
+        requests.append(request)
+        raise RuntimeError("stop before network")
+    monkeypatch.setattr(httpx.Client, "send", capture)
+    _acp_turn(acp_profile)
+    request, = requests
+    assert request.method == "POST" and request.url.path.rstrip("/") == "/api/conversations"
+    assert b"provider-private" not in request.content and b"workspace-private" not in request.content
+    data = json.loads(request.content)
+    agent = data["agent"]
+    assert data["initial_message"] is None
+    assert agent["kind"] == "ACPAgent"
+    assert agent["acp_model"] == "backup-alias" and agent["acp_server"] == "codex"
+    assert agent["acp_command"] == acp_profile.argv
+    assert (agent["acp_startup_timeout"], agent["acp_prompt_timeout"]) == (12, 17)
+    local = AcpExecutor("test", acp_profile).build_agent(None)
+    assert isinstance(local, VerifiedACPAgent)
+    old = dict(data, agent=local.model_dump(mode="json"))
+    subprocess.run([sys.executable, "-I", "-c", """
+import json, sys
+from openhands.agent_server.models import StartConversationRequest
+from pydantic import ValidationError
+new, old = json.load(sys.stdin)
+StartConversationRequest.model_validate_json(json.dumps(new))
+try:
+    StartConversationRequest.model_validate_json(json.dumps(old))
+except ValidationError:
+    pass
+else:
+    raise AssertionError("stock server accepted factory subclass")
+"""], input=json.dumps([data, old]), text=True, check=True)
+
+
+def test_accepted_backup_alias_cannot_prove_independence(acp_profile, monkeypatch, tmp_path, autofix):
+    from openhands.sdk import Conversation
+    from oh_factory.discovery import model_proof
+    observed = []
+
+    def local_transport(*, agent, **kwargs):
+        conversation = Conversation(agent=agent, workspace=str(tmp_path), visualizer=None)
+        close = conversation.close
+        def finish():
+            observed.append(agent.current_model_id)
+            close()
+            agent.close()
+        return SimpleNamespace(id=conversation.id, agent=agent, send_message=conversation.send_message,
+                               run=conversation.run, state=conversation.state, close=finish)
+    monkeypatch.setattr("openhands.sdk.Conversation", local_transport)
+    monkeypatch.setattr("openhands.sdk.workspace.RemoteWorkspace", lambda **kw: None)
+    kind, result = _acp_turn(acp_profile)
+    assert kind == "result" and "fake-default" in result.output
+    assert observed == ["backup-alias"] and result.metadata["models"] == [None]
+    assert model_proof(result.metadata, result.conversation_id) is None
+    legacy = dict(source="acp-live", model="backup-alias", conversation_id=result.conversation_id)
+    assert model_proof({"model_proof": legacy}, result.conversation_id) is None
+
+    # Use the accepted alias as the actual backup of an unavailable verifier.
+    from oh_factory.fallback import ProviderFailure
+    factory, sandbox, *_ = autofix
+    profiles = factory.c.config.profiles
+    sandbox.models["hunter"] = "fake-default"
+    profiles["verifier"] = acp_profile.model_copy(update={"model": "primary", "fallback": ["backup"]})
+    profiles["backup"] = acp_profile
+    original = sandbox.executor
+    built = []
+
+    def executor(self, name, profile, env):
+        built.append(name)
+        if name == "hunter":
+            return original(self, name, profile, env)
+
+        def run(prompt, workspace, model, on_conversation, persistence_dir):
+            if name == "verifier":
+                error = ProviderFailure("quota", "UsageLimit")
+                error.stage_metadata = {"contributed": False}
+                raise error
+            on_conversation(result.conversation_id)
+            return result
+        return SimpleNamespace(run_stage=run)
+
+    monkeypatch.setattr(sandbox, "executor", executor)
+    factory.discover()
+    finding, = factory.store.findings("demo")
+    assert built == ["hunter", "verifier", "backup"]
+    assert finding["error_code"] == "ModelConflict" and not sandbox.probes
+
+
+def _controlled_turn(monkeypatch, profile, failure, phase="run"):
+    from openhands.sdk.conversation.exceptions import ConversationRunError
+    from openhands.sdk.conversation.impl.remote_conversation import RemoteConversation
+    from oh_factory.discovery import _decode_error
+
+    class Events(list):
+        def reconcile(self):
+            pass
+
+    class Controlled:
+        def __init__(self, **kwargs):
+            if phase == "setup":
+                raise failure
+            self.agent = SimpleNamespace(turn_started=False, current_model_id="backup-alias")
+            self.id = uuid.uuid4()
+            self.events = Events()
+            self.execution_status = ConversationExecutionStatus.FINISHED
+            self.state = self
+
+        @property
+        def conversation_stats(self):
+            if phase != "oversized":
+                raise ConnectionError("stats unavailable after failure")
+            return None
+
+        def send_message(self, prompt):
+            if phase == "send":
+                raise failure
+
+        def run(self):
+            if phase == "run":
+                raise ConversationRunError(self.id, failure)
+            if phase == "oversized":
+                self.events.append(MessageEvent(source="agent", llm_message=Message(
+                    role="assistant", content=[TextContent(text="x" * 65537)])))
+                return
+            self.events.append(failure)
+            if phase == "status":
+                remote = object.__new__(RemoteConversation)
+                remote._id, remote._state = self.id, self
+                remote._handle_conversation_status(ConversationExecutionStatus.ERROR.value)
+        def close(self):
+            pass
+    monkeypatch.setattr("openhands.sdk.Conversation", Controlled)
+    monkeypatch.setattr("openhands.sdk.workspace.RemoteWorkspace", lambda **kw: None)
+    kind, payload = _acp_turn(profile)
+    assert kind == "error" and "PRIVATE" not in repr(payload)
+    assert ("contributed" in payload) == (phase in ("setup", "send"))
+    return _decode_error(payload, profile)
+
+
+@pytest.mark.parametrize("phase,rpc,data,code", [
+    ("setup", -32603, {"codexErrorInfo": "usageLimitExceeded"}, "UsageLimit"),
+    ("send", -32603, {"message": "You've hit your limit PRIVATE"}, "UsageLimit"),
+    ("run", -32603, {"message": "You've hit your limit PRIVATE"}, "UsageLimit"),
+    ("run", -32603, {"codexErrorInfo": "usageLimitExceeded"}, "UsageLimit"),
+    ("run", -32603, {"codexErrorInfo": "PRIVATE", "errorKind": "overloaded_error"}, "ProviderUnavailable"),
+    ("run", -32001, {"codexErrorInfo": "serverOverloaded"}, "ProviderUnavailable"),
+    ("run", -32603, {"message": "unknown PRIVATE"}, "Blocked"),
+])
+def test_typed_worker_contract(monkeypatch, acp_profile, phase, rpc, data, code):
+    from acp.exceptions import RequestError
+    from oh_factory.fallback import ProviderFailure
+    exc = RequestError(rpc, "PRIVATE", data)
+    exc.stage_metadata = {"contributed": False}
+    error = _controlled_turn(monkeypatch, acp_profile, exc, phase)
+    assert error.code == code
+    if code != "Blocked":
+        assert isinstance(error, ProviderFailure)
+        assert error.sdk_retried == (phase == "run" and rpc == -32603)
+        assert error.transient == (code == "ProviderUnavailable")
+
+
+@pytest.mark.parametrize("phase", ["status", "event"])
+def test_lossy_events_block(monkeypatch, acp_profile, phase, tmp_path):
+    from oh_factory.coordinator import Coordinator
+    from oh_factory.state import StateStore
+    from test_fallback import config
+    from acp.exceptions import RequestError
+    from openhands.sdk.agent.acp_agent import _acp_error_detail, _classify_acp_turn_error
+    from openhands.sdk.event.conversation_error import ConversationErrorEvent
+    from oh_factory.fallback import ProviderFailure
+    quota = RequestError(-32603, "Internal error", {"message": "You've hit your limit PRIVATE"})
+    rendered = _acp_error_detail(quota)
+    failures = [quota, RuntimeError(rendered), RuntimeError("You've hit your " + "X" * 600),
+                RuntimeError('{"codexErrorInfo":"usageLimitExceeded"}'), RuntimeError("PRIVATE usageLimitExceeded"),
+                RuntimeError("content policy refusal")]
+    for info in ("usageLimitExceeded", "serverOverloaded"):
+        error = RequestError(-32603, "Internal error", {"message": "PRIVATE", "codexErrorInfo": info})
+        assert info not in _acp_error_detail(error)
+        failures.append(error)
+    events = [ConversationErrorEvent(source="environment", code=_classify_acp_turn_error(e),
+                                     detail=_acp_error_detail(e)) for e in failures]
+    assert events[0].detail == events[1].detail and len(events[2].detail) == 500
+    assert events[0].code == events[1].code == "ACPPromptError"
+    assert events[0].classification == events[1].classification
+    assert events[0].classification.kind == "config"
+    cfg = config(tmp_path)
+    store = StateStore(cfg.state_db)
+    for index, event in enumerate(events):
+        error = _controlled_turn(monkeypatch, acp_profile, event, phase)
+        assert not isinstance(error, ProviderFailure)
+        assert error.code == "ConversationRunError"
+        built = []
+
+        def build(name, *args):
+            built.append(name)
+            def fail(*args):
+                raise error
+            return SimpleNamespace(run_stage=fail)
+
+        job = str(index)
+        row, = Coordinator(cfg, store, build, skip_preflight=True).run_job("demo", job, "task")
+        assert built == ["primary"] and row.status == "blocked" and row.attempts == 1
+        assert not row.fallback_reason and not store.circuits()
+        assert store.contributing_models(job, "implement") == [None]
+    assert "PRIVATE" not in "\n".join(store.db.iterdump())
+
+
+def test_worker_rejects_ambiguous_inputs(acp_profile, monkeypatch):
+    from oh_factory.discovery import _decode_error
+    from oh_factory.fallback import ProviderFailure
+    from oh_factory.config import ApiProfile
+    good = dict(code="UsageLimit", provider_failure=True, transient=False, sdk_retried=False)
+    for payload in ["UsageLimit", {}, dict(good, provider_failure=False), dict(good, transient=1),
+                    dict(good, sdk_retried=None), dict(good, code="other"), dict(good, contributed=0),
+                    dict(good, contributed="false"), dict(good, detail="PRIVATE")]:
+        rejected = _decode_error(payload, acp_profile)
+        assert rejected.code == "IsolationUnavailable" and not hasattr(rejected, "stage_metadata")
+    assert _decode_error(good, ApiProfile(kind="api", model="x")).code == "IsolationUnavailable"
+    for value in (-1, True, float("nan"), float("inf"), 10**500):
+        failure = _decode_error(dict(good, reset_at=value, retry_after=value), acp_profile)
+        assert isinstance(failure, ProviderFailure) and failure.reset_at is failure.retry_after is None
+    for exc in [ConnectionError(), EOFError(), RuntimeError("PRIVATE")]:
+        exc.code = "UsageLimit"
+        assert _controlled_turn(monkeypatch, acp_profile, exc).code == "IsolationUnavailable"
+    assert _controlled_turn(monkeypatch, acp_profile, None, "oversized").code == "InvalidFinding"
+    explicit = ProviderFailure("PRIVATE", "ProviderUnavailable", transient=True,
+                               sdk_retried=True, retry_after=15, reset_at=300)
+    failure = _controlled_turn(monkeypatch, acp_profile, explicit, "setup")
+    assert failure.sdk_retried and failure.retry_after == 15 and failure.reset_at == 300
+    assert failure.stage_metadata["contributed"] is False
+    auth = _controlled_turn(monkeypatch, acp_profile, StageBlocked("PRIVATE", "ACPAuthRequired"), "send")
+    assert auth.code == "ACPAuthRequired" and not isinstance(auth, ProviderFailure)

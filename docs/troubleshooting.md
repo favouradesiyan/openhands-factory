@@ -65,6 +65,21 @@ run visible again. Do not archive unresolved work merely to clear the screen.
 | `ModelMismatch` | Server/response identity differs or changed. Use its exact supported selector and obtain fresh evidence; do not accept an alias silently. |
 | `ModelConflict` | Reviewer overlaps retained author contributors or verification lacks independence. Add a genuinely distinct verified model or safely reconcile discarded work. |
 
+A `circuit` attempt records availability even when no fallback ran. Check
+the active expiry in `status` and resolve any drain independently. A transient
+outage with retries remaining can require drain without opening a circuit.
+If initial delivery stops during backoff, resubmit the same issue. The remaining
+wait resumes when the pending attempt has a matching checkpoint proving that
+no writer contributed during that dispatch. Follow the drain guidance if the
+checkpoint is missing or stale.
+
+For isolated `Blocked`, `ConversationRunError` or `IsolationUnavailable`,
+check the disposable server and provider availability before retrying the scan.
+SDK 1.67.0 can flatten quota and runtime failures into the same event. No
+automatic provider retry follows ambiguous evidence. For `ModelConflict`
+with isolated ACP, switch to distinct response-backed API roles and obtain
+fresh evidence. Existing unknown contributors still prevent approval.
+
 Native cooldown is persisted, so restarting does not immediately reuse a known
 exhausted primary. After expiry the primary is eligible again. Fallback cannot
 continue an initial delivery when an attempted writer's contribution/drain status

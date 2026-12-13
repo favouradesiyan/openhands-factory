@@ -63,11 +63,15 @@ provide independent fallback. Response model identity is checked for reviewers.
 | `model` | Unset | Exact server model selector; explicit identity is recommended |
 | `fallback` | `[]` | Ordered ACP profile names |
 | `num_retries` | `2`, 0–10 | Bounded transient-availability retries, separate from task repair |
-| `retry_backoff` | `1`, 0–60 seconds | Retry backoff |
+| `retry_backoff` | `1`, 0–60 seconds | Base delay for exponential backoff. A restart preserves the remaining wait. |
 | `cooldown` | `900`, >0 seconds | Saved profile unavailability interval when no stronger reset evidence applies |
 | `partial_work` | `preserve` | Preserve contributor history; `reset` requires a verified clean baseline and safe discard |
 | `startup_timeout` | `120` seconds | SDK adapter startup timeout |
 | `prompt_timeout` | `1800` seconds | SDK prompt timeout; timeout does not prove process drain |
+
+The coordinator applies `cooldown` when a verified usage limit or exhausted
+outage has no valid future reset. The longest active expiry wins across jobs.
+No setting permits another writer while drain is required.
 
 A chain cannot mix API and ACP profiles, contain cycles, duplicate direct fallback
 entries or refer to an unknown profile. A reviewer candidate that contributed to
@@ -176,9 +180,10 @@ Under `[projects.NAME.autofix]`:
 | `tracker_writes` | `false` | Allow promotion to create an unlabeled issue |
 | `server_image` | `ghcr.io/openhands/agent-server:1.67.0-python` | Compatible Docker Agent Server image containing required runtime/adapters |
 
-Configure `hunter` and `verifier` roles with different known models. Native-login
-ACP profiles are not supported for discovery; use API profiles or ACP API-key auth
-inside the image. Promotion still requires readiness admission before delivery.
+Configure `hunter` and `verifier` with different API models whose completion
+responses report identity. Isolated ACP accepts API-key auth only. Agent Server
+1.67.0 lacks turn-bound adapter proof, so those roles cannot pass verification.
+Promotion still requires readiness admission before delivery.
 
 ## Jira site (`JiraSite`)
 

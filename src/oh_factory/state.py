@@ -13,6 +13,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .fallback import PROVIDER_REASONS
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stage_baselines (
     job_id TEXT NOT NULL, stage TEXT NOT NULL, sha TEXT NOT NULL,
@@ -172,23 +174,45 @@ class StateStore:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN captured_attempt INTEGER")
         self.db.commit()
 
+    @staticmethod
+    def _safe_circuit(row):
+        # Older databases stored the provider message. Leave that evidence in place.
+        circuit = dict(row)
+        if circuit["reason"] not in PROVIDER_REASONS:
+            circuit["reason"] = "provider unavailable"
+        return circuit
+
     def circuit(self, profile):
         row = self.db.execute("SELECT * FROM profile_circuits WHERE profile=? AND unavailable_until>?",
                               (profile, time.time())).fetchone()
-        return dict(row) if row else None
+        return self._safe_circuit(row) if row else None
 
     def circuits(self):
-        return [dict(r) for r in self.db.execute(
+        return [self._safe_circuit(r) for r in self.db.execute(
             "SELECT * FROM profile_circuits WHERE unavailable_until>?", (time.time(),))]
 
-    def fallback(self, job_id, stage, profile, reason, until=None):
+    def _upsert_circuit(self, profile, code, until):
+        if code not in PROVIDER_REASONS:
+            raise ValueError("invalid circuit classification")
+        return self.db.execute(
+            "INSERT INTO profile_circuits VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE SET"
+            " unavailable_until=max(unavailable_until,excluded.unavailable_until), reason=excluded.reason"
+            " RETURNING unavailable_until", (profile, until, code)).fetchone()[0]
+
+    def trip_circuit(self, job_id, stage, profile, code, until, *, lease=None):
+        """Record availability without authorizing handoff of an uncertain writer."""
+        with self.db:
+            self._owned(lease)
+            expiry = self._upsert_circuit(profile, code, until)
+            self._log_attempt(job_id, stage, "circuit", f"{profile}: {code} until {expiry}")
+            self._stage_event(job_id, stage, "circuit")
+
+    def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None):
         """Atomically persist a provider failure and its circuit before selecting another."""
         with self.db:
+            self._owned(lease)
             if until is not None:
-                self.db.execute(
-                    "INSERT INTO profile_circuits VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE SET"
-                    " unavailable_until=max(unavailable_until,excluded.unavailable_until), reason=excluded.reason",
-                    (profile, until, reason))
+                self._upsert_circuit(profile, code if code is not None else reason, until)
             self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
                             (reason, job_id, stage))
             self._log_attempt(job_id, stage, "fallback", f"{profile}: {reason}")
@@ -332,10 +356,22 @@ class StateStore:
         # Historical requested IDs cannot establish model identity.
         return [m if isinstance(m, str) and m.strip() else None for m in json.loads(row.models or "[null]")]
 
-    def log_attempt(self, job_id, stage, outcome, detail):
+    def log_attempt(self, job_id, stage, outcome, detail, *, lease=None, clean_retry=None):
         with self.db:
+            self._owned(lease)
             self._log_attempt(job_id, stage, outcome, detail)
             if outcome == "retry":
+                if clean_retry is not None and lease and lease[0] == job_id:
+                    # Only this dispatch's owner can attest to every attempt since it began.
+                    after, attempt = clean_retry
+                    data = self.delivery(job_id)
+                    policy = data["initial_repair"]
+                    if (policy.get("dispatch") == {"stage": stage, "after_attempt": after}
+                            and self.db.execute("SELECT 1 FROM stages WHERE job_id=? AND stage=?"
+                                                " AND attempts=? AND status='pending'",
+                                                (job_id, stage, attempt)).fetchone()):
+                        policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempt}
+                        self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
                 self._stage_event(job_id, stage, "retry")
 
     def capture_environment(self, *environments, credential_vars=()):

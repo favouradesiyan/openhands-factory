@@ -18,7 +18,8 @@ from pathlib import Path
 from .config import AcpProfile
 from .errors import StageBlocked
 from .environment import agent_environment
-from .executors import ApiExecutor, AcpExecutor, _drive
+from .executors import ApiExecutor, AcpExecutor, RemoteDispatch, StageResult, _classify, _drive
+from .fallback import FALLBACK_CODES, PROVIDER_REASONS, ProviderFailure, timing
 
 
 SCRATCH = "/workspace/scratch"
@@ -229,8 +230,8 @@ def model_proof(metadata, conversation_id):
     model = proof.get("model")
     if (isinstance(model, str) and 0 < len(model.strip()) <= 256
             and conversation_id and proof.get("conversation_id") == conversation_id
-            and (source == "acp-live" or (source in ("openai-chat", "openai-responses", "anthropic-chat")
-                 and isinstance(proof.get("response_id"), str) and 0 < len(proof["response_id"]) <= 256))):
+            and source in ("openai-chat", "openai-responses", "anthropic-chat")
+            and isinstance(proof.get("response_id"), str) and 0 < len(proof["response_id"]) <= 256):
         return proof
     return None
 
@@ -315,15 +316,67 @@ class _CompletionModel:
                     "conversation_id": str(conversation.id)}
 
 
+_BLOCKED_CODES = FALLBACK_CODES | {
+    "ApiAuthRequired", "Blocked", "ConversationRunError", "DiscoveryDeadline",
+    "InvalidFinding", "IsolationUnavailable", "ModelConflict", "ModelIdentityMissing", "ModelMismatch",
+}
+
+
+def _worker_error(exc, profile, dispatch):
+    payload = {"provider_failure": False, "code": "IsolationUnavailable"}
+    if isinstance(exc, ProviderFailure) and isinstance(profile, AcpProfile):
+        if (type(exc.code) is str and exc.code in PROVIDER_REASONS
+                and type(exc.transient) is bool and type(exc.sdk_retried) is bool):
+            payload.update(provider_failure=True, code=exc.code, transient=exc.transient,
+                           sdk_retried=exc.sdk_retried)
+            for key in ("reset_at", "retry_after"):
+                value = timing(getattr(exc, key))
+                if value is not None:
+                    payload[key] = value
+    elif isinstance(exc, StageBlocked) and type(exc.code) is str and exc.code in _BLOCKED_CODES:
+        payload["code"] = exc.code
+    if not dispatch.started:
+        payload["contributed"] = False
+    return payload
+
+
+def _decode_error(payload, profile):
+    invalid = StageBlocked("invalid isolated worker response", "IsolationUnavailable")
+    if (type(payload) is not dict or type(payload.get("code")) is not str
+            or type(payload.get("provider_failure")) is not bool
+            or payload.get("contributed", False) is not False):
+        return invalid
+    code = payload["code"]
+    extra = payload.keys() - {"code", "provider_failure", "contributed"}
+    if payload["provider_failure"]:
+        if (not isinstance(profile, AcpProfile) or code not in PROVIDER_REASONS
+                or extra - {"transient", "sdk_retried", "reset_at", "retry_after"}
+                or type(payload.get("transient")) is not bool or type(payload.get("sdk_retried")) is not bool):
+            return invalid
+        error = ProviderFailure(PROVIDER_REASONS[code], code, transient=payload["transient"],
+                                sdk_retried=payload["sdk_retried"], reset_at=timing(payload.get("reset_at")),
+                                retry_after=timing(payload.get("retry_after")))
+    elif not extra and code in _BLOCKED_CODES:
+        error = StageBlocked("isolated SDK role failed", code)
+    else:
+        return invalid
+    if "contributed" in payload:
+        error.stage_metadata = {"model": None, "models": [], "contributed": False}
+    return error
+
+
 def _remote_turn(connection, host, key, profile_name, profile, env, prompt, model, iterations, deadline):
     """Spawn a fresh SDK client; the parent owns and destroys its sandbox."""
     from openhands.sdk import Conversation
     from openhands.sdk.workspace import RemoteWorkspace
+    dispatch = RemoteDispatch()
+    label = f"{profile.kind}:{profile_name}"
     try:
         with agent_environment(env):
             workspace = RemoteWorkspace(host=host, api_key=key, working_dir=SCRATCH)
             executor = (ApiExecutor if profile.kind == "api" else AcpExecutor)(profile_name, profile, env=env)
-            agent = executor.build_agent(model)
+            agent = (executor.build_agent(model, remote=True) if isinstance(executor, AcpExecutor)
+                     else executor.build_agent(model))
             if isinstance(executor, ApiExecutor):
                 # Local telemetry callbacks do not survive remote agent serialization.
                 for llm in agent.get_all_llms():
@@ -337,14 +390,10 @@ def _remote_turn(connection, host, key, profile_name, profile, env, prompt, mode
                 if completion:
                     completion.switch(workspace, conversation.id)
                 result = _drive(conversation, prompt, lambda cid: connection.send(("conversation", cid)),
-                                f"{profile.kind}:{profile_name}", None)
-                if completion:
-                    proof = completion.proof(conversation, deadline)
-                else:
-                    # Remote agent configuration omits ACP runtime state.
-                    observed = conversation.state.refresh_from_server().get("current_model_id")
-                    proof = {"model": observed, "source": "acp-live",
-                             "conversation_id": result.conversation_id} if observed else None
+                                label, None, remote=dispatch)
+                # Stock ACP can echo the requested alias even after a live refresh.
+                # It exports no adapter selection/update evidence bound to this turn.
+                proof = completion.proof(conversation, deadline) if completion else None
                 result.metadata["model_proof"] = proof
                 if proof:
                     # The read-only discovery artifact is this response's submitted claim.
@@ -355,7 +404,8 @@ def _remote_turn(connection, host, key, profile_name, profile, env, prompt, mode
             finally:
                 conversation.close()
     except BaseException as exc:
-        connection.send(("error", getattr(exc, "code", type(exc).__name__)))
+        classified = _classify(exc, label, remote=True)
+        connection.send(("error", _worker_error(classified, profile, dispatch)))
     finally:
         connection.close()
 
@@ -421,13 +471,16 @@ class DiscoverySandbox:
                     child.close()
                     try:
                         while parent.poll(outer.remaining()):
-                            kind, value = parent.recv()
-                            if kind == "conversation":
+                            message = parent.recv()
+                            if type(message) is not tuple or len(message) != 2:
+                                raise StageBlocked("invalid isolated worker response", "IsolationUnavailable")
+                            kind, value = message
+                            if kind == "conversation" and isinstance(value, str):
                                 on_conversation(value)
-                            elif kind == "result":
+                            elif kind == "result" and isinstance(value, StageResult):
                                 return value
                             else:
-                                raise StageBlocked("isolated SDK role failed", value)
+                                raise _decode_error(value if kind == "error" else None, profile)
                         raise StageBlocked("discovery deadline exhausted", "DiscoveryDeadline")
                     except EOFError:
                         raise StageBlocked("isolated SDK worker exited without a result", "IsolationUnavailable") from None
