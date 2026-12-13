@@ -184,3 +184,76 @@ A maintainer can reconcile one record only after all of the following checks:
 
 This procedure introduces no broad database backfill or old-path adoption rule.
 No live legacy records were changed as part of the implementation.
+
+## Complete Feature bindings before mirror creation
+
+The remaining #27 gap was a Feature imported before its mirrors existed: its
+unbound tasks retained a mutable repository path. A restart after reassignment
+could create a mirror in the new project. Imports now capture each participating
+GitLab project's canonical numeric destination, including the parent even under
+approved-spec policy. They capture once and reject a changed result; an existing
+import is returned without overwriting receipts. Validation checks all bindings
+before mirror/parent content reads, creation, returned-mirror binding and scheduling.
+Legacy graphs without these receipts fail closed without resetting work or history.
+
+The existing mirror-attempt ledger now also reserves GitLab creates before POST,
+retains uncertain results across interruption, and binds only an exact visible
+marker under the current scheduler lease. No new tracker client, retry loop,
+schema table or Jira-specific delivery is introduced. The pinned upstream transport
+and existing SDK, numeric REST adapter, shared Delivery and trusted publisher remain
+in use. The upstream factory skill's Jira station targets GitHub; Jira-to-GitLab
+mirror and approval-policy acceptance remains #9 and its guard stays enabled.
+
+Credential-free regression tests reproduce the original replacement-project write
+and verify pre/post-mirror restart, parent-only and child project changes, different
+API origins, duplicate aliases, invisible accepted creates, and expired scheduler
+ownership. Existing project-token tests cover rejection without broad-credential
+fallback. No live provider write, old #9 binding, or running database was changed.
+
+## Explicit legacy Feature reconciliation
+
+This is a reviewed repair of one historical graph, not a migration or a way to
+adopt a replacement project. The existing `feature-reconcile-mirror` command only
+reconciles a pending create; it cannot establish missing destination identity.
+
+1. Stop and drain every worker using the database, then back up the database and
+   checkouts. Export the exact `features.data` JSON for the feature and its related
+   membership, mirror-attempt, delivery, job and stage records. Keep those originals
+   with the incident record; no worker may resume during the repair.
+2. Establish each original GitLab destination, including the parent and every
+   unmaterialized child's configured project name, from trusted historical evidence.
+   Suitable evidence includes an approved numeric project mapping retained at import
+   or an authoritative audit trail. A bound child's identity proves only that child's
+   destination, not a separate parent or sibling. Today's path lookup, matching IID,
+   branch name or issue text is insufficient. If any required original destination
+   cannot be proved, leave the graph blocked.
+3. Verify the current configuration resolves to those original destinations. Use
+   numeric project routes to check existing issue/mirror ownership and exact saved
+   markers; preserve any uncertain create attempt. Restore a changed configuration
+   to the proven original project rather than changing a saved receipt to the new
+   path owner. Record the maintainer, time, original error and evidence references.
+4. Prepare a copy of the exported graph with only the proven missing entries added:
+   `destinations[project_name] = "<normalized_api_url>/projects/<numeric_id>"`.
+   For example, `destinations["service"] = "https://gitlab.example/api/v4/projects/81"`.
+   Do not overwrite an existing binding, immutable spec, task identity, membership,
+   mirror attempt, delivery, counter, contributor or review result. If and only if
+   the graph's current block is `SourceMismatch` caused solely by these now-proven
+   missing bindings, the reviewed repair may also set its current status to
+   `pending` and clear its current `error_code`/`error`, retaining the original block
+   in the incident export. Other blocks remain unchanged.
+5. With workers still drained, use a single SQLite transaction (`BEGIN IMMEDIATE`)
+   and a parameterized conditional update:
+   `UPDATE features SET data=? WHERE feature_id=? AND data=?`.
+   Bind the reviewed replacement JSON, exact feature ID, and complete original JSON
+   text respectively. Require exactly one changed row before commit; otherwise
+   roll back and investigate. Keep the original and replacement records in the
+   incident evidence. Never apply a table-wide backfill or delete a graph to retry.
+6. Resume through `feature-tick`. The usual identity, approval, issue, lease, check
+   and independent review gates still apply; this repair grants no publication
+   approval. If a create remains uncertain, use the existing documented
+   `feature-reconcile-mirror` flow only after its destination has been verified.
+
+All #9-related changes in this repair are explanatory cross-references and their
+test expectations in this isolated checkout. The Jira-to-GitLab guard remains in
+place. Existing #9 working checkouts, live issue bindings, state and history were
+not edited.

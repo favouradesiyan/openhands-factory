@@ -57,12 +57,12 @@ def test_approved_spec_root_rejected_before_initial_claim(delivery):
     assert len(store.features()) == 1
 
 
-PENDING_ISSUE_27 = pytest.mark.skip(
-    reason="Pending #27: GitLab Jira mirrors need the shared immutable instance/project identity and "
-           "server-enforced destination; this phase rejects GitLab Jira targets before claim")
+PENDING_GITLAB_JIRA = pytest.mark.skip(
+    reason="Pending #9: GitLab Jira mirrors need quick-action and approval-policy acceptance; "
+           "the shared numeric destination guard does not enable these targets")
 
 
-@PENDING_ISSUE_27
+@PENDING_GITLAB_JIRA
 def test_gitlab_parent_and_child_mirror_text_cannot_set_labels(delivery, monkeypatch):
     from dataclasses import replace
 
@@ -237,7 +237,7 @@ def test_gitlab_destination_deferred_before_claim(delivery, shape):
             initial=items, final=items, post_comment=posts.append,
         )
     assert blocked.value.code == "DestinationUnsupported"
-    assert "#27" in str(blocked.value) and "lab" in str(blocked.value)
+    assert "#9" in str(blocked.value) and "lab" in str(blocked.value)
     assert store.db.execute("SELECT count(*) FROM jira_sources").fetchone()[0] == 0
     assert store.features() == [] and not posts and not agents.calls
     for target in trackers.values():

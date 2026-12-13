@@ -1,5 +1,11 @@
 # Jira Story and Epic intake · issue #9 (independent GitHub phase)
 
+Current follow-up: #27 supplies shared numeric GitLab delivery and Feature mirror
+bindings. It does not enable Jira-to-GitLab intake: quick-action and approval-policy
+acceptance remains part of #9. The historical planning references to a pending #27
+below describe the original phase boundary. The direct numeric mirror adapter
+probes now run; the Jira GitLab approval probe remains explicitly skipped.
+
 This phase implements one Jira Cloud intake path that ends at the existing Feature import. A parentless leaf Story becomes a one-task feature. A Story with subtasks, or an Epic, becomes one feature that owns its direct children. Both kinds of feature enter the existing Delivery pipeline through feature-tick. The planning baseline is f3ab934, which includes #3, #4, #5, #6 and #12. This design does not depend on #7 (Autofix) or #8 (packaging). It also does not assume the unmerged #16 fallback in draft PR24. [Issue #9](https://github.com/favouradesiyan/openhands-factory/issues/9) · [Factory recipes in #1](https://github.com/favouradesiyan/openhands-factory/issues/1)
 
 ## Phase scope

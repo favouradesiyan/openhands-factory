@@ -112,10 +112,21 @@ reviews; there is no automatic re-plan or graph-edit command in this slice. Reta
 the original issue text to resume unchanged work. Check `feature-status` and each
 child's ordinary `status --job-id PROJECT:issue-N` for evidence and blocked attempts.
 
-Feature tracker creation currently supports GitHub. GitLab issue delivery uses
-the shared SCM and merge contracts; native Epic discovery and GitLab tracker
-creation remain separate work. Automated tests use local Git, fake SCM and the
-fixture ACP server.
+Feature imports bind each GitLab project, including a parent with no issue yet and
+every unmaterialized child, to its normalized API origin and numeric project ID.
+Ticks check these saved bindings before tracker reads, mirror creation, approval
+and delivery. A missing legacy binding or a reassigned path returns `SourceMismatch`;
+reimporting the manifest does not adopt today's project. Preserve the graph and
+establish its original project from trusted historical evidence before reconciliation.
+Follow the [explicit legacy Feature recovery procedure](gitlab-plan.md#explicit-legacy-feature-reconciliation);
+there is no automatic binding backfill or identity-repair CLI.
+Mirror creates use the shared pending-attempt ledger: a lost or uncertain response
+must be reconciled against its exact marker before another create is allowed.
+
+GitLab delivery still requires the verified project-token publication contract;
+numeric REST binding alone does not make a Git URL immutable. Native Epic discovery
+and Jira-to-GitLab enablement remain separate work. Automated tests use local Git,
+fake SCM and the fixture ACP server; they do not prove live GitLab enforcement.
 
 ## Jira Cloud intake
 
@@ -141,8 +152,9 @@ claimed roots can be checked again without using a new handoff slot.
 The route maps the Jira project key and optional component ID to the name of
 an existing factory project. A component match takes precedence over a project
 default. Multiple distinct matching targets, a missing mapping, and a GitLab
-target block the entire graph. GitLab Jira destinations are deferred under
-[#27](https://github.com/favouradesiyan/openhands-factory/issues/27). Existing
+target block the entire graph. GitLab Jira mirror and approval-policy acceptance
+remain deferred under [#9](https://github.com/favouradesiyan/openhands-factory/issues/9).
+The shared numeric identity guard does not enable that integration. Existing
 GitLab deliveries use the shared publication guards; new enabled deliveries and direct
 Git pushes are currently restricted until a server-enforced destination is verified
 (see the [GitLab restriction](../README.md#gitlab-issue-to-draft-mr)).

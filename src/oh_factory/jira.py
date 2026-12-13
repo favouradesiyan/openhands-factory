@@ -63,8 +63,8 @@ def resolve_route(routes, item):
 def target(factory, name):
     p = factory._project(name)
     if p.scm == "gitlab":
-        raise StageBlocked(f"Jira project target {name} is deferred until #27 supplies immutable "
-                           "GitLab project identity and a server-enforced publication destination",
+        raise StageBlocked(f"Jira project target {name} requires the deferred #9 GitLab mirror "
+                           "and approval-policy acceptance",
                            "DestinationUnsupported")
     peers = [n for n, cfg in factory.c.config.projects.items()
              if cfg.scm == "github" and cfg.repo.lower() == p.repo.lower()]
