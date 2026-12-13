@@ -41,15 +41,29 @@ def test_agent_server_timeout_during_delivery(tmp_path, delivery, phase):
         try:
             started = asyncio.get_running_loop().time()
             cmd, task = await service.start_bash_command(
-                ExecuteBashRequest(command="exec " + command, cwd=str(tmp_path), timeout=15)
+                ExecuteBashRequest(command="exec " + command, cwd=str(tmp_path), timeout=30)
             )
-            await asyncio.wait_for(task, timeout=25)
-            assert asyncio.get_running_loop().time() - started >= 15
+
+            async def wait_for_writer():
+                while not task.done():
+                    job = delivery[1].delivery("demo:issue-3")
+                    if job and job.get("workspace"):
+                        marker = Path(job["workspace"]) / "timeout-writes"
+                        # ACP must outlive its two-second prompt timeout, not just start.
+                        required = 21 if phase == "acp" else 0
+                        if marker.is_file() and marker.stat().st_size > required:
+                            return marker
+                    await asyncio.sleep(0.05)
+                pytest.fail(f"command returned before the {phase} writer was ready")
+
+            # SDK imports and checkout startup share the command deadline; reserve time
+            # for a ready writer instead of assuming startup always takes under 13 seconds.
+            marker = await asyncio.wait_for(wait_for_writer(), timeout=20)
+            await asyncio.wait_for(task, timeout=35)
+            assert asyncio.get_running_loop().time() - started >= 30
             page = await service.search_bash_events(command_id__eq=cmd.id)
             assert any(isinstance(e, BashOutput) and e.exit_code == -1 for e in page.items)
             job = delivery[1].delivery("demo:issue-3")
-            marker = Path(job["workspace"]) / "timeout-writes"
-            assert marker.is_file() and marker.stat().st_size > 0, f"timeout missed the {phase} stage"
             if phase == "acp":
                 # Each byte represents at least 100 ms of active turn time.
                 assert marker.stat().st_size > 21
