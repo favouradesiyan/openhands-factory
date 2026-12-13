@@ -5,6 +5,9 @@ from pathlib import Path
 import sys
 import time
 
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
+os.environ["LITELLM_MODE"] = "PRODUCTION"
+
 
 def write_until_stopped(root, progress=None):
     (root / "writer-pid").write_text(str(os.getpid()))
