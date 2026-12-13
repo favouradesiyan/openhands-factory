@@ -808,12 +808,11 @@ def test_legacy_merged_delivery_without_valid_evidence_blocks(unprepared_deliver
     assert exc.value.code == "ReviewEvidenceMissing"
 
 
-@pytest.mark.skip(reason="Pending #27: Jira-to-GitLab targets are rejected before claim until the "
-                         "shared immutable GitLab destination exists; not current #9 coverage")
 @pytest.mark.parametrize("operation", ["lookup", "create"])
 @pytest.mark.parametrize("returned_project", [81, 82])
 def test_mirror_address_and_response_use_verified_project(gitlab, monkeypatch, operation, returned_project):
-    path = gitlab._path()
+    path = gitlab.transport.path(REPO, "").rstrip("/")
+    gitlab._project_data = None
     marker = "<!-- oh-factory feature-task: abc -->"
     response = issue_json(project_id=returned_project, description=marker, labels=[])
     calls = []

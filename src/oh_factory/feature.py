@@ -105,9 +105,27 @@ class FeatureFactory:
         name, _, number = self._reference(ref)
         return self.c.issue_identity(name, number)
 
+    def _bind_destination(self, data, name):
+        if self._project(name).scm == "gitlab":
+            destination = self.c.scm(name).canonical_repo
+            if data.setdefault("destinations", {}).setdefault(name, destination) != destination:
+                raise StageBlocked("GitLab destination changed during feature import", "SourceMismatch")
+
+    def _check_destinations(self, data):
+        names = {data["spec"]["project"], *(task["project"] for task in data["tasks"].values())}
+        saved = data.get("destinations", {})
+        for name in names | saved.keys():
+            p = self._project(name)
+            if p.scm == "gitlab" or name in saved:
+                if p.scm != "gitlab" or saved.get(name) != self.c.scm(name).canonical_repo:
+                    raise StageBlocked("feature GitLab destination is missing or changed; reconcile "
+                                       "the original numeric project without replacing saved work",
+                                       "SourceMismatch")
+
     def _validate(self, data):
         tasks = data["tasks"]
         self._project(data["spec"]["project"])
+        self._check_destinations(data)
         if data["spec"].get("jira"):
             from .jira import validate_saved_route
             validate_saved_route(self, data)
@@ -118,6 +136,8 @@ class FeatureFactory:
                     raise StageBlocked("Jira mirror identity changed", "SourceMismatch")
             elif task.get("identity"):
                 name, p, _ = self._reference(task["identity"])
+            elif task["project"] in data.get("destinations", {}):
+                name, p = task["project"], self._project(task["project"])
             else:
                 name, p = self._mapped(task["repo"])
             if name != task["project"] or p.base_branch != task["base"]:
@@ -180,6 +200,10 @@ class FeatureFactory:
             keys = [t["key"] for t in spec["tasks"]]
             duplicate_keys = len(set(keys)) != len(keys)
             invalid = StageBlocked("duplicate task keys", "AmbiguousDependency") if duplicate_keys else None
+            try:
+                self._bind_destination(data, spec["project"])
+            except StageBlocked as exc:
+                invalid = invalid or exc
             for index, child in enumerate(spec["tasks"]):
                 task = {**child, "deps": list(child["depends_on"]), "status": "pending"}
                 # Invalid graphs still need distinct membership for every child.
@@ -192,6 +216,7 @@ class FeatureFactory:
                     else:
                         name, p = self._mapped(child["repo"])
                     task.update(project=name, base=p.base_branch)
+                    self._bind_destination(data, name)
                     if child["issue"]:
                         task["identity"] = self.c.issue_identity(name, child["issue"])
                         issue = self.c.scm(name).get_issue(child["issue"])
@@ -231,6 +256,7 @@ class FeatureFactory:
         return data
 
     def _approval(self, data):
+        self._check_destinations(data)
         spec = data["spec"]
         p = self._project(spec["project"])
         if p.feature.approval == "approved-spec":
@@ -300,9 +326,7 @@ class FeatureFactory:
             if attempt:
                 raise StageBlocked("mirror create is uncertain; reconcile its exact marker or token",
                                    "MirrorCreateUncertain")
-            # GitLab creation keeps the existing delivery contract pending #27.
-            if p.scm == "github":
-                attempt_token = self.store.start_mirror(fid, slot, attempt_target, lease=lease)
+            attempt_token = self.store.start_mirror(fid, slot, attempt_target, lease=lease)
             if lease:
                 lease.check()
             try:
@@ -311,11 +335,12 @@ class FeatureFactory:
                 if attempt_token and exc.code == "MirrorCreateRejected":
                     self.store.settle_mirror(fid, attempt_token, "rejected", "HTTP 422", lease=lease)
                 elif attempt_token and exc.code != "MirrorCreateUncertain":
-                    raise StageBlocked("GitHub mirror create outcome is uncertain",
+                    raise StageBlocked("tracker mirror create outcome is uncertain",
                                        "MirrorCreateUncertain") from None
                 raise
         if lease:
             lease.check()
+        self._mirror_policy(self.store.feature(fid), project)
         if key is None:
             data.update(parent=found.number, parent_snapshot=issue_snapshot(found))
         else:

@@ -124,7 +124,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `SCMFailed` | Tracker/API request failed. GitHub reads include rate limits (retry later), timeouts, malformed HTTP/JSON or issue/review/check/workflow records, the 100-page bound, incomplete, changing or conflicting check-run/job inventories, and refused redirects. Check connectivity and retry transient failures; investigate persistent malformed responses without exposing tokens. |
 | `IneligibleIssue` | Issue is closed, lacks the exact ready label or otherwise fails admission. Re-establish explicit admission only if the work is still intended. |
 | `RequirementsChanged` | Issue/spec changed after intake. Reconcile saved requirements and get fresh implementation/check/review evidence. |
-| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing. Use trusted historical numeric evidence; never infer ownership from a reused path. |
+| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. |
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. |
 | `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |

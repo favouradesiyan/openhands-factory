@@ -97,6 +97,12 @@ clone URLs and verified project access tokens for writes. A personal/group token
 cannot authorize a GitLab push through this boundary. See [GitLab contract](delivery.md#gitlab-issue-to-draft-mr)
 for token scopes and live reassignment acceptance.
 
+Feature graphs retain the same numeric GitLab destination before any parent or
+child mirror exists. A restart never replaces that binding with the current owner
+of a namespace path. Missing legacy bindings block reads and writes until explicit
+historical reconciliation. Mirror attempts retain their numeric destination and
+uncertain outcome across restarts; do not delete them to retry a POST blindly.
+
 Protect the default branch, require checks and independent approving review, and
 reserve bot branch prefixes. Publishing a draft does not authorize merging. Do not
 share the operator's broad account token with a model or implementation checkout.
