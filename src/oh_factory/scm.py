@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlsplit
 
 from .errors import StageBlocked
+from .environment import git_environment
 from ._vendor import github_client
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 from ._vendor.feedback_checks import DeliveryWatchdog, ReviewChecks
@@ -153,10 +154,13 @@ class GitHub(GitRemote):
         self.token = self.env.get(token_env)
         if not self.token:
             raise StageBlocked(f"set {token_env} for GitHub access", "SCMAuthRequired")
-        self.agent_env = dict(agent_env) if agent_env is not None else {
-            k: v for k, v in self.env.items() if k not in (token_env, "GH_TOKEN", "GITHUB_TOKEN")
-            and v != self.token and not k.startswith("GIT_CONFIG_")
+        self.agent_env = {
+            k: v for k, v in (self.env if agent_env is None else agent_env).items()
+            if k not in (token_env, "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                         "GITHUB_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN")
+            and v != self.token
         }
+        self.agent_env = git_environment(self.agent_env)
         self.env["GH_TOKEN"] = self.token
         self.env["GH_PROMPT_DISABLED"] = "1"
         self.remote = f"https://github.com/{repo}.git"
@@ -460,10 +464,12 @@ class GitHub(GitRemote):
         return drafts[0] if drafts else None
 
     def _git_env(self):
-        env = dict(self.env)
+        env = dict(self.agent_env)
         auth = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
-        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
-                   GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}", GIT_TERMINAL_PROMPT="0")
+        env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                   GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {auth}",
+                   GIT_CONFIG_KEY_1="http.followRedirects", GIT_CONFIG_VALUE_1="false",
+                   GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="https")
         return env
 
     def remote_head(self, branch):

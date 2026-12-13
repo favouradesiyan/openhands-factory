@@ -26,8 +26,31 @@ Scrubbing removes publisher variables from all configured projects, standard
 GitHub/GitLab token variables and aliases containing those values. Publisher/Jira
 variables cannot double as agent API-key variables. The SDK's ambient environment
 is scrubbed for the entire conversation lifetime; API terminals use fresh subprocesses.
-GitLab execution also strips inherited `GIT_*` overrides and disables global/system
-Git config so URL rewrites cannot redirect authenticated publication.
+GitHub and GitLab execution strip inherited `GIT_*` overrides and `SSH_ASKPASS`,
+and disable global/system Git config. Agents, local checks, trusted Git reads and
+bundle staging use this same boundary, so an ambient `GIT_DIR` cannot select a
+different repository. Authenticated fetch/push adds only the captured token as a
+host-scoped header, disables redirects and allows HTTPS transport only. Raw
+publisher-token variables are not passed to Git. Non-Git toolchain and certificate
+variables remain subject to the normal environment policy.
+
+Global Git URL rewrites, credential helpers, signing defaults and settings such as
+`http.sslCAInfo` are intentionally ignored. Configure repository-local non-secret
+settings where needed and provision the publisher's trusted system CA store.
+Non-Git certificate variables such as `SSL_CERT_FILE` remain available to tools
+that support them; this does not guarantee Git honors them. Authenticated SSH
+remotes and redirects are unsupported. After a GitHub repository rename or transfer,
+update the configured `repo`; the publisher will not follow the old URL. Git LFS
+filters and other settings defined only in global config are unsupported; use
+explicit, approved repository-local settings where needed. Agent commands that
+try to write global Git config may fail because that config is disabled.
+
+This is not a fully hermetic Git environment. Git can still read default user/XDG
+ignore and attributes files, and system attributes. These can affect which files
+are staged and how content is normalized. Use a dedicated runner with controlled
+Git ignore/attribute files, and inspect the actual staged/reviewed diff. This
+restriction does not prevent arbitrary same-user agent code from changing its own
+environment; it protects coordinator-controlled operations.
 
 Local checks inherit only these names (plus `LC_*`):
 

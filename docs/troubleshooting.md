@@ -110,7 +110,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
 | `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
-| `GitFailed` | Local Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. |
+| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
 | `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
 | `PersistentStateRequired` | Operation needs durable SQLite state. Configure a persistent DB and associated workspace, not an ephemeral/in-memory store. |

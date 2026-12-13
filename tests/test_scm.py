@@ -107,7 +107,7 @@ def test_push_uses_trusted_repo_and_exact_remote_lease(github, monkeypatch, tmp_
     assert workspace != tmp_path
     assert args == ("push", f"--force-with-lease=refs/heads/factory/issue-3:{expected or ''}",
                     "https://github.com/owner/repo.git", "reviewed:refs/heads/factory/issue-3")
-    assert env["GH_TOKEN"] == "sentinel"
+    assert "sentinel" not in env.values() and "GH_TOKEN" not in env
     assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
     assert not (tmp_path / ".git").exists()
 

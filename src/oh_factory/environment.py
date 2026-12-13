@@ -55,7 +55,7 @@ def check_environment(env, secret_values):
     return result
 
 
-def gitlab_environment(env):
+def git_environment(env):
     # Apply the same checkout boundary to agents, checks, and trusted Git reads.
     result = {k: v for k, v in env.items() if not k.startswith("GIT_") and k != "SSH_ASKPASS"}
     result.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull,
