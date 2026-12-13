@@ -120,7 +120,7 @@ accepted there. The delivery coordinator constructs its own evidence-bound promp
 | `ready_label` | `factory:ready` | Exact admission label, nonempty for SCM |
 | `publication` | `dry-run` | `enabled` permits supervised branch/draft publication after all gates |
 | `branch_prefix` | `factory/` | Reserved bot prefix ending `/`; letters/digits/underscore/hyphen; no `codex` |
-| `checks` | `[]`; nonempty for SCM | Shell commands in the isolated checkout, without publisher credentials |
+| `checks` | `[]`; nonempty for SCM | Shell commands in the isolated checkout, using the [minimal check environment](security.md#credentials-and-environment). Keep output well under 200,000 characters so review prompts fit the redaction bound |
 | `check_timeout` | `600`, >0 seconds | Timeout for each check invocation |
 | `initial_max_repairs` | `5`, 0–5 | Shared initial repair reservations: three normal plus two buffer; `0` opts out for new deliveries |
 | `lease_seconds` | `120`, ≥1 | Owned renewable delivery lease duration |

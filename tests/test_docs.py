@@ -64,7 +64,8 @@ def test_configuration_reference_covers_each_field(model):
 
 
 def test_named_factory_errors_have_recovery_guidance():
-    codes = {"Blocked", "ConfigError", "StateReconciliationError", "ReviewFormat", "CheckFailed"}
+    codes = {"Blocked", "ConfigError", "StateReconciliationError", "ReviewFormat", "CheckFailed",
+             "PromptRedactionLimit"}
     for path in (ROOT / "src/oh_factory").glob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if not isinstance(node, ast.Call):

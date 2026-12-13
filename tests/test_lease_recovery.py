@@ -297,19 +297,23 @@ def test_suspended_worker_loses_lease_without_committing_on_wake(delivery):
     assert not any(a['outcome'] == 'completed' for a in store.attempt_log('demo:issue-3', 'plan_reviewer'))
 
 
-def test_preserved_findings_are_redacted_and_bound_to_fresh_stage(delivery, tmp_path):
+@pytest.mark.parametrize('register_after', [False, True])
+def test_preserved_findings_are_redacted_and_bound_to_fresh_stage(delivery, tmp_path, register_after):
     interrupt(delivery)
     store = delivery[1]
     secret = 'fixture-private-key-which-must-not-enter-prompt'
-    store.capture_environment({'API_KEY': secret})
+    if not register_after:
+        store.capture_environment({'API_KEY': secret})
     factory = Delivery(delivery[-1], 'demo', delivery[2])
     manifest = attest(factory.reconcile_interrupted('demo:issue-3'))
     findings = tmp_path / 'findings.txt'
-    findings.write_text('Retained finding: inspect the boundary. API_KEY=' + secret)
+    findings.write_text('Retained finding: inspect the boundary. Echo: ' + secret)
     manifest['items'][0].pop('no_findings')
     manifest['items'][0]['findings_file'] = str(findings)
     previous = store.stages('demo:issue-3')[1].conversation_id
     factory.reconcile_interrupted('demo:issue-3', manifest)
+    if register_after:
+        store.capture_environment({'API_KEY': secret})
     prompts = []
     original = delivery[3].factory
     def observed(name, profile, env):
@@ -329,7 +333,7 @@ def test_preserved_findings_are_redacted_and_bound_to_fresh_stage(delivery, tmp_
     receipt = next(json.loads(r['detail']) for r in store.attempt_log('demo:issue-3', 'plan_reviewer')
                    if r['outcome'] == 'reconciled')
     assert receipt['snapshot']['conversation_id'] == previous
-    assert secret not in receipt['findings']
+    assert (secret in receipt['findings']) == register_after
     assert store.stages('demo:issue-3')[1].conversation_id != previous
 
 

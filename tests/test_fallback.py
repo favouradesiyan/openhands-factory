@@ -609,3 +609,10 @@ def test_failed_reset_attempt_does_not_restore_discarded_unknown_author(tmp_path
     assert not (ws / "partial.txt").exists()
     assert store.contributing_models("j", "implement") == []
     store.close()
+
+
+def test_classified_provider_error_does_not_echo_credential():
+    error = acp_failure(RequestError(-32603, "Internal error", {
+        "message": "You've hit your limit sk-synth-model-0001"}), "acp:x")
+    assert error.code == "UsageLimit"
+    assert "sk-synth-model-0001" not in str(error)
