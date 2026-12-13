@@ -822,11 +822,38 @@ class StateStore:
             self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage IN ('implementer','diff_reviewer')", (job_id,))
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
+    def record_initial_review(self, job_id, owner, stage, expected):
+        """Persist validated dispositions for one exact review under the owning lease."""
+        from .delivery import approved
+        from .review_progress import validate
+        from .errors import StageBlocked
+        with self.db:
+            self._owned((job_id, owner), job_id, begin="EXCLUSIVE")
+            data = self.delivery(job_id)
+            row = next(r for r in self.stages(job_id) if r.stage == stage)
+            if (row.status != "completed" or stage not in ("plan_reviewer", "diff_reviewer")
+                    or set(expected) != {"attempts", "input_sha", "evidence_id", "output"}
+                    or not row.input_sha or not row.evidence_id
+                    or not (approved(row.output or "") or approved(row.output or "", "REJECT"))
+                    or {k: getattr(row, k) for k in expected} != expected):
+                raise StageBlocked("review evidence changed before progress admission", "InitialRepairConflict")
+            report = validate(data["initial_repair"], stage, row.input_sha, row.output or "")
+            reviews = data["initial_repair"].setdefault("reviews", [])
+            if not any(item["evidence_id"] == row.evidence_id for item in reviews):
+                reviews.append({"stage": stage, "input_sha": row.input_sha, "evidence_id": row.evidence_id,
+                                "approved": approved(row.output or ""), "progress": report,
+                                "content_identity": data["initial_repair"].get("diff_inputs", {}).get(row.input_sha)
+                                if stage == "diff_reviewer" else None})
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            self._check_owner((job_id, owner))
+            return data
+
     def start_initial_repair(self, job_id, owner, stage, expected, *, source_snapshot,
                              source_finding=None, malformed=False):
         """Claim one exact failure and retire its inputs under the owning lease."""
         from .errors import StageBlocked
         from .delivery import approved
+        from .review_progress import validate
         key = hashlib.sha256(json.dumps([stage, expected], sort_keys=True).encode()).hexdigest()
         with self.db:
             # Reader contention must settle before the lease decision, not at COMMIT.
@@ -848,6 +875,7 @@ class StateStore:
                 return data
             rows = {r["stage"]: dict(r) for r in self.db.execute(
                 "SELECT * FROM stages WHERE job_id=?", (job_id,))}
+            report, format_error = None, None
             if stage == "checks":
                 if expected.get("timed_out"):
                     raise StageBlocked("timed-out checks need an explicit workspace drain", "WorkspaceDrainRequired")
@@ -863,8 +891,13 @@ class StateStore:
                 row = rows[stage]
                 actual = {k: row[k] for k in ("attempts", "input_sha", "evidence_id", "output")}
                 reject = approved(row["output"] or "", "REJECT")
+                try:
+                    report = validate(policy, stage, row["input_sha"], row["output"] or "")
+                except ValueError as exc:
+                    format_error = str(exc)
                 if (actual != expected or row["status"] != "completed" or not row["input_sha"]
-                        or not row["evidence_id"] or approved(row["output"] or "") or reject == malformed):
+                        or not row["evidence_id"] or (approved(row["output"] or "") and not format_error)
+                        or malformed != (not reject or bool(format_error))):
                     raise StageBlocked("rejected review input changed", "InitialRepairConflict")
                 affected = ((stage,) if malformed else ("planner", "plan_reviewer", "implementer", "diff_reviewer")
                             if stage == "plan_reviewer" else ("implementer", "diff_reviewer"))
@@ -882,6 +915,9 @@ class StateStore:
             receipts.append({"key": key, "round": len(receipts) + 1,
                 "phase": "normal" if len(receipts) < 3 else "buffer", "stage": stage,
                 "kind": "format" if malformed else "reject", "input": expected,
+                "progress": report if not malformed else None, "format_error": format_error,
+                "content_identity": policy.get("diff_inputs", {}).get(expected.get("input_sha"))
+                if stage == "diff_reviewer" else None,
                 "checks": data.get("checks"),
                 "snapshots": {s: rows[s] for s in affected}, "at": time.time()})
             policy["active"] = key

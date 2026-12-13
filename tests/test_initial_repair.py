@@ -1,6 +1,7 @@
 """Initial Delivery feedback revisions use one durable budget and immutable evidence."""
 
 import json
+import sqlite3
 import subprocess
 import threading
 from dataclasses import replace
@@ -26,6 +27,7 @@ def initial(delivery):
     cfg, store, scm, agents, coordinator = delivery
     cfg.projects['demo'].initial_max_repairs = 5
     prompts = []
+    agents.progress_contract = True
     original = agents.factory
 
     def factory(name, profile, env):
@@ -34,7 +36,24 @@ def initial(delivery):
 
         def observed(prompt, *args, **kwargs):
             prompts.append((name, prompt))
-            return run(prompt, *args, **kwargs)
+            result = run(prompt, *args, **kwargs)
+            # These lifecycle fixtures supply explicit reviewer evidence; protocol-negative
+            # tests opt out rather than accidentally relying on a bare approval reroll.
+            from oh_factory.delivery import approved
+            from oh_factory.review_progress import findings, PREFIX
+            if (agents.progress_contract and name.endswith('reviewer')
+                    and (approved(result.output) or approved(result.output, 'REJECT'))):
+                with sqlite3.connect(cfg.state_db) as db:
+                    saved = db.execute('SELECT data FROM deliveries').fetchone()
+                known = findings(json.loads(saved[0])['initial_repair'], name) if saved else []
+                if known and PREFIX not in result.output:
+                    report = {'dispositions': [{'id': item['id'],
+                               'status': 'unresolved' if approved(result.output, 'REJECT') else 'reversed',
+                               'evidence': 'Fixture check: the current acceptance case is explicitly re-evaluated.'}
+                              for item in known], 'new_blockers': [], 'suggestions': []}
+                    lines = result.output.rstrip().splitlines()
+                    result = replace(result, output='\n'.join(lines[:-1] + [PREFIX + json.dumps(report), lines[-1]]))
+            return result
         agent.run_stage = observed
         return agent
 

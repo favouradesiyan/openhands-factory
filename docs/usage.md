@@ -186,6 +186,35 @@ normal repair rounds and two buffer rounds. Invalid review formatting retries th
 reviewer only. Authors and reviewers receive chronological feedback. Model outages
 have a separate retry/fallback policy and do not replenish repair budgets.
 
+Repair reviewers must explicitly disposition each prior rejection occurrence with
+`addressed`, `unresolved` or `reversed`, citing the acceptance/check/code evidence.
+The prompt supplies the `REVIEW_PROGRESS` JSON format and immutable receipt IDs.
+Changing plan text alone cannot clear feedback. Reusing an identical or previously
+rejected input requires an explicit evidence-backed reversal of that rejection;
+a bare approval is sent back to the reviewer for correction. Diff reviews retain
+both the commit SHA and the fixed-base/tree identity captured before dispatch.
+Returning A → B → A cannot disguise identical content with a new commit SHA.
+Historical reviews are not retroactively assigned content identity. When an old
+diff rejection has no content identity, an `addressed` claim fails closed: inspect
+the recorded original commit/base and keep the finding unresolved unless the
+independent reviewer can support an explicit reversal. A mere new SHA is not
+recovery evidence. Failed checks have no reviewer-reversal exception: an unchanged
+repair stops with `InitialRepairNoProgress` before spending further reservations
+or rerunning the same checks. Missing/invalid
+reports rerun only the reviewer and consume the same saved five-reservation cap.
+Valid legacy rejections remain unclassified findings to re-evaluate. Formatting
+receipts create no new substantive finding. Structured optional suggestions do
+not block acceptance, and genuinely new blockers need an explanation.
+
+`status` and the dashboard show normal/buffer reservations, format corrections,
+substantive repairs and each finding's last disposition/evidence. Before buffer
+work the role prompt reports usage and asks for progress and the exact remaining
+failure. First-pass completion means no repair reservations; within-three means
+at most three total reservations, including formatting. These completion metrics
+remain unknown until a reviewed commit exists. Repeated findings count identical
+feedback occurrences plus explicit repeated `unresolved` dispositions; they do
+not claim semantic equivalence. Provider retry/fallback attempts are separate.
+
 In `status`, a `retry` records a scheduled wait. A `fallback` records a handoff
 decision or a skipped candidate. A `circuit` attempt records a cooldown while
 handoff is blocked. The active list shows each profile's expiry across jobs.

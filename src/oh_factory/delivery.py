@@ -20,6 +20,7 @@ from pathlib import Path
 from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationError
 from .lease import Lease
 from .feedback import Finding
+from . import review_progress
 from .scm import git, validate_draft
 
 
@@ -815,6 +816,11 @@ class Delivery:
 
     def _initial_failure(self, job_id, issue_number, data, lease, stage, source):
         malformed = stage != "checks" and not approved(source.output or "", "REJECT")
+        if stage != "checks" and data.get("initial_repair"):
+            try:
+                review_progress.validate(data["initial_repair"], stage, source.input_sha, source.output or "")
+            except ValueError:
+                malformed = True
         if not data.get("initial_repair") or data.get("draft_url") or data.get("repair"):
             raise StageBlocked("checks failed" if stage == "checks" else "review rejected or malformed",
                                "CheckFailed" if stage == "checks" else "ReviewRejected")
@@ -846,6 +852,19 @@ class Delivery:
         data.clear()
         data.update(revised)
         raise InitialRevision
+
+    def _record_initial_review(self, job_id, issue_number, data, lease, row):
+        if not data.get("initial_repair") or data.get("draft_url") or data.get("repair"):
+            return
+        if not (approved(row.output or "") or approved(row.output or "", "REJECT")):
+            return  # The existing verdict-format path preserves this output.
+        expected = {key: getattr(row, key) for key in ("attempts", "input_sha", "evidence_id", "output")}
+        try:
+            revised = self.store.record_initial_review(job_id, lease.owner, row.stage, expected)
+        except ValueError:
+            self._initial_failure(job_id, issue_number, data, lease, row.stage, row)
+        data.clear()
+        data.update(revised)
 
     def _initial_workspace(self, data):
         workspace = Path(data["workspace"])
@@ -932,8 +951,9 @@ class Delivery:
                 self.store.save_delivery(job_id, data, owner=lease.owner)
                 self._git(workspace, "commit", "-m", f"fix: implement {job_id}")
             sha = self._head(workspace)
-        if policy.get("revise_from") == sha:
-            raise StageBlocked("repair did not change the rejected commit", "InitialRepairNoProgress")
+        active = next((item for item in policy.get("receipts", []) if item["key"] == policy.get("active")), None)
+        if policy.get("revise_from") == sha and active and active["stage"] == "checks":
+            raise StageBlocked("repair did not change the commit that failed checks", "InitialRepairNoProgress")
         policy["owned_head"] = sha
         policy.pop("revise_from", None)
         policy.pop("dispatch", None)
@@ -1022,6 +1042,7 @@ class Delivery:
             prompt = self._prompt_redacted(prompt, "InitialRepairHistoryTooLarge"
                                            if data.get("initial_repair") else "PromptRedactionLimit")
             prompt += self._initial_history(data)
+            prompt += self._prompt_redacted(review_progress.instructions(data, stage), "InitialRepairHistoryTooLarge")
             if policy and len(prompt) > 250_000:
                 raise StageBlocked("complete task, artifact and repair history exceed the prompt budget",
                                    "InitialRepairHistoryTooLarge")
@@ -1057,8 +1078,10 @@ class Delivery:
         spec_sha = hashlib.sha256((spec.output or "").encode()).hexdigest()
         self.store.bind_input(job_id, "plan_reviewer", spec_sha, lease=lease)
         plan = run("plan_reviewer", "Review this spec against the issue. Do not edit files.\n"
+                   "Reject concrete acceptance failures; label optional suggestions separately.\n"
                    "End with exactly VERDICT: APPROVE or VERDICT: REJECT.\n\n"
                    + task + "\n\nSpec:\n" + (spec.output or ""), self.store.contributing_models(job_id, "planner"))
+        self._record_initial_review(job_id, issue.number, data, lease, plan)
         if not approved(plan.output or ""):
             self._initial_failure(job_id, issue.number, data, lease, "plan_reviewer", plan)
         repair_prompt = ""
@@ -1140,11 +1163,23 @@ class Delivery:
             checks["status"] = "passed"
             self.store.save_delivery(job_id, data, owner=lease.owner)
         self.store.bind_input(job_id, "diff_reviewer", sha, lease=lease)
+        policy = data.get("initial_repair") if not data.get("draft_url") else None
+        if policy:
+            observed = self._diff_content(data, sha)
+            identities = policy.setdefault("diff_inputs", {})
+            if sha in identities and identities[sha] != observed:
+                raise StageBlocked("diff content differs from its saved review input", "HeadMismatch")
+            row = next(row for row in self.store.stages(job_id) if row.stage == "diff_reviewer")
+            if row.status != "completed":
+                identities.setdefault(sha, observed)
+                self.store.save_delivery(job_id, data, owner=lease.owner)
         review = run("diff_reviewer", "Review the exact commit below against the issue and approved spec. "
-                     "Do not edit files or commits. End with exactly VERDICT: APPROVE or VERDICT: REJECT.\n\n"
+                     "Do not edit files or commits. Reject concrete acceptance failures; label optional suggestions separately. "
+                     "End with exactly VERDICT: APPROVE or VERDICT: REJECT.\n\n"
                      + task + "\n\nSpec:\n" + (spec.output or "") + f"\n\nCommit: {sha}\nDiff:\n{diff}"
                      + "\n\nChecks:\n" + json.dumps(self._check_evidence(checks)),
                      self.store.contributing_models(job_id, "implementer"))
+        self._record_initial_review(job_id, issue.number, data, lease, review)
         if not approved(review.output or ""):
             self._initial_failure(job_id, issue.number, data, lease, "diff_reviewer", review)
         self._gate(workspace, sha, review, checks, lease)
@@ -1414,6 +1449,10 @@ class Delivery:
         if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
             raise StageBlocked("workspace must be clean", "DirtyWorkspace")
 
+    def _diff_content(self, data, sha):
+        return {"base_sha": data["base_sha"],
+                "tree_sha": self._git(Path(data["workspace"]), "rev-parse", f"{sha}^{{tree}}")}
+
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
         self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
@@ -1425,6 +1464,14 @@ class Delivery:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
         if review.status != "completed" or not approved(review.output or "") or checks["status"] != "passed":
             raise StageBlocked("checks and exact-head approval are required", "PublicationBlocked")
+        if data and data.get("initial_repair") and not data.get("draft_url"):
+            identity = data["initial_repair"].get("diff_inputs", {}).get(sha)
+            if identity is not None and identity != self._diff_content(data, sha):
+                raise StageBlocked("diff content differs from its saved review input", "HeadMismatch")
+            try:
+                review_progress.validate(data["initial_repair"], review.stage, sha, review.output or "")
+            except ValueError as exc:
+                raise StageBlocked(f"review progress is incomplete: {exc}", "ReviewFormat") from exc
         from .fallback import conflicts
         authors = self.store.contributing_models(review.job_id, "implementer")
         reviewers = self.store.contributing_models(review.job_id, review.stage)

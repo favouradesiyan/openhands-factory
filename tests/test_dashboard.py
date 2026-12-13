@@ -1631,3 +1631,23 @@ def test_malformed_escaped_quotes_have_bounded_redaction_work():
     assert redactor.text('"' + '\\"' * 5_000 + '"') == OMITTED
     assert redactor.omissions == 1
     assert perf_counter() - start < 2
+
+
+def test_review_progress_is_visible_without_exposing_feedback_credentials(dashboard):
+    from test_review_progress import receipt
+    dash, store = dashboard
+    seed(store)
+    secret = 'fixture-progress-private-value'
+    store.capture_environment({'PROGRESS_SECRET': secret})
+    store.save_delivery('fixture', {
+        'status': 'blocked', 'branch': 'fixture',
+        'initial_repair': {'limit': 5, 'receipts': [
+            receipt(str(i), 'same-input', f'Unresolved {secret}\nVERDICT: REJECT') for i in range(4)]}})
+    with http(dash) as base:
+        body, run = read_run(base, detail=True)
+    assert secret.encode() not in body
+    summary = run['review_progress']
+    assert summary['normal_used'] == 3 and summary['buffer_used'] == 1
+    assert summary['repeated_findings'] == 3
+    assert summary['first_pass'] is None
+    assert len(summary['findings']) == 4

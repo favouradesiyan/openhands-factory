@@ -129,6 +129,23 @@ function renderAgents(root, data) {
   el('p', 'Local readiness checks configuration and login, not remaining quota. Fallbacks handle provider failures; reviewers skip models that contributed to the work. Run details show the model actually used.', root);
 }
 
+function reviewProgress(parent, run) {
+  const p = run.review_progress;
+  if (!p || typeof p !== 'object') return;
+  el('p', `Repair reservations: ${p.normal_used}/${p.normal_limit} normal · ` +
+    `${p.buffer_used}/${p.buffer_limit} buffer · ${p.format_repairs} format corrections · ` +
+    `${p.repeated_findings} repeated findings`, parent);
+  const panel = disclosure(parent, `${run.run_key}-review-progress`, 'Review progress and remaining findings');
+  el('p', 'Dispositions are reviewer assertions; provider retries are counted separately.', panel);
+  if (p.first_pass !== null) el('p', `First pass: ${p.first_pass ? 'yes' : 'no'} · ` +
+    `Within three repairs: ${p.within_three ? 'yes' : 'no'}`, panel);
+  for (const item of items(p.findings)) {
+    const row = el('div', undefined, panel);
+    el('p', `${item.stage} · ${item.disposition?.status ?? 'unresolved'} · ${item.finding}`, row);
+    if (item.disposition?.evidence) el('p', item.disposition.evidence, row);
+  }
+}
+
 function renderRuns(root, runs, archived = false) {
   runs = runs.filter(run => Boolean(run.archived) === archived);
   el('h2', `${runs.length} ${archived ? 'archived runs' : 'runs'}`, root);
@@ -143,6 +160,7 @@ function renderRuns(root, runs, archived = false) {
     const status = run.current_stage ? `${run.status} · ${run.current_stage}` : run.status;
     el('p', status, row).className = statusClass(run.status);
     archiveNotice(row, run);
+    reviewProgress(row, run);
     const navigation = el('div', undefined, row);
     navigation.className = 'navigation';
     source(el('div', undefined, navigation), run);
@@ -234,6 +252,7 @@ function renderRun(root, run) {
   metadata(root, {Started: time(run.started_at), 'Last activity': time(run.last_activity),
     Elapsed: seconds(run.elapsed_seconds), Inactive: seconds(run.inactive_seconds)});
   if (errorText(run)) el('p', errorText(run), root).className = 'blocked';
+  reviewProgress(root, run);
   if (run.checks) disclosure(root, `${run.run_key}-checks`, 'Checks', run.checks);
   for (const stage of stages) renderStage(root, stage, run.run_key);
 }

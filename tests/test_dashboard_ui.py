@@ -133,3 +133,28 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
   assert.equal(pre.textContent, 'fresh current-route response');
 })().catch(error => {console.error(error); process.exitCode = 1;});
 ''', str(script)], check=True, timeout=15, capture_output=True, text=True)
+
+
+@pytest.mark.skipif(shutil.which('node') is None, reason='Node is unavailable')
+def test_review_progress_shows_buffer_and_outstanding_finding_safely():
+    script = Path(__file__).parents[1] / 'src/oh_factory/static/app.js'
+    subprocess.run(['node', '-e', r'''
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1], 'utf8').split("window.addEventListener('hashchange'")[0];
+function node(tag) { return {tag, children: [], dataset: {}, append(n) {this.children.push(n);}, addEventListener() {}}; }
+const context = vm.createContext({document: {querySelector: () => node('div'), createElement: node}});
+vm.runInContext(source, context);
+context.root = node('section');
+context.run = {run_key: 'fixture', review_progress: {normal_used: 3, normal_limit: 3,
+ buffer_used: 1, buffer_limit: 2, format_repairs: 1, repeated_findings: 2, first_pass: null,
+ findings: [{stage: 'plan_reviewer', finding: '<script>unsafe()</script>', disposition: {status: 'unresolved'}}]}};
+vm.runInContext('reviewProgress(root, run)', context);
+const flatten = n => [n, ...n.children.flatMap(flatten)];
+const nodes = flatten(context.root);
+assert.ok(nodes.some(n => n.textContent?.includes('3/3 normal · 1/2 buffer')));
+assert.ok(nodes.some(n => n.textContent?.includes('unresolved · <script>unsafe()</script>')));
+assert.ok(nodes.every(n => n.innerHTML === undefined));
+assert.ok(!nodes.some(n => n.textContent?.includes('First pass:')));
+''', str(script)], check=True, timeout=15, capture_output=True, text=True)
