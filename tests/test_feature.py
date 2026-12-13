@@ -406,6 +406,8 @@ def test_feature_retries_dead_worker_but_preserves_unknown_author(feature):
 
     restarted = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
                             skip_preflight=True, scms=factory.c.scms)
+    from conftest import reconcile_delivery
+    reconcile_delivery((cfg, restarted.store, factory.c.scms['demo'], agents, restarted), job_id)
     try:
         resumed = FeatureFactory(restarted).tick("f")
         assert resumed["tasks"]["a"]["status"] == "blocked", resumed

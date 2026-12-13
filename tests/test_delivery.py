@@ -1,5 +1,7 @@
 """Credential-free delivery gates, races and crash recovery."""
 
+from conftest import reconcile_delivery
+
 import json
 import os
 import re
@@ -341,6 +343,7 @@ def test_resume_compares_persisted_implementation_to_actual_reviewer(delivery):
     agents.hooks["diff_reviewer"] = lambda w: (_ for _ in ()).throw(KeyboardInterrupt())
     with pytest.raises(KeyboardInterrupt):
         submit(delivery)
+    reconcile_delivery(delivery)
     # Current implementer changes; the completed implementation retains its old model.
     cfg.profiles["implementer"].model = "new-model"
     cfg.profiles["diff_reviewer"].model = "implementation-model"
@@ -368,8 +371,8 @@ def test_crash_keeps_review_input_sha(delivery, monkeypatch, boundary):
     if boundary == "before_review":
         agents.hooks["diff_reviewer"] = lambda w: (_ for _ in ()).throw(KeyboardInterrupt())
     else:
-        def crash(job_id, stage, output, evidence):
-            result = complete(job_id, stage, output, evidence)
+        def crash(job_id, stage, output, evidence, **kwargs):
+            result = complete(job_id, stage, output, evidence, **kwargs)
             if stage == "diff_reviewer":
                 raise KeyboardInterrupt
             return result
@@ -384,7 +387,7 @@ def test_crash_keeps_review_input_sha(delivery, monkeypatch, boundary):
     monkeypatch.setattr(store, "complete", complete)
     enable(delivery)
     result = Coordinator(cfg, store, agents.factory, skip_preflight=True).submit("demo", 3, scm)
-    assert result["error_code"] == "HeadMismatch"
+    assert result["error_code"] == ("WorkspaceDrainRequired" if boundary == "before_review" else "HeadMismatch")
     assert store.stages("demo:issue-3")[-1].input_sha == saved
     assert scm.pushes == 0
 
@@ -401,11 +404,18 @@ def test_crash_before_check_completion_keeps_checked_input(delivery, monkeypatch
         submit(delivery)
     data = store.delivery("demo:issue-3")
     assert data["checks"]["status"] == "running"
-    new_head(Path(data["workspace"]))
+    workspace = Path(data["workspace"])
+    new_head(workspace)
     monkeypatch.setattr(store, "save_delivery", original)
-    enable(delivery)
-    result = c.submit("demo", 3, scm)
-    assert result["error_code"] == "HeadMismatch" and scm.pushes == 0
+    with pytest.raises(StageBlocked) as exc:
+        reconcile_delivery(delivery)
+    assert exc.value.code == "WorkspaceDrainRequired"
+    assert store.delivery("demo:issue-3")["checks"] == data["checks"]
+    assert scm.pushes == 0
+    git(workspace, "reset", "--hard", data["checks"]["sha"])
+    reconcile_delivery(delivery)
+    assert submit(delivery)["status"] == "dry-run"
+    assert scm.pushes == 0
 
 
 @pytest.mark.parametrize("edit", [
@@ -707,6 +717,7 @@ def test_requirements_error_preserves_interrupted_unknown_author(delivery):
     store.close()
     store = StateStore(cfg.state_db)
     coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    reconcile_delivery((cfg, store, scm, agents, coordinator))
     scm.issues[3] = replace(original_issue, body="Changed requirements")
     assert coordinator.submit("demo", 3, scm)["error_code"] == "RequirementsChanged"
     assert store.contributing_models("demo:issue-3", "implementer") == [None]

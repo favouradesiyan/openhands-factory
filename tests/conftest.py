@@ -136,3 +136,14 @@ def mixed_config(tmp_path):
         )
     )
     return path
+
+
+def reconcile_delivery(delivery, job_id='demo:issue-3'):
+    """The synchronous fixture executor has exited; no production worker is touched."""
+    from oh_factory.delivery import Delivery
+    factory = Delivery(delivery[-1], 'demo', delivery[2])
+    manifest = factory.reconcile_interrupted(job_id)
+    manifest['reason'] = 'fixture interrupted executor has exited'
+    manifest['worker_drain'] = {'confirmed': True, 'stopped_by': 'pytest',
+                               'evidence': 'synchronous fake executor returned; no executor children exist'}
+    return factory.reconcile_interrupted(job_id, manifest)

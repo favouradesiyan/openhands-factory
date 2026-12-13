@@ -319,7 +319,7 @@ def test_run_job_propagates_reconciliation_failure_without_terminal_writes(tmp_p
             return reconcile(job, **kwargs)
         other = StateStore(cfg.state_db)
         assert other.claim("j", "owner", 60)
-        other.start_attempt("j", "implement")
+        other.start_attempt("j", "implement", lease=("j", "owner"))
         snapshots.append({t: list(map(tuple, other.db.execute(f"SELECT * FROM {t}"))) for t in tables})
         try:
             with other.db:

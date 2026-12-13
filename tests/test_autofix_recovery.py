@@ -1079,7 +1079,17 @@ def retained_discovery(autofix):
     source = subprocess.run(["git", "show", "2833f338:src/oh_factory/autofix.py"], capture_output=True)
     if source.returncode:
         pytest.skip("2833f338 Git object is required to write retained SQLite fixtures")
-    exec(compile(source.stdout, "2833f338:autofix.py", "exec"), vars(retained))
+    # Adapt only the old runner's ownership arguments to the current StateStore API.
+    code = source.stdout.decode()
+    code = code.replace("def _seed(self, job, task, role):", "def _seed(self, job, task, role, lease):")
+    code = code.replace("self._seed(job, prompt, role)", "self._seed(job, prompt, role, lease)")
+    code = code.replace("self.c.config.profiles[a.profile].model}])",
+                        "self.c.config.profiles[a.profile].model}], lease=lease)")
+    code = code.replace('self.store.bind_input(job, role, scan["source_hash"])',
+                        'self.store.bind_input(job, role, scan["source_hash"], lease=lease)')
+    code = code.replace("self.store.block(job, role, exc.code, str(exc))",
+                        "self.store.block(job, role, exc.code, str(exc), lease=lease)")
+    exec(compile(code, "2833f338:autofix.py", "exec"), vars(retained))
     f, sandbox, *_ = autofix
     return retained.AutofixFactory(f.c, "demo", sandbox)
 

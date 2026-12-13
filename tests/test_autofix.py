@@ -465,11 +465,11 @@ def test_interval_and_outstanding_backpressure_survive_restart(autofix):
     f.policy.max_outstanding = 1
     saved = f.store.autofix_scan("demo")
     saved["next_scan"] = 0
-    reservation = ("test", "owner")
+    reservation = ("autofix:demo:scan", "owner")
     f.store.claim(*reservation, 60)
     f.store.save_scan("demo", saved, reservation)
-    assert f.discover()["status"] == "backpressure"
     f.store.release(*reservation)
+    assert f.discover()["status"] == "backpressure"
 
 
 def test_closed_issue_releases_outstanding_slot(autofix):
@@ -1095,17 +1095,17 @@ def test_escaping_source_symlink_never_reaches_agent(autofix):
 def test_concurrent_observations_have_one_canonical_record(autofix):
     f = autofix[0]
     finding = discover_one(autofix)
+    reservation = ("autofix:demo:scan", "observer")
+    assert f.store.claim(*reservation, 30)
     def observe(index):
         store = StateStore(f.store.path)
-        reservation = (f"observer:{index}", str(index))
         try:
-            assert store.claim(*reservation, 30)
             return store.save_finding(finding, reservation, observation=True)
         finally:
-            store.release(*reservation)
             store.close()
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(observe, range(8)))
+    f.store.release(*reservation)
     saved = f.store.findings("demo")
     assert len(saved) == 1 and saved[0]["observations"] == 9
     assert saved[0]["evidence"] == finding["evidence"]

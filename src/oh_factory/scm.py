@@ -91,15 +91,15 @@ class SCM(Protocol):
     def feedback(self, draft: Draft, bots: dict[str, int]) -> FeedbackSnapshot: ...
 
 
-def git(workspace: Path, *args: str, env=None) -> str:
+def git(workspace: Path, *args: str, env=None, raw=False) -> str | bytes:
     result = subprocess.run(
         ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=workspace, env=env, text=True, capture_output=True, timeout=120,
+        cwd=workspace, env=env, text=not raw, capture_output=True, timeout=120,
     )
     if result.returncode:
         # Git errors can include server-provided secrets; keep them out of prompts/state.
         raise StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
-    return result.stdout if "-z" in args else result.stdout.strip()
+    return result.stdout if raw or "-z" in args else result.stdout.strip()
 
 
 class GitRemote:

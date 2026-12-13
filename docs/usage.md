@@ -250,3 +250,33 @@ cron misses sleep-time ticks. After wake/restart, inspect status before retrying
 a missed schedule does not authorize stealing a live workspace or resetting a
 lease. For reliable service use an always-on managed runner after the handoff gate
 and live pilot pass. Keep scheduling and retry policy separate.
+
+To recover a delivery interrupted during an agent turn or checks (including Ctrl-C), first
+confirm that its coordinator **and executor children have exited**, retaining their logs and
+partial work. Generate a bound manifest:
+
+```sh
+oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --plan
+```
+
+Save the printed JSON. Keep its job, workspace, fingerprint and item identities unchanged.
+Set `reason` to a short explanation and set `worker_drain` to an explicit attestation, for
+example `{"confirmed":true,"stopped_by":"operator","evidence":"coordinator PID and all recorded executor PIDs exited; logs retained"}`.
+Each stage must have exactly one of `"no_findings": true` or `"findings_file": "/path/to/findings.txt"`.
+Checks retain their exact run ID, SHA and commands. Apply and then resubmit without editing
+the checkout:
+
+```sh
+oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --manifest recovery.json
+oh-factory submit -c factory.toml --project demo --issue 3
+```
+
+The command checks the checkout lock, recorded identities and fingerprint. The operator's
+worker-exit evidence is required: an expired lease or available lock alone is insufficient.
+Reviewers require a clean checkout at their original input; their interrupted attempt is
+discarded but retained in history. Writers preserve partial files and unknown contributors.
+Enrolled deliveries require a clean checkout and retain the original repair budget/receipts.
+Fresh discovery restarts wait until recovered work advances. A fingerprint mismatch can be
+resolved by restoring the recorded checkout; do not discard its recovery history.
+`smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,
+feature-scheduled or autofix jobs. Manual-job interruptions retain their existing behavior.
