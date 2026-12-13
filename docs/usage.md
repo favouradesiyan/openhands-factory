@@ -12,8 +12,9 @@ desktop backend, because a localhost-only desktop cannot receive public webhooks
 
 ## 1. Install on a clean Mac
 
-Install Python 3.12 or later, Git and, for GitHub delivery, GitHub CLI (`gh`). Install
-Node.js/`npx` for the SDK's default ACP commands. Use the official installers or
+Install Python 3.12 or later, Git and, for GitHub publication, issue creation and
+job-log reads, GitHub CLI (`gh`). JSON reads use the pinned in-process transport.
+Install Node.js/`npx` for the SDK's default ACP commands. Use the official installers or
 your organization's package manager; do not install tools inside the application
 bundle of Agent Canvas. Follow [OpenHands SDK setup](https://docs.openhands.dev/sdk)
 for its supported runtime requirements.
@@ -280,3 +281,7 @@ Fresh discovery restarts wait until recovered work advances. A fingerprint misma
 resolved by restoring the recorded checkout; do not discard its recovery history.
 `smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,
 feature-scheduled or autofix jobs. Manual-job interruptions retain their existing behavior.
+
+
+The GitHub JSON transport change has credential-free verification only; live GitHub
+acceptance is a later maintainer step.

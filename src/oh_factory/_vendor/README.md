@@ -1,15 +1,23 @@
-`github_client.py` is unmodified from OpenHands/extensions commit
+`github_client.py` is unmodified except the documented changes below, from OpenHands/extensions commit
 c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8, skills/github/scripts/github_client.py.
 Source: https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/github/scripts/github_client.py
 MIT license: LICENSE in this directory.
 
-Only GitHubRepository.dependencies_complete is called, with an injected completion
-callback that records references and always continues. The repository class is
-never constructed and its authentication or transport functions are never called.
-Keep this module intact when updating the pin; test the adapter before upgrading.
+The factory calls `github_request` and `github_paginate` with its explicit publisher
+token for JSON GET reads. Local changes use a per-request same-origin HTTPS redirect
+handler and follow an advertised `rel="next"`, including through empty pages, while
+keeping the original API path and bounded numeric pagination. Repeated Link headers
+are combined so no advertised next page is lost. No global urllib state
+is changed. `GitHubRepository.dependencies_complete` is also called with an injected
+completion callback. `GitHubRepository` is never constructed; credential discovery
+(`_load_secret`, `_load_cloud_secret`) is not used. Preserve these local safeguards
+when upgrading the pin and run the credential-free adapter tests. Live GitHub
+acceptance remains a later maintainer step.
 
 `feedback_checks.py` contains the pinned watchdog CI gate and reviewer selection
 helpers. See NOTICE.md and docs/feedback-plan.md for sources and reuse boundaries.
+The adapter validates complete workflow inventories before giving them to the
+watchdog, and uses the generic selector with numeric app IDs for check grouping.
 
 The Jira extracts provide ADF text and comment payloads, ready-ticket JQL and
 timestamp handling for the factory's explicit and polled Jira intake.

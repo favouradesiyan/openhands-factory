@@ -96,3 +96,20 @@ credential-free only; no live provider, SCM, or runtime acceptance is claimed.
 Recovery fingerprints use length-delimited byte records for Git state, tracked and untracked
 files, symbolic links, and file permissions. Findings enter recovery only through a redacted
 `findings_file`; inline `findings` and unknown manifest item fields are rejected.
+
+
+
+GitHub JSON reads reuse the pinned upstream helper in-process with the explicit
+publisher token. A per-request opener refuses off-origin, HTTP downgrade, alternate
+port and userinfo redirects before forwarding credentials; global urllib state never
+changes. Workers never receive this token. Malformed provider records fail closed
+without echoing provider content, and check/workflow records require canonical lowercase 40-character hexadecimal
+`head_sha` values before CI selection. Job head SHAs, when present, use the same
+validation. Check names and app slugs must be nonblank, and grouping/order IDs must
+be positive integers; malformed identities cannot collapse separate CI reporters.
+Malformed values cannot prove green CI. Check runs group by name and numeric app ID,
+so shared or renamed slugs cannot merge separate apps. Check-run, workflow-run and
+job inventories require a stable total and complete unique IDs, rejecting conflicting
+records for the same ID and reading every advertised next page before classification.
+This change has credential-free verification only; live GitHub acceptance
+is a later maintainer step.

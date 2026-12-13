@@ -34,6 +34,7 @@ def remote_workspace(tmp_path_factory):
                  "--fd", str(listener.fileno()), "--ws", "wsproto"],
                 pass_fds=(listener.fileno(),), stdout=log, stderr=subprocess.STDOUT, cwd=root,
                 env={"HOME": str(root), "PATH": os.defpath, "OH_SESSION_API_KEYS_0": session_key,
+                     "LITELLM_LOCAL_MODEL_COST_MAP": "true", "LITELLM_MODE": "PRODUCTION",
                      "OH_CONVERSATIONS_PATH": str(root / "history")},
             )
             try:

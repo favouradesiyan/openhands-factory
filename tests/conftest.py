@@ -1,10 +1,15 @@
+import http.client
 import json
 import os
+import socket
 import sys
 import uuid
 from pathlib import Path
 
 import pytest
+
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
+os.environ["LITELLM_MODE"] = "PRODUCTION"
 from openhands.sdk import Message, TextContent
 from openhands.sdk.conversation.state import ConversationExecutionStatus
 from openhands.sdk.event import MessageEvent
@@ -147,3 +152,38 @@ def reconcile_delivery(delivery, job_id='demo:issue-3'):
     manifest['worker_drain'] = {'confirmed': True, 'stopped_by': 'pytest',
                                'evidence': 'synchronous fake executor returned; no executor children exist'}
     return factory.reconcile_interrupted(job_id, manifest)
+
+
+@pytest.fixture(autouse=True)
+def block_external_network(request, monkeypatch):
+    if request.node.get_closest_marker("live"):
+        return
+    create_connection = socket.create_connection
+    http_connect = http.client.HTTPConnection.connect
+    https_connect = http.client.HTTPSConnection.connect
+
+    def check(host):
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            pytest.fail(f"network access to {host}")
+
+    def connect(address, *args, **kwargs):
+        check(address[0])
+        return create_connection(address, *args, **kwargs)
+
+    def guarded_http(self):
+        check(self.host)
+        return http_connect(self)
+
+    def guarded_https(self):
+        check(self.host)
+        return https_connect(self)
+
+    monkeypatch.setattr(socket, "create_connection", connect)
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", guarded_http)
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", guarded_https)
+
+
+@pytest.fixture
+def github_router(monkeypatch):
+    from github_router import GitHubRouter
+    return GitHubRouter(monkeypatch)

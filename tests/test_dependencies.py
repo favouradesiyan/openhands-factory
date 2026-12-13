@@ -7,6 +7,7 @@ import pytest
 from oh_factory.dependencies import dependency_numbers
 from oh_factory.errors import StageBlocked
 from oh_factory.scm import GitHub
+from github_router import GitHubRouter
 from test_delivery import delivery, enable, submit
 from test_feedback import finding, publish
 from test_scm import github, issue_json
@@ -30,16 +31,11 @@ def test_parser_keeps_upstream_numbers_and_ignores_ordinary_prose():
     ("closed", "unknown", False), ("closed", "completed", True),
 ])
 def test_github_requires_closed_as_completed(github, monkeypatch, state, reason, complete):
-    requests = []
-
-    def get(path):
-        requests.append(path)
-        return issue_json(42, state=state, state_reason=reason)
-
-    monkeypatch.setattr(github, "_api", get)
+    router = GitHubRouter(monkeypatch)
+    router.add("/repos/owner/repo/issues/42", issue_json(42, state=state, state_reason=reason))
     assert github.completed_dependency(42) is complete
     assert github.completed_dependency(42) is complete
-    assert requests == ["repos/owner/repo/issues/42"] * 2  # Recheck; no stale completion cache.
+    assert [c[2] for c in router.calls] == ["/repos/owner/repo/issues/42"] * 2
 
 
 @pytest.mark.parametrize("payload", [
@@ -49,7 +45,7 @@ def test_github_requires_closed_as_completed(github, monkeypatch, state, reason,
     issue_json(42, html_url="https://github.com/other/repo/issues/42"),
 ])
 def test_github_dependency_identity_and_type_are_verified(github, monkeypatch, payload):
-    monkeypatch.setattr(github, "_api", lambda path: payload)
+    GitHubRouter(monkeypatch).add("/repos/owner/repo/issues/42", payload)
     with pytest.raises(StageBlocked) as failure:
         github.completed_dependency(42)
     assert failure.value.code == "DependencyUnavailable"
@@ -61,10 +57,7 @@ def test_github_dependency_identity_and_type_are_verified(github, monkeypatch, p
     StageBlocked("timeout sentinel", "SCMFailed"), ValueError("malformed JSON sentinel"),
 ])
 def test_unavailable_dependency_reports_sanitized_action(github, monkeypatch, error):
-    def get(path):
-        raise error
-
-    monkeypatch.setattr(github, "_api", get)
+    GitHubRouter(monkeypatch).add("/repos/owner/repo/issues/42", error)
     with pytest.raises(StageBlocked) as failure:
         github.completed_dependency(42)
     assert failure.value.code == "DependencyUnavailable"
@@ -77,7 +70,7 @@ def with_dependency(delivery, monkeypatch, state="closed", reason="completed"):
     scm.issues[3] = replace(scm.issues[3], body=scm.issues[3].body + "\nDepends on: #42")
     dependency = issue_json(42, state=state, state_reason=reason)
     wire = GitHub("owner/repo", "TOKEN", env={"TOKEN": "fixture"})
-    monkeypatch.setattr(wire, "_api", lambda path: dependency)
+    GitHubRouter(monkeypatch).add("/repos/owner/repo/issues/42", dependency)
     monkeypatch.setattr(scm, "completed_dependency", wire.completed_dependency, raising=False)
     return dependency
 

@@ -1,5 +1,13 @@
 # OpenHands implementation handoff
 
+## Worker handoff restriction
+
+Keep unattended checkout reuse and publication blocked. The
+[SDK 1.69 archive probe](sdk-169-archive-lifecycle.md) reproduced a successful
+archive with a replacement runtime already registered. Before reusing a checkout,
+independently verify that all previous writers have stopped and cannot return.
+Preserve uncertain workspaces and their history for operator recovery.
+
 ## Start here
 
 Open an OpenHands conversation on a trusted local or self-hosted backend. Use a checkout of [favouradesiyan/openhands-factory](https://github.com/favouradesiyan/openhands-factory). Start with [issue #2](https://github.com/favouradesiyan/openhands-factory/issues/2) and read the [roadmap and spec](https://github.com/favouradesiyan/openhands-factory/issues/1).
