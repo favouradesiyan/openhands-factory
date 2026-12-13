@@ -361,10 +361,9 @@ class AutofixFactory:
                 outstanding += bool(finding.get("issue_number") or finding.get("promotion_intent"))
                 continue
             number = finding.get("issue_number")
-            if (not number and finding.get("promotion_intent") == "create"
-                    and (finding["source_sha"] != current_sha or not self._complete(finding))):
+            if not number and finding.get("promotion_intent") == "create":
                 try:
-                    issue = self._marked_issue(finding)
+                    issue = self._pending_promotion_issue(finding)
                 except StageBlocked as exc:
                     if exc.code in ("LeaseLost", "DiscoveryDeadline"):
                         raise
@@ -374,9 +373,7 @@ class AutofixFactory:
                 if issue:
                     self._associate(finding, issue, reservation)
                     number = issue.number
-                else:
-                    finding.pop("promotion_intent")
-                    self.store.save_finding(finding, reservation)
+                # An empty search is not proof that a previous POST never reached the tracker.
             try:
                 issue = self.scm.get_issue(number) if number else None
             except StageBlocked as exc:
@@ -881,14 +878,15 @@ class AutofixFactory:
         with Lease(self.store, *reservation, self.p.lease_seconds) as lease:
             finding = self._finding(fingerprint)
             fingerprint = finding["fingerprint"]
-            if (not finding.get("issue_number") and finding.get("promotion_intent") == "create"
-                    and not self._complete(finding)):
-                existing = self._marked_issue(finding)
+            if not finding.get("issue_number") and finding.get("promotion_intent") == "create":
+                if issue_number is not None:
+                    raise StageBlocked("promotion intent already targets another issue", "FindingConflict")
+                existing = self._pending_promotion_issue(finding)
+                lease.check()
                 if existing:
-                    self._associate(finding, existing, reservation)
-                else:
-                    finding.pop("promotion_intent")
-                    self.store.save_finding(finding, reservation)
+                    return self._associate(finding, existing, reservation)
+                raise StageBlocked("issue create is uncertain; reconcile its exact marker or token",
+                                   "PromotionCreateUncertain")
             self._verified(finding)
             if finding.get("issue_number"):
                 if issue_number not in (None, finding["issue_number"]):
@@ -910,23 +908,74 @@ class AutofixFactory:
                 if issue is None or not finding.get("promotion_intent"):
                     self._check_promotion(finding, lease)
                 if issue is None:
-                    finding["promotion_intent"] = intent
+                    if previous := finding.get("promotion_attempt"):
+                        finding.setdefault("promotion_history", []).append(previous)
+                    attempt = {"token": uuid.uuid4().hex, "target": self._promotion_target(),
+                               "title": finding["candidate"]["title"], "body": self._issue_body(finding),
+                               "state": "pending"}
+                    finding.update(promotion_intent=intent, promotion_attempt=attempt)
                     self.store.save_finding(finding, reservation)
                     lease.check()
-                    issue = self.scm.create_issue(finding["candidate"]["title"], self._issue_body(finding))
+                    try:
+                        issue = self.scm.create_issue(attempt["title"], attempt["body"])
+                    except StageBlocked as exc:
+                        if exc.code == "MirrorCreateRejected":
+                            attempt.update(state="rejected", error_code=exc.code)
+                            finding.pop("promotion_intent")
+                            self.store.save_finding(finding, reservation)
+                        raise
             lease.check()
             return self._associate(finding, issue, reservation)
+
+    def _promotion_target(self):
+        return [self.name, self.c.issue_identity(self.name, 1), self.p.base_branch]
+
+    def _pending_promotion_issue(self, finding):
+        attempt = finding.get("promotion_attempt")
+        if attempt:
+            if attempt["state"] != "pending" or attempt["target"] != self._promotion_target():
+                raise StageBlocked("promotion attempt or configured destination changed", "SourceMismatch")
+        elif self.p.scm == "gitlab":
+            raise StageBlocked("legacy create has no canonical destination receipt; inspect the original tracker",
+                               "PromotionCreateUncertain")
+        return self._marked_issue(finding, attempt=attempt)
+
+    def reconcile_promotion(self, fingerprint, token, *, confirmed_unsent):
+        if not confirmed_unsent.strip() or len(confirmed_unsent) > 200:
+            raise ConfigError("supply an incident reference confirming the request was never sent")
+        reservation = (f"autofix:{self.name}:scan", uuid.uuid4().hex)
+        if not self.store.claim(*reservation, self.p.lease_seconds):
+            raise StageBlocked("wait for the active discovery scan to drain", "LeaseActive")
+        with Lease(self.store, *reservation, self.p.lease_seconds) as lease:
+            finding = self._finding(fingerprint)
+            attempt = finding.get("promotion_attempt")
+            if not attempt or attempt["token"] != token or attempt["target"] != self._promotion_target():
+                raise StageBlocked("promotion token or configured destination changed", "SourceMismatch")
+            if attempt["state"] in ("bound", "confirmed-unsent", "rejected"):
+                return finding
+            issue = self._pending_promotion_issue(finding)
+            lease.check()
+            if issue:
+                return self._associate(finding, issue, reservation)
+            attempt.update(state="confirmed-unsent", incident=confirmed_unsent)
+            finding.pop("promotion_intent", None)
+            return self.store.save_finding(finding, reservation)
 
     def _issue_body(self, finding):
         return self.evidence_text(finding) + f"\n\n{MARKER}{finding['fingerprint']} -->"
 
-    def _marked_issue(self, finding):
+    def _marked_issue(self, finding, *, attempt=None):
         issue = self.scm.find_issue(f"{MARKER}{finding['fingerprint']} -->")
-        if issue and (issue.title != finding["candidate"]["title"] or issue.body != self._issue_body(finding)):
+        title = attempt["title"] if attempt else finding["candidate"]["title"]
+        body = attempt["body"] if attempt else self._issue_body(finding)
+        if issue and (issue.title != title or issue.body != body):
             raise StageBlocked("marked issue changed before reconciliation", "RequirementsChanged")
         return issue
 
     def _associate(self, finding, issue, reservation):
+        attempt = finding.get("promotion_attempt")
+        if attempt and attempt["state"] == "pending":
+            attempt.update(state="bound", issue_number=issue.number)
         finding.update(issue_number=issue.number, issue_identity=self.c.issue_identity(self.name, issue.number),
                        issue_snapshot=issue_snapshot(issue), delivery_job=f"{self.name}:issue-{issue.number}")
         return self.store.save_finding(finding, reservation)

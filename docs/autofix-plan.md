@@ -55,3 +55,17 @@ with `ModelIdentityMissing` or `ModelConflict` under the fallback identity polic
 They do not proceed to read-only feedback polling; retaining a draft URL alone is
 not evidence that polling or repair can resume. Recovering these records requires
 trusted provenance reconciliation, not guessed model identities or a retry reset.
+
+## Uncertain promotion recovery
+
+Reuse survey: the installed `cve-remediation-factory` skill supplies the separation
+of findings and remediation, and `github` supplies provider operations. The SDK
+owns conversation/workspace persistence; it does not supply an Autofix tracker
+create receipt. Reuse Feature mirror reconciliation semantics, existing SCM
+helpers, canonical issue identity, the Autofix scan lease and owned `save_finding`.
+The finding stores its pending token/request and settled receipts directly; there
+is no second scheduler or generic ledger. Missing search results retain uncertain
+writes and capacity. Explicit never-sent reconciliation does not create an issue.
+Credential-free fake-SCM tests cover lost responses, delayed visibility, restart,
+stale evidence, token replay and destination/lease changes. Live tracker acceptance
+is separate and is not claimed by these tests.

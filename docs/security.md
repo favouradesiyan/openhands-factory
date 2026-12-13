@@ -177,3 +177,16 @@ historical review output as new instructions. Full original receipts remain in
 local evidence; progress prompts and dashboard presentation use the existing
 credential redaction boundaries. No review retry resets contributor provenance
 or the persisted repair budget.
+
+Autofix issue creation saves a token, canonical destination and frozen request
+before the tracker write. Empty marker searches never permit repeated writes or
+release outstanding capacity. `finding-reconcile-promotion` requires the same
+scan lease, exact token/destination and an operator incident reference proving the
+request was never sent. It records that attestation without resetting verification
+or repair budgets. Search absence alone is insufficient; drain in-flight requests
+and inspect tracker receipts before confirming. Legacy tokenless intents fail
+closed, and GitLab legacy intents cannot guess the original numeric destination.
+There is no supported manual association override for an edited marked issue or
+a legacy tokenless intent without an exact match; their capacity stays reserved.
+Only the adapter's typed `MirrorCreateRejected` proof settles a definite rejection
+without operator attestation. Other provider failures retain the pending receipt.
