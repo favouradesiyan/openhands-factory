@@ -24,6 +24,7 @@ from .scm import git, validate_draft
 
 
 RESTART_WITH_FRESH_EVIDENCE = ("CheckFailed", *AUTH_ERRORS)
+INTAKE_INFRASTRUCTURE_ERRORS = {"SCMAuthRequired", "SCMFailed", "GitFailed", "DependencyUnavailable"}
 
 
 def issue_snapshot(issue):
@@ -191,12 +192,15 @@ class Delivery:
                                      or data.get("autofix_evidence_id") != evidence_id))
 
     def tick(self):
+        failure = None
         for issue in self.scm.eligible_issues(self.project.ready_label):
             if not self._eligible(issue):
                 continue
             try:
                 self._check_destination(issue.number)
-            except StageBlocked:
+            except StageBlocked as exc:
+                if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS:
+                    failure = issue.number, exc
                 continue
             job_id = self._job_id(issue.number)
             data = self.store.delivery(job_id)
@@ -224,7 +228,9 @@ class Delivery:
                     try:
                         draft = self._owned_remote(issue, data, {data["reviewed_sha"]})
                         snapshot = self.scm.feedback(draft, self.project.feedback.review_bots)
-                    except StageBlocked:
+                    except StageBlocked as exc:
+                        if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS:
+                            failure = issue.number, exc
                         snapshot = None
                     if (snapshot and snapshot.sha == data["reviewed_sha"]
                             and data.get("ci") == {"sha": snapshot.sha, "status": snapshot.ci}
@@ -245,7 +251,9 @@ class Delivery:
                     result = self.submit(issue.number, reservation=reservation)
                 else:
                     result = self.submit(issue.number)
-            except StageBlocked:
+            except StageBlocked as exc:
+                if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS:
+                    failure = issue.number, exc
                 continue
             finally:
                 if reservation and self.store.owns(*reservation):
@@ -255,6 +263,9 @@ class Delivery:
                 fields = (result.keys() | previous.keys()) - {"created_at", "updated_at", "phase"}
                 if any(result.get(k) != previous.get(k) for k in fields):
                     return result
+        if failure is not None:
+            number, error = failure
+            raise StageBlocked(f"issue #{number}: {error}", error.code) from None
         return None
 
     def _job_id(self, number):
