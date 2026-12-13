@@ -14,7 +14,8 @@ from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
 from .state import StateStore, StageRow
-from .environment import agent_environment, gitlab_environment
+from .environment import agent_environment, check_environment, gitlab_environment
+from .redaction import is_secret_key
 from .fallback import ProviderFailure, FALLBACK_CODES, conflicts
 
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
@@ -64,8 +65,10 @@ class Coordinator:
                             if isinstance(profile, AcpProfile)}
         self.store.capture_environment(os.environ, self.publisher_env, self.agent_env,
                                        credential_vars=credential_vars)
-
-
+        values = {value for source in (os.environ, self.publisher_env)
+                  for key, value in source.items()
+                  if value and (key in credential_vars or is_secret_key(key))}
+        self.check_env = check_environment(self.agent_env, values)
         jira_values = {self.publisher_env[k] for k in config.jira_credential_vars if self.publisher_env.get(k)}
         self.jira_env = {k: self.publisher_env[k] for k in config.jira_credential_vars if k in self.publisher_env}
         self.publisher_env = {k: v for k, v in self.publisher_env.items()
@@ -76,6 +79,10 @@ class Coordinator:
     def project_environment(self, project_name):
         return (gitlab_environment(self.agent_env)
                 if self.config.projects[project_name].scm == "gitlab" else self.agent_env)
+
+    def check_environment(self, project_name):
+        return (gitlab_environment(self.check_env)
+                if self.config.projects[project_name].scm == "gitlab" else self.check_env)
 
     def scm(self, project_name):
         from .scm import GitHub

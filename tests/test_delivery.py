@@ -32,6 +32,7 @@ class FakeSCM:
                                 "https://github.com/owner/repo/issues/3", ("factory:ready",))}
         self.remote = None
         self.draft = None
+        self.calls = []
         self.pushes = 0
         self.creates = 0
         self.updates = 0
@@ -72,6 +73,7 @@ class FakeSCM:
         return FeedbackSnapshot(draft.sha, tuple(self.findings), self.ci)
 
     def push(self, workspace, branch, sha, expected):
+        self.calls.append(("push", workspace, branch, sha, expected))
         self.pushes += 1
         if self.advance_before_push:
             self.remote = "remote-race"
@@ -82,6 +84,7 @@ class FakeSCM:
             self.draft = replace(self.draft, sha=sha)
 
     def publish(self, issue, base, branch, sha, body):
+        self.calls.append(("publish", issue, base, branch, sha, body))
         assert len(body) <= 65_536
         if self.draft:
             self.updates += 1
@@ -99,6 +102,7 @@ class FakeSCM:
 class Agents:
     def __init__(self):
         self.calls = []
+        self.prompts = []
         self.hooks = {}
         self.replies = {}
 
@@ -108,6 +112,7 @@ class Agents:
         class Agent:
             def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir=None):
                 outer.calls.append(name)
+                outer.prompts.append((name, prompt))
                 on_conversation(f"conversation-{len(outer.calls)}")
                 if name in outer.hooks:
                     try:
@@ -556,6 +561,8 @@ def test_api_terminal_and_checks_do_not_inherit_publisher_tokens(delivery, monke
     cfg, store, scm, agents, _ = delivery
     for key in ("PUBLISHER_SECRET", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.setenv(key, "publisher-sentinel")
+    monkeypatch.setenv("PLANNER_CRED", "model-sentinel")
+    cfg.profiles["planner"].api_key_env = "PLANNER_CRED"
     # Also exercise the actual API terminal backend, without making an LLM request.
     class TerminalConversation(StubConversation):
         def run(self):
@@ -579,6 +586,7 @@ def test_api_terminal_and_checks_do_not_inherit_publisher_tokens(delivery, monke
     ])
     c.execute_stage("demo", "environment", "implementer", "test", tmp_path)
     text = (tmp_path / "terminal-environment.txt").read_text()
+    assert "PLANNER_CRED=model-sentinel" in text
     assert "publisher-sentinel" not in text
     assert not any(k + "=" in text for k in ("PUBLISHER_SECRET", "GH_TOKEN", "GITHUB_TOKEN"))
     assert os.environ["PUBLISHER_SECRET"] == "publisher-sentinel"
@@ -748,3 +756,345 @@ def test_first_targeted_submit_publishes_before_replay(delivery):
         assert scm.creates == scm.pushes == 1
     finally:
         reopened.close()
+
+
+@pytest.fixture
+def credential_delivery(delivery, monkeypatch):
+    from oh_factory.redaction import is_secret_key
+    assert all(not is_secret_key(n) for n in ("PLANNER_CRED", "ALIAS_VAR", "TZ"))
+    assert all(is_secret_key(n) for n in ("EXTRA_API_KEY", "SERVICE_TOKEN", "CLOUD_SECRET"))
+    values = {
+        "PLANNER_CRED": "sk-synth-model-0001",
+        "ALIAS_VAR": "sk-synth-model-0001",
+        "TZ": "sk-synth-model-0001",
+        "EXTRA_API_KEY": "plan-model-synth-0005",
+        "SERVICE_TOKEN": 'tok"synth\\path-0002',
+        "CLOUD_SECRET": json.dumps({"account": "synth-cloud-0004", "region": "x"}),
+        "PUBLISHER_SECRET": "ghp-synth-pub-0003",
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    cfg, store, scm, agents, _ = delivery
+    cfg.profiles["planner"].api_key_env = "PLANNER_CRED"
+    c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    return cfg, store, scm, agents, c
+
+
+SYNTHETIC_SECRETS = (
+    "sk-synth-model-0001", "plan-model-synth-0005", 'tok"synth\\path-0002',
+    json.dumps('tok"synth\\path-0002')[1:-1], "ghp-synth-pub-0003", "synth-cloud-0004",
+)
+
+
+def assert_credential_free(value):
+    if isinstance(value, str):
+        assert all(secret not in value for secret in SYNTHETIC_SECRETS), value[:1000]
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            assert_credential_free(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            assert_credential_free(key)
+            assert_credential_free(item)
+    else:
+        from dataclasses import asdict, is_dataclass
+        if is_dataclass(value):
+            assert_credential_free(asdict(value))
+
+
+def printing_command(value):
+    return "printf '%s\\n' " + shlex.quote(value)
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+def test_checks_have_minimal_credential_free_environment(credential_delivery, monkeypatch, tmp_path, provider):
+    cfg, store, scm, agents, c = credential_delivery
+    for key, value in {"UNRELATED_SETTING": "1", "SSH_AUTH_SOCK": "/tmp/agent.sock",
+                       "HTTPS_PROXY": "http://user:pw@proxy:1", "NO_PROXY": "localhost"}.items():
+        monkeypatch.setenv(key, value)
+    cfg.projects["demo"].scm = provider
+    scm.canonical_repo = "https://gitlab.example/api/v4/projects/42"
+    scm.repo_aliases = {cfg.projects["demo"].repo, scm.canonical_repo}
+    output = tmp_path / "check-env.txt"
+    cfg.projects["demo"].checks = [f"env > {shlex.quote(str(output))}"]
+    c = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    assert c.agent_env["PLANNER_CRED"] == "sk-synth-model-0001"
+    result = c.submit("demo", 3, scm)
+    assert result["status"] == "dry-run", result
+    text = output.read_text()
+    assert_credential_free(text)
+    env = dict(line.split("=", 1) for line in text.splitlines())
+    assert not set(env) & {"PLANNER_CRED", "ALIAS_VAR", "TZ", "SERVICE_TOKEN", "CLOUD_SECRET",
+                           "EXTRA_API_KEY", "PUBLISHER_SECRET", "SSH_AUTH_SOCK", "UNRELATED_SETTING", "HTTPS_PROXY"}
+    assert env["PATH"] == os.environ["PATH"]
+    assert env["NO_PROXY"] == "localhost"
+    if provider == "gitlab":
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+
+
+def test_check_environment_filters_aliases_and_authenticated_proxies():
+    from oh_factory.environment import check_environment
+    assert check_environment({"TZ": "Europe/London"}, {"secret"}) == {"TZ": "Europe/London"}
+    assert check_environment({"TZ": "secret", "LC_TEST": "secret"}, {"secret"}) == {}
+    assert check_environment({"HTTPS_PROXY": "http://proxy:80", "http_proxy": "user:pw@proxy:80",
+                              "ALL_PROXY": "http://[invalid"}, set()) == {"HTTPS_PROXY": "http://proxy:80"}
+    for proxy in ("//user:pw@proxy:80", "///user:pw@proxy:80", "http:///proxy", "//", "/proxy",
+                  "http://proxy:bad", "http://proxy:99999", "proxy/path@host", "http://proxy host"):
+        assert check_environment({"HTTPS_PROXY": proxy}, set()) == {}
+    assert check_environment({"HTTPS_PROXY": "//proxy:80"}, set()) == {"HTTPS_PROXY": "//proxy:80"}
+    bypass = "localhost,[::1],127.0.0.0/8,::1,fe80::1%en0,.example.com:8080"
+    assert check_environment({"NO_PROXY": bypass}, set()) == {"NO_PROXY": bypass}
+    for bypass in ("127.0.0.0/8,//user:pw@proxy:80", "localhost,user:pw@proxy:80",
+                   "localhost,fe80::1%user:pw@proxy:80",
+                   "localhost,http://proxy", "localhost,invalid/path", "localhost,[invalid"):
+        assert check_environment({"NO_PROXY": bypass}, set()) == {}
+
+
+@pytest.mark.parametrize("secret", SYNTHETIC_SECRETS)
+def test_credential_assertion_checks_actual_publisher_strings(secret):
+    with pytest.raises(AssertionError):
+        assert_credential_free(("publish", {"body": [secret]}))
+
+
+@pytest.mark.parametrize("repairs", [0, 2])
+def test_agent_credentials_redacted_before_prompts_and_publication(credential_delivery, repairs):
+    cfg, store, scm, agents, _ = credential_delivery
+    enable(credential_delivery)
+    cfg.projects["demo"].initial_max_repairs = repairs
+    raw = "Spec sk-synth-model-0001 " + json.dumps({"cfg": {"token": "sk-synth-model-0001",
+        "cloud": {"region": "x", "account": "synth-cloud-0004"}}})
+    raw += '\ninch 12" log: ' + json.dumps(json.dumps({
+        "region": "x", "account": "synth-cloud-0004"}))
+    agents.replies["planner"] = raw
+    agents.replies["diff_reviewer"] = raw + "\nVERDICT: APPROVE"
+    result = submit(credential_delivery)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    for _, prompt in agents.prompts:
+        assert_credential_free(prompt)
+    for call in scm.calls:
+        assert_credential_free(call)
+    assert store.stages(result["job_id"])[0].output == raw
+    assert store.stages(result["job_id"])[-1].output == raw + "\nVERDICT: APPROVE"
+    assert "[REDACTED]" in scm.draft.body
+
+
+def test_draft_redacts_before_truncation(credential_delivery):
+    cfg, store, scm, agents, _ = credential_delivery
+    enable(credential_delivery)
+    raw = "x" * (12_000 - 8) + "sk-synth-model-0001"
+    # Generate filler in the subprocess so the displayed command stays short.
+    cfg.projects["demo"].checks = [f'{shlex.quote(sys.executable)} -c '
+        + shlex.quote('print("x" * (12000 - 8) + "sk-synth-model-0001")')]
+    result = submit(credential_delivery)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert "sk-synth" not in scm.draft.body
+    assert "[truncated; full output is retained in local evidence]" in scm.draft.body
+    assert result["checks"]["results"][0]["stdout"] == raw + "\n"
+
+
+def test_oversized_review_is_omitted_from_draft(credential_delivery):
+    cfg, store, scm, agents, _ = credential_delivery
+    enable(credential_delivery)
+    raw = "x" * 210_000 + "sk-synth-model-0001\nVERDICT: APPROVE"
+    agents.replies["diff_reviewer"] = raw
+    result = submit(credential_delivery)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert "[output omitted:" in scm.draft.body
+    assert "PASS:" in scm.draft.body and result["reviewed_sha"] in scm.draft.body
+    assert_credential_free(scm.draft.body)
+    assert store.stages(result["job_id"])[-1].output == raw
+
+
+def test_oversized_planner_blocks_before_review_or_checks(credential_delivery):
+    cfg, store, scm, agents, _ = credential_delivery
+    enable(credential_delivery)
+    agents.replies["planner"] = "x" * 210_000 + "sk-synth-model-0001"
+    result = submit(credential_delivery)
+    assert result["error_code"] == "PromptRedactionLimit"
+    assert agents.calls == ["planner"] and not scm.calls
+    assert not result.get("checks")
+    assert store.stages(result["job_id"])[1].attempts == 0
+
+
+def test_fallback_model_and_reason_redacted_in_draft(credential_delivery, monkeypatch):
+    from oh_factory.config import AcpProfile
+    from oh_factory.coordinator import default_executor_factory
+    from oh_factory.fallback import ProviderFailure
+    cfg, store, scm, agents, _ = credential_delivery
+    for role, profile in list(cfg.profiles.items()):
+        cfg.profiles[role] = AcpProfile(kind="acp", provider="codex", model=profile.model,
+                                       command=fixture_command("--delivery"))
+    cfg.profiles["planner"].fallback = ["planner-fallback"]
+    cfg.profiles["planner-fallback"] = AcpProfile(kind="acp", provider="codex",
+        model="plan-model-synth-0005", command=fixture_command("--delivery"))
+    monkeypatch.setenv("FALLBACK_TEST_KEY", "sk-synth-model-0001")
+    class FailingPlanner:
+        def run_stage(self, *args, **kwargs):
+            error = ProviderFailure("quota for sk-synth-model-0001", "UsageLimit")
+            error.stage_metadata = {"contributed": False, "model": None, "models": []}
+            raise error
+    def factory(name, profile, env):
+        return FailingPlanner() if name == "planner" else default_executor_factory(name, profile, env)
+    enable(credential_delivery)
+    monkeypatch.setattr(time, "sleep", lambda delay: None)
+    c = Coordinator(cfg, store, factory, skip_preflight=True)
+    result = c.submit("demo", 3, scm)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    rows = store.stages(result["job_id"])
+    assert rows[0].profile == "planner-fallback"
+    assert rows[0].fallback_reason.startswith("UsageLimit: quota for sk-synth-model-0001")
+    assert "plan-model-synth-0005" in rows[0].models
+    assert rows[1].status == "completed"
+    for call in scm.calls:
+        assert_credential_free(call)
+    assert all(text in scm.draft.body for text in ("planner=", "profile planner-fallback", "UsageLimit"))
+
+
+@pytest.mark.parametrize("repairs,code", [(0, "PromptRedactionLimit"), (2, "InitialRepairHistoryTooLarge")])
+def test_prompt_redaction_limit_cli_recovery_preserves_pinned_checks(credential_delivery, monkeypatch, tmp_path, capsys, repairs, code):
+    from oh_factory import cli
+    cfg, store, scm, agents, _ = credential_delivery
+    enable(credential_delivery)
+    cfg.projects["demo"].initial_max_repairs = repairs
+    counter = tmp_path / "check-counter"
+    cfg.projects["demo"].checks = [f'{shlex.quote(sys.executable)} -c ' + shlex.quote(
+        f'from pathlib import Path; p=Path({str(counter)!r}); p.open("a").write("x"); '
+        'print("x" * 250000 + "sk-synth-model-0001")')]
+    config_path = str(tmp_path / "config.toml")
+    constructions = []
+    def load(path):
+        assert str(path) == config_path
+        return cfg
+    def coordinator(config, state):
+        constructions.append(True)
+        return Coordinator(config, state, agents.factory, skip_preflight=True, scms={"demo": scm})
+    monkeypatch.setattr(cli, "load_config", load)
+    monkeypatch.setattr(cli, "Coordinator", coordinator)
+    argv = ["submit", "-c", config_path, "--project", "demo", "--issue", "3"]
+    assert cli.main(argv) == 2
+    output = capsys.readouterr().out
+    assert f"[{code}]" in output
+    assert_credential_free(output)
+    assert agents.calls == ["planner", "plan_reviewer", "implementer"] and not scm.calls
+    saved = store.delivery("demo:issue-3")
+    checks = json.dumps(saved["checks"])
+    assert saved["checks"]["status"] == "passed"
+    assert saved["checks"]["sha"] == git(Path(saved["workspace"]), "rev-parse", "HEAD")
+    assert "sk-synth-model-0001" in saved["checks"]["results"][0]["stdout"]
+    if repairs:
+        assert saved["initial_repair"]["commands"] == cfg.projects["demo"].checks
+    rows = store.stages("demo:issue-3")
+    assert rows[-1].attempts == 0
+    calls = list(agents.calls)
+    cli.main(["tick", "-c", config_path, "--project", "demo"])
+    assert cli.main(argv) == 2
+    assert agents.calls == calls and counter.read_text() == "x"
+    assert json.dumps(store.delivery("demo:issue-3")["checks"]) == checks
+    assert cli.main(["status", "-c", config_path, "--job-id", "demo:issue-3"]) == 0
+    scm.issues[4] = replace(scm.issues[3], number=4, url="https://github.com/owner/repo/issues/4")
+    cfg.projects["demo"].checks = ["true"]
+    assert cli.main(["submit", "-c", config_path, "--project", "demo", "--issue", "4"]) == 0
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert scm.draft.url in capsys.readouterr().out
+    assert_credential_free(agents.prompts[-1][1])
+    before_archive = store.stages("demo:issue-3")
+    assert cli.main(["archive-run", "-c", config_path, "--job-id", "demo:issue-3",
+        "--resolved-by", scm.draft.url, "--reason", "PromptRedactionLimit: replaced by narrower issue"]) == 0
+    assert json.dumps(store.delivery("demo:issue-3")["checks"]) == checks
+    assert store.stages("demo:issue-3") == before_archive == rows
+    before_invalid = len(constructions)
+    for args in (["submit", "--project", "demo", "--issue", "4"],
+                 ["submit", "-c", config_path, "--issue", "4"],
+                 ["archive-run", "--job-id", "x", "--resolved-by", "https://x", "--reason", "r"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(args)
+        assert exc.value.code == 2
+    assert len(constructions) == before_invalid
+
+
+@pytest.mark.parametrize("extra", [[1, 2], {}, [{"empty": {}}, []]])
+@pytest.mark.parametrize("depth", [1, 3])
+@pytest.mark.parametrize("prefix", ['inch 12" log: ', "C:\\"])
+def test_escaped_structured_credentials_with_containers_in_delivery(credential_delivery, monkeypatch, extra, depth, prefix):
+    cfg, store, scm, agents, _ = credential_delivery
+    secret = json.dumps({"account": "synth-cloud-0004", "region": extra})
+    monkeypatch.setenv("CLOUD_SECRET", secret)
+    coordinator = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    encoded = json.dumps({"region": extra, "account": "synth-cloud-0004"})
+    for _ in range(depth):
+        encoded = json.dumps(encoded)
+    raw = prefix + encoded
+    agents.replies["planner"] = raw
+    agents.replies["diff_reviewer"] = raw + "\nVERDICT: APPROVE"
+    cfg.projects["demo"].checks = [printing_command(raw)]
+    enable(credential_delivery)
+    result = coordinator.submit("demo", 3, scm)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    for _, prompt in agents.prompts:
+        assert_credential_free(prompt)
+    for call in scm.calls:
+        assert_credential_free(call)
+    assert "[REDACTED]" in scm.draft.body
+    assert result["checks"]["results"][0]["stdout"] == raw + "\n"
+    assert result["checks"]["commands"] == [printing_command(raw)]
+    assert store.stages(result["job_id"])[0].output == raw
+    assert store.stages(result["job_id"])[-1].output == raw + "\nVERDICT: APPROVE"
+
+
+@pytest.mark.parametrize("case", ["backslash", "literal", "structured"])
+def test_check_stream_boundary_cannot_hide_credential(credential_delivery, monkeypatch, case):
+    cfg, store, scm, agents, _ = credential_delivery
+    monkeypatch.setenv("CLOUD_SECRET", json.dumps({"account": "synth-cloud-0004", "region": [1, 2]}))
+    encoded = json.dumps(json.dumps({"region": [1, 2], "account": "synth-cloud-0004"}))
+    stdout = "C:\\"
+    if case == "literal":
+        stdout, encoded = "sk-synth-mo", "del-0001"
+    command = "printf '%s' " + shlex.quote(stdout) + "; " + printing_command(encoded) + " >&2"
+    if case == "structured":
+        monkeypatch.setenv("CLOUD_SECRET", json.dumps({"value": "synth-cloud-0004", "api_key": "first-part"}))
+        stdout, encoded = '{"api_key": "first-part", ', '"value": "synth-cloud-0004"}'
+        script = f"import sys; value=sys.stdin.read(); sys.stdout.write(value[:{len(stdout)}]); sys.stderr.write(value[{len(stdout)}:])"
+        command = printing_command(stdout + encoded) + " | " + shlex.quote(sys.executable) + " -c " + shlex.quote(script)
+    coordinator = Coordinator(cfg, store, agents.factory, skip_preflight=True)
+    cfg.projects["demo"].checks = [command]
+    enable(credential_delivery)
+    result = coordinator.submit("demo", 3, scm)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert_credential_free(agents.prompts)
+    assert_credential_free(scm.calls)
+    assert "[REDACTED]" in scm.draft.body
+    check = result["checks"]["results"][0]
+    assert check["stdout"] == stdout
+    assert check["stderr"] == encoded + "\n"
+    assert check["command"] == command
+    from oh_factory.delivery import Delivery
+    history = {"initial_repair": {"version": 2, "receipts": [{"stage": "checks",
+        "input": result["checks"], "checks": result["checks"], "snapshots": {}}]}}
+    original = json.dumps(history)
+    presented = Delivery(coordinator, "demo", scm)._initial_history(history)
+    assert_credential_free(presented)
+    assert "[REDACTED]" in presented
+    assert json.dumps(history) == original
+    receipt = json.loads(presented.split("\n")[-1])[0]
+    assert receipt["checks"]["sha"] == result["checks"]["sha"]
+    assert receipt["checks"]["results"][0]["exit_code"] == 0
+
+
+def test_ordinary_quoted_check_output_fits_prompt_redaction_budget(credential_delivery):
+    cfg, store, scm, agents, coordinator = credential_delivery
+    output = ",".join(['"ok"'] * 1_500)
+    cfg.projects["demo"].checks = [printing_command(output)]
+    enable(credential_delivery)
+    result = coordinator.submit("demo", 3, scm)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert_credential_free(agents.prompts)
+    assert_credential_free(scm.calls)
+    assert result["checks"]["results"][0]["stdout"] == output + "\n"
+    assert "[output omitted:" not in scm.draft.body

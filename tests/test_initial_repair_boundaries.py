@@ -186,7 +186,7 @@ def test_current_and_historical_checks_do_not_expose_credentials(initial, monkey
     d, prompts, factory = initial
     cfg, store, scm, agents, _ = d
     monkeypatch.setenv('FIXTURE_SECRET', 'opaque-demo-value')
-    cfg.projects['demo'].checks = ['echo "$FIXTURE_SECRET"; test -f fixed.txt']
+    cfg.projects['demo'].checks = ["printf '%s\\n' opaque-demo-value; test -f fixed.txt"]
     def implementation(workspace):
         if agents.calls.count('implementer') == 2:
             (workspace / 'fixed.txt').write_text('fixed')

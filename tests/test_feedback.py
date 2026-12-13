@@ -10,7 +10,7 @@ from oh_factory.feedback import Finding, FeedbackSnapshot
 from oh_factory.errors import StageBlocked
 from oh_factory.scm import git
 from oh_factory.state import StateStore
-from test_delivery import delivery, submit, enable, new_head
+from test_delivery import delivery, credential_delivery, submit, enable, new_head
 
 
 def finding(delivery, source="pr-agent", **changes):
@@ -740,3 +740,63 @@ def test_tick_releases_reserved_slot_when_resume_save_fails(delivery, monkeypatc
     assert c.tick("demo", scm) is None
     assert not store.db.execute("SELECT 1 FROM leases WHERE job_id=?", (blocked["job_id"],)).fetchone()
     assert scm.pushes == 1
+
+
+def test_credentials_redacted_through_feedback_and_repair(credential_delivery):
+    import json
+    from oh_factory.redaction import Redactor, redact_text_secrets
+    from test_delivery import assert_credential_free, printing_command
+    cfg, store, scm, agents, c = credential_delivery
+    structured = json.dumps({"region": "x", "account": "synth-cloud-0004"})
+    raw = "sk-synth-model-0001\n" + json.dumps({"auth": {"token": "sk-synth-model-0001"}})
+    raw += "\n" + structured + "\n" + json.dumps('tok"synth\\path-0002')
+    raw += '\ninch 12" log: ' + structured + '\ninch 12" log: ' + json.dumps(structured)
+    cfg.projects["demo"].checks = [printing_command(raw)]
+    old = publish(credential_delivery)
+    assert_credential_free(scm.draft.body)
+    scm.findings = [finding(credential_delivery, body="Leaked sk-synth-model-0001 "
+        + json.dumps({"cfg": {"token": "sk-synth-model-0001"}}))]
+    agents.replies["diff_reviewer"] = 'Confirmed sk-synth-model-0001 ' + json.dumps('tok"synth\\path-0002') + '\nVERDICT: APPROVE'
+    repair(credential_delivery)
+    result = c.tick("demo", scm)
+    assert result["status"] == "published", result
+    assert [call[0] for call in scm.calls] == ["push", "publish", "push", "publish"]
+    assert agents.calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer",
+                            "diff_reviewer", "implementer", "diff_reviewer"]
+    for call in scm.calls:
+        assert_credential_free(call)
+    for _, prompt in agents.prompts:
+        assert_credential_free(prompt)
+    repair_prompt = agents.prompts[-2][1]
+    assert all(text in repair_prompt for text in ("Finding:", "Verification:", "[REDACTED]"))
+    receipt = next(iter(result["feedback_receipts"].values()))
+    assert "sk-synth-model-0001" in receipt["finding"]["body"]
+    assert "sk-synth-model-0001" in receipt["verification"]
+    prior = result["repairs"][0]["prior_checks"]
+    assert prior["results"][0]["stdout"] == raw + "\n"
+    assert "sk-synth-model-0001" in prior["commands"][0]
+    assert "synth-cloud-0004" in prior["results"][0]["stdout"]
+    assert "sk-synth-model-0001" in prior["results"][0]["stdout"]
+    assert "PASS:" in scm.draft.body and scm.draft.body.count("[REDACTED]") >= 2
+    assert f"Reviewed commit: `{result['reviewed_sha']}`" in scm.draft.body
+    assert result["checks"]["sha"] == result["reviewed_sha"] != old["reviewed_sha"]
+    assert "synth-cloud-0004" in Redactor(()).clean(structured, redact_keys=False)
+    assert "synth-cloud-0004" in redact_text_secrets(structured)
+    redactor = Redactor(store.db.execute("SELECT length,digest FROM prompt_redactions"))
+    assert "synth-cloud-0004" not in redactor.clean(structured, redact_keys=False)
+
+
+def test_oversized_feedback_blocks_before_verifier_dispatch(credential_delivery):
+    cfg, store, scm, agents, c = credential_delivery
+    old = publish(credential_delivery)
+    scm.findings = [finding(credential_delivery, body="x" * 210_000 + "sk-synth-model-0001")]
+    calls = list(agents.calls)
+    result = c.tick("demo", scm)
+    assert result["error_code"] == "PromptRedactionLimit"
+    assert agents.calls == calls
+    assert [call[0] for call in scm.calls] == ["push", "publish"]
+    assert result["checks"] == old["checks"]
+    key = next(iter(result["feedback_receipts"]))
+    assert store.stages(f"{result['job_id']}:feedback:{key}")[0].attempts == 0
+    assert c.tick("demo", scm) is None
+    assert agents.calls == calls

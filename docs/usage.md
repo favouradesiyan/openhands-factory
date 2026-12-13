@@ -81,6 +81,9 @@ Replace every placeholder.
   distinct verified identities. Profile names alone do not make them independent.
 - Set `checks` to commands that actually run in the target checkout, including its
   dependency installation strategy. The target repository must provide those tools.
+  Checks use a [minimal environment](security.md#credentials-and-environment); set
+  extra non-secret settings inline or in a credential-free wrapper. Keep output well
+  below 200,000 characters so the full review prompt can be safely redacted.
 - Keep `publication = "dry-run"`, `initial_max_repairs = 5` and a dedicated branch
   prefix. Config and state are trusted operator inputs; agents must not edit them.
 
@@ -205,7 +208,7 @@ Before admitting its first issue, confirm:
 - An owner approves the repository, model providers, data residency and credentials.
 - A dedicated runner account/config/DB/workspace separates it from personal work.
 - The repo, base, ready label, reserved branch prefix and token scope are correct.
-- Checks work in a fresh checkout with a timeout and no publisher credentials.
+- Checks work in a fresh checkout with a timeout and the minimal credential-filtered environment.
 - Independent reviewer identities and enough fallback capacity are available.
 - The sandbox dry-run and supervised draft/restart acceptance have passed.
 - Branch protection and a human merge policy are in place.
