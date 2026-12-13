@@ -3,8 +3,12 @@
 from dataclasses import asdict
 from functools import partial
 import json
+import os
 from pathlib import Path
 import sys
+
+os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "true"
+os.environ["LITELLM_MODE"] = "PRODUCTION"
 
 from oh_factory import cli
 from oh_factory.coordinator import Coordinator

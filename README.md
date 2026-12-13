@@ -45,8 +45,9 @@ for registration, preflight and smoke evidence.
 
 Use a dedicated trusted Mac or Linux account with Python 3.12+, Git and the tools
 needed to test your target repository. SDK-default ACP adapters also need Node.js
-and `npx`. GitHub delivery needs `gh`. Docker and a compatible Agent Server image
-are additional requirements for Autofix discovery.
+and `npx`. GitHub publication, issue creation and job-log reads need `gh`; JSON
+reads use the pinned in-process transport. Docker and a compatible Agent Server
+image are additional requirements for Autofix discovery.
 
 Install the runner from a pinned, reviewed commit. Operators do not need to clone
 this repository.
@@ -151,3 +152,6 @@ Start at the [documentation index](docs/README.md). Main references:
 Automated tests use local repositories, fixture ACP servers and fake SCM/provider
 responses. Native-provider checks are opt-in and recorded separately. No release
 is created by following this guide.
+
+The GitHub JSON transport change has credential-free verification only; live GitHub
+acceptance is a later maintainer step.

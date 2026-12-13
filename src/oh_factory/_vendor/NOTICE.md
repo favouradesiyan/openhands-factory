@@ -28,9 +28,24 @@ Class names are local containers; method bodies are unchanged. Callers inject
 transport and configuration. No merge actions, automation setup, agent runtimes,
 or upstream credential discovery are imported. Workflow candidates use the
 watchdog's workflow/event/branch grouping with the reviewer's generic selector.
+The adapter supplies a complete validated workflow inventory to the watchdog and
+groups check runs with the generic selector by name and numeric app ID rather
+than the upstream slug-first fallback.
 
 `jira.py` extracts `extract_adf_text`, the ready search request, the timestamp
 parser, and the ADF comment payload from `skills/jira-issue-to-pr/scripts/main.py`
 at the same pin (MIT; see LICENSE). The caller owns transport, pagination,
 durable baseline and processed IDs, dispatch, and write policy. No upstream
 credential discovery, response logging, or dispatch code is included.
+
+
+`github_client.py` comes from `skills/github/scripts/github_client.py` at
+`c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8` of
+https://github.com/OpenHands/extensions (MIT; see LICENSE). It is unmodified except
+for two local transport safeguards: a per-request same-origin HTTPS redirect
+handler, and bounded numeric pagination following `rel="next"` even through empty
+pages. Repeated Link headers are combined before pagination decisions. Link target
+URLs are never followed. The factory uses `github_request`,
+`github_paginate` and `GitHubRepository.dependencies_complete`; it never constructs
+`GitHubRepository` or invokes credential discovery. Verification is credential-free;
+live GitHub acceptance remains a later maintainer step.
