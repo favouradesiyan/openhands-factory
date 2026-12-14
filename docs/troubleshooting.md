@@ -175,7 +175,7 @@ result as a code defect or automatically restart all jobs.
 | --- | --- |
 | `DiscoveryDisabled` | Project has not opted into discovery. Configure allowed paths and independent hunter/verifier before enabling. |
 | `DiscoveryBudget` | Candidate, verification, interval or outstanding budget reached. Inspect the relevant scan ledger; finish outstanding work or wait rather than resetting counters. |
-| `DiscoveryDeadline` | Scan exceeded its deadline. Inspect partial evidence and narrow the scan/runtime workload. |
+| `DiscoveryDeadline` | Discovery or repaired-commit replay exceeded its overall deadline. Inspect partial evidence and narrow the scan/runtime workload. For repaired replay, retry the same issue/SHA after restoring the disposable runtime; this interruption does not consume a repair round. |
 | `IsolationUnavailable` | Docker/Agent Server or expected isolation contract is unavailable. Restore compatible disposable runtime; do not replay untrusted reproducers on the host. |
 | `PathNotAllowed` | Finding/change escapes approved relative paths. Correct the candidate or deliberately review policy scope. |
 | `InvalidFinding` | Hunter output or source-bound reproducer is invalid. Inspect its contract and evidence; no promotion until valid. |

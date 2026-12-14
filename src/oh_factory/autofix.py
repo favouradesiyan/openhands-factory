@@ -1117,10 +1117,15 @@ class AutofixFactory:
                 and isinstance(identity.get("name"), str) and isinstance(identity.get("module"), str)
                 and (not identity["supported"] or isinstance(identity.get("bound"), list)))
 
+    def _saved_replay_scripts(self, finding):
+        claim = finding["evidence"].get("hunter_claim")
+        return self._replay_scripts(finding["candidate"],
+                                    claim["candidate"] if claim else finding["candidate"],
+                                    finding["verification"]["reproducer"])
+
     def repaired_input(self, finding, workspace, sha):
         self._verified(finding)
-        scripts = self._replay_scripts(finding["candidate"], finding["hunter_claim"]["candidate"],
-                                       finding["verification"]["reproducer"])
+        scripts = self._saved_replay_scripts(finding)
         return {"sha": sha, "tree": git(workspace, "rev-parse", f"{sha}^{{tree}}", env=self.env),
                 "finding": finding["fingerprint"], "evidence_id": finding["evidence"]["evidence_id"],
                 "evidence_hash": digest(finding["evidence"]), "expected": finding["candidate"]["expected"],
@@ -1136,16 +1141,14 @@ class AutofixFactory:
         source_hash = exported_hash(workspace, inputs)
         if receipt.get("export_hash") != source_hash:
             return False
-        scripts = self._replay_scripts(finding["candidate"], finding["hunter_claim"]["candidate"],
-                                       finding["verification"]["reproducer"])
+        scripts = self._saved_replay_scripts(finding)
         repaired = {**finding, "source_sha": sha, "source_hash": source_hash, "inputs": inputs,
                     "candidate": {**finding["candidate"], "actual": finding["candidate"]["expected"]}}
         return all(self._valid_replay(receipt.get("replays", {}).get(role, {}), role, script, repaired)
                    for role, script in scripts.items())
 
     def reproduce_repaired(self, finding, workspace, sha, lease, receipt):
-        scripts = self._replay_scripts(finding["candidate"], finding["hunter_claim"]["candidate"],
-                                       finding["verification"]["reproducer"])
+        scripts = self._saved_replay_scripts(finding)
         deadline = time.time() + self.policy.deadline_seconds
         with tempfile.TemporaryDirectory(prefix="oh-factory-repaired-") as temporary, deadline_at(deadline):
             root = Path(temporary).resolve()

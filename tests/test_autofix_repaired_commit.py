@@ -221,3 +221,35 @@ def test_legacy_feedback_observation_cannot_implement_or_publish(autofix):
     assert observed["error_code"] == "VerificationRequired"
     assert observed["feedback_pending"]
     assert (agents.calls, len(sandbox.probes), scm.pushes, scm.creates) == before
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_complete_legacy_evidence_replays_retained_hunter_claim(autofix, published):
+    from test_autofix_recovery import erase_current_claims
+    f, finding, number = prepared(autofix)
+    if published:
+        result = f.c.submit("demo", number)
+        data = f.store.delivery(result["job_id"])
+        data["checks"].pop("autofix_replay")
+        f.store.save_delivery(result["job_id"], data)
+    erase_current_claims(f, finding["fingerprint"], producer_changes={})
+    f, sandbox, scm, agents, _ = reopen(autofix)
+    legacy = f.store.finding(finding["fingerprint"])
+    assert "hunter_claim" not in legacy and f._complete(legacy)
+    before = len(sandbox.probes)
+    if published:
+        f.p.feedback.review_bots = {"qodo[bot]": 42}
+        scm.findings = [Finding(scm.draft.repo, scm.draft.number, scm.draft.sha, "pr-agent", "legacy-1",
+                                "Document the return value", "qodo[bot]", 42, True)]
+    result = f.c.submit("demo", number)
+    assert len(sandbox.probes) == before + 1
+    checks = result["repairs"][-1]["prior_checks"] if published else result["checks"]
+    assert checks["autofix_replay"]["status"] == "passed"
+    if published:
+        # The fixture implementer makes no further change, proving feedback reached
+        # its existing repair gate after backfill instead of failing on old evidence.
+        assert result["error_code"] == "EmptyRepair"
+        assert agents.calls.count("implementer") == 2
+    else:
+        assert result["status"] == "published"
+    assert scm.pushes == scm.creates == 1
