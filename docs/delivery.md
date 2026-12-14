@@ -82,6 +82,30 @@ existing slot. Delivery then runs the stages, checks, and review on the new
 base before publishing. Changes, including feedback repairs, must satisfy both
 the allowed paths recorded at promotion and the current project policy.
 
+### Verify the repaired commit
+
+For Autofix deliveries, passing the project's ordinary checks is only the first
+step. Before diff review, the factory exports the exact repaired commit and
+replays each distinct saved hunter, verifier and original-call harness through
+the existing disposable Agent Server workspace. Every replay must return the
+admitted expected output with exit code zero, no stderr or timeout, and a callable
+inside the admitted source paths. No new model turn is needed.
+
+The delivery checks retain a receipt binding the result to the commit, tree,
+export, discovery evidence and harness hashes. Publication and feedback repairs
+require that receipt to remain valid. A repair that leaves or reintroduces the
+original defect cannot publish merely because unrelated tests pass. Genuine
+failures enter the existing initial repair budget; the original discovery
+record remains unchanged.
+
+An isolated replay interruption leaves ordinary host checks intact and does not
+consume a repair round. Restore Docker/Agent Server availability and retry
+`submit` for the same issue. Do not reset budgets or run the reproducer directly
+on the host. A published legacy delivery with complete discovery evidence can
+backfill a missing receipt before feedback verification. Legacy drafts with
+incomplete discovery evidence may still observe feedback read-only, but cannot
+verify feedback, implement a repair or publish until evidence is reacquired.
+
 ### Uncertain issue creation
 
 Before creating an Autofix issue, the factory saves a unique attempt token, its

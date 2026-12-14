@@ -42,7 +42,7 @@ SECOND_VERIFICATION = {**VERIFICATION, "reproducer": SECOND_CANDIDATE["reproduce
 
 
 @pytest.fixture
-def autofix(delivery, tmp_path):
+def autofix(delivery, tmp_path, monkeypatch):
     cfg, store, _, agents, c = delivery
     p = cfg.projects["demo"]
     p.autofix = AutofixPolicy(enabled=True, allowed_paths=["calculator.py"], min_interval=0,
@@ -144,6 +144,9 @@ def autofix(delivery, tmp_path):
         return Implementer()
 
     c.executor_factory = factory
+    from oh_factory.delivery import Delivery
+    monkeypatch.setattr(Delivery, "_autofix",
+                        lambda self: AutofixFactory(self.c, self.name, Sandbox, delivery=self))
     return AutofixFactory(c, "demo", Sandbox), Sandbox, scm, agents, base
 
 
@@ -502,7 +505,8 @@ def test_reopened_ready_issue_resumes_delivery(autofix):
     assert f.store.finding(original["fingerprint"])["status"] == "verified"
     result = f.c.tick("demo")
     assert result["status"] == "published", result
-    assert scm.creates == scm.pushes == len(sandbox.probes) == agents.calls.count("implementer") == 1
+    assert scm.creates == scm.pushes == agents.calls.count("implementer") == 1
+    assert len(sandbox.probes) == 2  # defective source plus repaired commit
 
 
 def test_unlinked_stale_finding_reverifies_under_same_identity(autofix):
@@ -596,7 +600,8 @@ def test_stale_delivery_failure_refreshes_before_publishing(autofix, failure):
     review = f.store.stages(result["job_id"])[-1]
     assert review.input_sha == result["checks"]["sha"] == result["reviewed_sha"] == scm.draft.sha
     assert scm.writes == scm.creates == scm.pushes == 1
-    assert len(sandbox.probes) == agents.calls.count("planner") == 2
+    assert agents.calls.count("planner") == 2
+    assert len(sandbox.probes) == 3  # two discovery sources plus repaired commit
 
 
 @pytest.mark.parametrize("narrow_before_promotion", [False, True])
@@ -769,7 +774,8 @@ def test_base_advancing_after_stages_start_restarts_on_fresh_evidence(autofix, m
     assert len(f.store.attempt_log(result["job_id"], "diff_reviewer")) == 2
     assert scm.creates == scm.writes == 1
     assert scm.pushes == 1 + after_push
-    assert len(sandbox.probes) == agents.calls.count("implementer") == 2
+    assert agents.calls.count("implementer") == 2
+    assert len(sandbox.probes) == 4  # discovery and repaired replay for both source generations
 
 
 def test_budget_deferred_candidate_can_use_next_scan(autofix):

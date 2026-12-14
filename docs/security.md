@@ -139,6 +139,13 @@ over. [Issue #26](https://github.com/favouradesiyan/openhands-factory/issues/26)
 the private-checkout/live runtime pilot remain required for unattended publication.
 The Automation wrapper currently fails closed for enabled publication.
 
+Repaired-commit Autofix replay uses the same disposable workspace boundary. Its
+source is exported from the exact committed tree, excluding `.git`, untracked and
+ignored files; existing symlink and submodule restrictions still apply. The probe
+receives no provider credentials. A saved receipt authorizes only that commit and
+its bound discovery evidence. Credential-free fake-workspace tests verify the
+coordination; they do not replace the real Docker/private-checkout acceptance pilot.
+
 Discovery worker errors carry allowlisted codes and typed flags, validated
 timing and, only before dispatch, proof of no contribution. The coordinator
 records fixed provider reasons. A rendered exception, an accepted alias or

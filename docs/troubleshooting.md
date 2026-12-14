@@ -94,7 +94,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `ReviewRejected` | Reviewer found unresolved defects. Read and address the actual feedback; new eligible deliveries carry it through bounded repairs. |
 | `ReviewFormat` | Final verdict is missing, duplicated or malformed. Require one final `VERDICT: APPROVE` or `VERDICT: REJECT` and, after rejection, the prompted `REVIEW_PROGRESS` report with every receipt disposition; the repair loop retries only the reviewer within the same cap. |
 | `ReviewLimit` | Historical runner exhausted its review rounds. Inspect preserved feedback and subsequent replacement work; current policy does not silently reset legacy runs. |
-| `CheckFailed` | A configured local check failed. Reproduce its command/output and fix the implementation or approved environment. |
+| `CheckFailed` | A configured local check or the repaired-commit Autofix replay failed. Inspect `checks.results` and `checks.autofix_replay`; fix the implementation against the recorded expected output. Keep untrusted reproducer execution inside the disposable workspace. |
 | `InitialRepairBudgetExhausted` | Five shared initial reservations are consumed. Diagnose recurring defects/scope or orchestration; do not increase beyond the three-plus-two cap or reset state. |
 | `RepairBudgetExhausted` | Persisted published-draft repair budget is consumed. Review the confirmed finding and explicitly plan recovery; config changes do not replenish it. |
 | `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
@@ -181,8 +181,9 @@ result as a code defect or automatically restart all jobs.
 | `InvalidFinding` | Hunter output or source-bound reproducer is invalid. Inspect its contract and evidence; no promotion until valid. |
 | `InvalidVerification` | Verifier/replay output failed validation. Inspect the recorded verifier result and runtime error. |
 | `NotReproduced` | Independent replay disagreed with claimed behavior. Keep the finding rejected; correct/reproduce it before promotion. |
-| `ProbeTimeout` | Reproducer exceeded its execution bound. Inspect isolation/drain and reduce the reproducer; never infer correctness from timeout. |
+| `ProbeTimeout` | Reproducer exceeded its execution bound. Investigate the disposable runtime and reproducer; never infer correctness from timeout. For repaired-commit replay, retry the same issue/SHA: host checks remain intact and this interruption does not consume a repair round. |
 | `VerificationInterrupted` | Saved verification stopped mid-attempt. Preserve counted work and use the bounded recovery path. |
+| `RepairedVerificationRequired` | Publication lacks a successful replay bound to the repaired commit and current discovery evidence. Retry `submit` to backfill the receipt when discovery evidence is complete; otherwise reacquire that evidence first. Do not reset budgets or edit receipts. |
 | `VerificationRequired` | Linked finding needs fresh independent evidence for the current source. Reverify the exact source before delivery/promotion. |
 | `StaleVerification` | Proof no longer matches source/claim/receipt. Obtain new bound evidence rather than attaching an old proof. |
 | `FindingConflict` | Finding/scan/promotion identity conflicts. Compare saved source, harness and tracker ownership before reconciliation. |

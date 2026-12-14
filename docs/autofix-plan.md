@@ -69,3 +69,18 @@ writes and capacity. Explicit never-sent reconciliation does not create an issue
 Credential-free fake-SCM tests cover lost responses, delayed visibility, restart,
 stale evidence, token replay and destination/lease changes. Live tracker acceptance
 is separate and is not claimed by these tests.
+
+## Repaired-commit acceptance
+
+Reuse the existing tracked-source export, `DiscoverySandbox.reproduce`, SDK
+DockerWorkspace, delivery checks receipts and repair accounting. The only new
+coordination is an exact-commit receipt for the saved discovery harnesses and a
+publication gate requiring their expected result. It introduces no scheduler,
+model call, database schema or sandbox implementation. Replay interruptions are
+recorded separately from host check execution so read-only retries do not imply
+an abandoned host writer. Existing writer-drain requirements remain unchanged.
+
+Credential-free regression coverage includes unfixed/fixed implementations,
+distinct harnesses, receipt binding, restart/backfill, feedback regression,
+infrastructure interruptions, lease loss and tracked export boundaries. Real
+Docker/provider acceptance remains a separate requirement.
