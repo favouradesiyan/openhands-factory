@@ -33,3 +33,5 @@
 
 Design plans preserve decisions and deferred work; the operator guides and current
 schema describe what is available now.
+
+For tracked work on this repository, see [supervised self-development](self-development.md).

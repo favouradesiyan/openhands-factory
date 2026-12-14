@@ -12,6 +12,14 @@ teardown and drain, and the pinned container/private-checkout pilot must pass be
 be lifted. Keep the dry-run service on a dedicated sandbox host under one trusted operator. Issue 8
 remains open. [Scoped plan and deferred checklist](automation-plan.md#deferred-checklist-issue-26-and-pilot)
 
+For the factory's own tracked issues, use the
+[canonical self-development TOML](../examples/self-development.toml) and
+[supervised guide](self-development.md). It uses the same SCM Delivery gates as
+the generic GitHub example. The manual `examples/factory.toml` smoke does not.
+Registration must use a reviewed commit containing the selected template; the
+historical install pin below predates it. This change does not lift the wrapper's
+publication gate or replace the pending desktop/private-checkout pilot.
+
 ## Install the CLI on macOS or Linux
 
 Install Python 3.12+, Git, and the check tools required by the sandbox repo. Add Node.js (`npx`) for

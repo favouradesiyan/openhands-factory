@@ -123,6 +123,15 @@ it still reads the tracker, invokes real models, writes a local checkout and run
 its tests. Model execution can take longer than five minutes. The [step-by-step
 guide](docs/usage.md) covers credentials, expected output and supervised publication.
 
+## Develop the factory itself
+
+Use [examples/self-development.toml](examples/self-development.toml) with the
+[supervised self-development guide](docs/self-development.md). It routes tracked
+issues through plan approval, implementation, checks and independent diff review,
+with Claude → Astra 6.3 → Sol 6.2 configured for each role. The older
+`examples/factory.toml` is only a manual executor smoke; its review text does not
+gate later stages. Both require compatible, authenticated model clients.
+
 ## Current operating limits
 
 New deliveries retain rejection feedback and repair automatically, with three

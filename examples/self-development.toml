@@ -1,0 +1,43 @@
+# Gated issue delivery for supervised self-development; see docs/self-development.md.
+# Copy outside agent workspaces and set absolute persistent paths before use.
+state_db = ".oh-factory-self/state.db"
+
+[profiles.claude-opus]
+kind = "acp"
+provider = "claude-code"
+auth = "native"
+model = "opus"
+fallback = ["codex-astra", "codex-sol"]
+
+[profiles.codex-astra]
+kind = "acp"
+provider = "codex"
+auth = "native"
+model = "gpt-6.3-astra"
+
+[profiles.codex-sol]
+kind = "acp"
+provider = "codex"
+auth = "native"
+model = "gpt-6.2-sol"
+
+[projects.self]
+scm = "github"
+repo = "favouradesiyan/openhands-factory"
+token_env = "FACTORY_GITHUB_TOKEN"
+base_branch = "main"
+workspace = ".oh-factory-self/work"
+ready_label = "factory:self-code"
+branch_prefix = "factory/"
+checks = ["python -m pytest"]
+check_timeout = 1200
+initial_max_repairs = 5
+publication = "dry-run"
+
+# SCM Delivery supplies the stages, prompts, verdict handling and exact-SHA gates.
+# Reviewers skip every model that contributed retained work to their author stage.
+[projects.self.roles]
+planner = "claude-opus"
+plan_reviewer = "claude-opus"
+implementer = "claude-opus"
+diff_reviewer = "claude-opus"
