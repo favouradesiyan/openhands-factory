@@ -900,11 +900,14 @@ class Delivery:
         if checks is None:
             return None
         # Match complete credentials before redaction can change either stream fragment.
-        return {**checks, "results": [
-            {**{k: v for k, v in result.items() if k not in ("stdout", "stderr")},
-             "output": result.get("stdout", "") + result.get("stderr", "")}
-            for result in checks.get("results", [])
-        ]}
+        def combined(result):
+            return {**{k: v for k, v in result.items() if k not in ("stdout", "stderr")},
+                    "output": result.get("stdout", "") + result.get("stderr", "")}
+        evidence = {**checks, "results": [combined(result) for result in checks.get("results", [])]}
+        if replay := checks.get("autofix_replay"):
+            evidence["autofix_replay"] = {**replay, "replays": {
+                role: combined(result) for role, result in replay.get("replays", {}).items()}}
+        return evidence
 
     @staticmethod
     def _shown(redactor, value):
@@ -1173,6 +1176,7 @@ class Delivery:
             self._clean(workspace)
             checks["status"] = "passed"
             self.store.save_delivery(job_id, data, owner=lease.owner)
+        self._repaired_checks(job_id, issue.number, data, workspace, checks, lease)
         self.store.bind_input(job_id, "diff_reviewer", sha, lease=lease)
         policy = data.get("initial_repair") if not data.get("draft_url") else None
         if policy:
@@ -1318,6 +1322,7 @@ class Delivery:
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
         workspace, sha = Path(data["workspace"]), data["reviewed_sha"]
         rows = {r.stage: r for r in self.store.stages(job_id)}
+        self._repaired_checks(job_id, issue.number, data, workspace, data["checks"], lease)
         self._gate(workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         draft = self._owned_remote(issue, data, {sha})
         policy = self.project.feedback
@@ -1464,6 +1469,38 @@ class Delivery:
         return {"base_sha": data["base_sha"],
                 "tree_sha": self._git(Path(data["workspace"]), "rev-parse", f"{sha}^{{tree}}")}
 
+    def _repaired_checks(self, job_id, issue_number, data, workspace, checks, lease):
+        if not data.get("autofix_fingerprint"):
+            return
+        factory = self._autofix()
+        finding = self.store.finding(data["autofix_fingerprint"])
+        if not finding or not factory._complete(finding):
+            raise StageBlocked("fresh discovery evidence is required before repaired-commit replay",
+                               "RepairedVerificationRequired")
+        sha = checks["sha"]
+        if self._head(workspace) != sha:
+            raise StageBlocked("HEAD differs from repaired replay input", "HeadMismatch")
+        self._clean(workspace)
+        if factory.repaired_receipt_valid(checks.get("autofix_replay"), finding, workspace, sha):
+            return
+        receipt = {"input": factory.repaired_input(finding, workspace, sha),
+                   "status": "running", "replays": {}}
+        checks["autofix_replay"] = receipt
+        # This probe runs in a disposable read-only export, not a host-check writer.
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        try:
+            factory.reproduce_repaired(finding, workspace, sha, lease, receipt)
+        except StageBlocked as exc:
+            receipt.update(status="interrupted", error_code=exc.code)
+            self.store.save_delivery(job_id, data, owner=lease.owner)
+            raise
+        lease.check()
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        if receipt["status"] != "passed":
+            checks["status"] = "failed"
+            self.store.save_delivery(job_id, data, owner=lease.owner)
+            self._initial_failure(job_id, issue_number, data, lease, "checks", checks)
+
     def _gate(self, workspace, sha, review, checks, lease):
         lease.check()
         self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
@@ -1490,3 +1527,8 @@ class Delivery:
                 or any(conflicts(model, authors, api=True) for model in reviewers)):
             raise StageBlocked("publication requires verified independent model evidence", "ModelConflict")
         self._clean(workspace)
+        if data and data.get("autofix_fingerprint"):
+            if not finding or not self._autofix().repaired_receipt_valid(
+                    checks.get("autofix_replay"), finding, workspace, sha):
+                raise StageBlocked("successful repaired-commit replay required; retry submit for this exact SHA",
+                                   "RepairedVerificationRequired")

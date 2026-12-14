@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import time
+import tempfile
 import uuid
 from functools import cache, partial
 from pathlib import Path
@@ -182,6 +183,16 @@ class AutofixFactory:
         else:
             self.scm.checkout(checkout, self.p.base_branch, f"{self.p.branch_prefix}scan-{scan['id']}")
         self._check(lease, scan)
+        inputs = self._export_source(checkout, source)
+        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.env),
+                    source_hash=exported_hash(source, inputs), inputs=inputs)
+        if pinned and (scan["source_sha"] != pinned["sha"] or scan["source_hash"] != pinned["hash"]
+                       or inputs != self.store.finding(pinned["fingerprint"])["inputs"]):
+            raise StageBlocked("saved source differs from the pinned export", "SourceMismatch")
+        shutil.rmtree(checkout)
+        self.store.save_scan(self.name, scan, (lease.job_id, lease.owner))
+
+    def _export_source(self, checkout, source):
         inputs = source_inputs(checkout, self.env)
         source.mkdir()
         for name in inputs:
@@ -191,13 +202,7 @@ class AutofixFactory:
                 dst.symlink_to(src.readlink())
             else:
                 shutil.copy2(src, dst)
-        scan.update(source=str(source), source_sha=git(checkout, "rev-parse", "HEAD", env=self.env),
-                    source_hash=exported_hash(source, inputs), inputs=inputs)
-        if pinned and (scan["source_sha"] != pinned["sha"] or scan["source_hash"] != pinned["hash"]
-                       or inputs != self.store.finding(pinned["fingerprint"])["inputs"]):
-            raise StageBlocked("saved source differs from the pinned export", "SourceMismatch")
-        shutil.rmtree(checkout)
-        self.store.save_scan(self.name, scan, (lease.job_id, lease.owner))
+        return inputs
 
     def _scan_root(self, scan):
         return Path(self.p.workspace).expanduser().resolve() / ".oh-factory-workspaces" / scan["id"]
@@ -1111,6 +1116,72 @@ class AutofixFactory:
                 and isinstance(identity.get("supported"), bool) and isinstance(identity.get("line"), int)
                 and isinstance(identity.get("name"), str) and isinstance(identity.get("module"), str)
                 and (not identity["supported"] or isinstance(identity.get("bound"), list)))
+
+    def _saved_replay_scripts(self, finding):
+        claim = finding["evidence"].get("hunter_claim")
+        return self._replay_scripts(finding["candidate"],
+                                    claim["candidate"] if claim else finding["candidate"],
+                                    finding["verification"]["reproducer"])
+
+    def repaired_input(self, finding, workspace, sha):
+        self._verified(finding)
+        scripts = self._saved_replay_scripts(finding)
+        return {"sha": sha, "tree": git(workspace, "rev-parse", f"{sha}^{{tree}}", env=self.env),
+                "finding": finding["fingerprint"], "evidence_id": finding["evidence"]["evidence_id"],
+                "evidence_hash": digest(finding["evidence"]), "expected": finding["candidate"]["expected"],
+                "scripts": {role: hashlib.sha256(script.encode()).hexdigest() for role, script in scripts.items()},
+                "paths": finding["candidate"]["paths"], "allowed_paths": finding["allowed_paths"]}
+
+    def repaired_receipt_valid(self, receipt, finding, workspace, sha):
+        if not receipt or receipt.get("status") != "passed":
+            return False
+        if receipt.get("input") != self.repaired_input(finding, workspace, sha):
+            return False
+        inputs = source_inputs(workspace, self.env)
+        source_hash = exported_hash(workspace, inputs)
+        if receipt.get("export_hash") != source_hash:
+            return False
+        scripts = self._saved_replay_scripts(finding)
+        repaired = {**finding, "source_sha": sha, "source_hash": source_hash, "inputs": inputs,
+                    "candidate": {**finding["candidate"], "actual": finding["candidate"]["expected"]}}
+        return all(self._valid_replay(receipt.get("replays", {}).get(role, {}), role, script, repaired)
+                   for role, script in scripts.items())
+
+    def reproduce_repaired(self, finding, workspace, sha, lease, receipt):
+        scripts = self._saved_replay_scripts(finding)
+        deadline = time.time() + self.policy.deadline_seconds
+        with tempfile.TemporaryDirectory(prefix="oh-factory-repaired-") as temporary, deadline_at(deadline):
+            root = Path(temporary).resolve()
+            checkout, source = root / "checkout", root / "source"
+            checkout.mkdir()
+            git(checkout, "init", env=self.env)
+            git(checkout, "fetch", "--no-tags", str(workspace), sha, env=self.env)
+            git(checkout, "switch", "--detach", "FETCH_HEAD", env=self.env)
+            if git(checkout, "rev-parse", "HEAD", env=self.env) != sha:
+                raise StageBlocked("repaired export differs from checked SHA", "HeadMismatch")
+            inputs = self._export_source(checkout, source)
+            source_hash = exported_hash(source, inputs)
+            receipt["export_hash"] = source_hash
+            sandbox = self.sandbox_factory(source, self.policy, deadline, self.env)
+            by_script = {}
+            for role, script in scripts.items():
+                lease.check()
+                probe_call(script)
+                if script not in by_script:
+                    by_script[script] = sandbox.reproduce(script, finding["candidate"]["paths"])
+                replay = {**by_script[script], "role": role, "source_sha": sha, "input_hash": source_hash}
+                receipt["replays"][role] = replay
+                lease.check()
+                if replay.get("exit_code") in (126, 127) and not replay.get("identity"):
+                    raise StageBlocked("isolated replay runtime is unavailable", "IsolationUnavailable")
+                if replay.get("timeout"):
+                    raise StageBlocked("isolated repaired-commit replay timed out; retry this SHA", "ProbeTimeout")
+            if source_hash != exported_hash(source, inputs):
+                raise StageBlocked("read-only repaired export changed during replay", "SourceMismatch")
+        receipt["status"] = "passed"
+        if not self.repaired_receipt_valid(receipt, finding, workspace, sha):
+            receipt["status"] = "failed"
+        return receipt
 
     def admit(self, issue, *, check_source=False, delivery_base=None, polling=False):
         identity = self.c.issue_identity(self.name, issue.number)
