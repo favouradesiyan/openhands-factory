@@ -4,7 +4,10 @@ Source: https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356
 MIT license: LICENSE in this directory.
 
 The factory calls `github_request` and `github_paginate` with its explicit publisher
-token for JSON GET reads and draft PR POST/PATCH writes. Local changes use a
+token for JSON GET reads, draft PR POST/PATCH writes and issue POST writes.
+The optional `expected_status` argument checks the response status before reading
+the body, retaining the upstream two-value return contract. Issue creates require
+HTTP 201. Local changes use a
 per-request redirect handler that refuses all write redirects and allows only
 same-origin HTTPS read redirects and follow an advertised `rel="next"`, including through empty pages, while
 keeping the original API path and bounded numeric pagination. Repeated Link headers

@@ -103,6 +103,7 @@ def github_request(
     params: dict | None = None,
     body: dict | None = None,
     accept: str = "application/vnd.github+json",
+    expected_status: int | None = None,
 ) -> tuple:
     url = f"https://api.github.com{path}"
     if params:
@@ -116,6 +117,8 @@ def github_request(
     data = json.dumps(body).encode() if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
     with build_opener(_SameOriginRedirect()).open(req, timeout=90) as r:
+        if expected_status is not None and r.status != expected_status:
+            raise ValueError("Unexpected GitHub response status")
         raw = r.read()
         headers = {k: v for k, v in r.headers.items() if k.lower() != "link"}
         links = [v for k, v in r.headers.items() if k.lower() == "link"]

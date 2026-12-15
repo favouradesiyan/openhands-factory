@@ -96,7 +96,7 @@ ownership checks, leases and review protocols remain in use.
 The pinned dependency-parser adapter uses an injected callback without constructing
 the upstream repository. JSON GET reads reuse the pinned `github_request` and
 `github_paginate` helpers with local redirect and pagination safeguards. Draft PR
-writes reuse the same request helper; issue creation and raw logs still use `gh`.
+writes and issue creation reuse the same request helper; raw logs still use `gh`.
 The remaining transport, role skills, watchdog lifecycle and revision ownership
 work is tracked in #15. The durable graph and
 parallel workers are described in [feature coordination](features.md).
@@ -135,10 +135,18 @@ and invalid responses remain sanitized `SCMFailed` blocks. There is no automatic
 write retry: the next publication attempt first reconciles the branch's existing
 draft and validates its ownership and reviewed SHA.
 
-Raw job logs still use `gh` for a bounded streamed tail. Issue creation still uses
-`gh --include` because mirror reconciliation distinguishes explicit HTTP 201/422
-outcomes from uncertain writes; the pinned helper does not expose response status.
-The broader transport task in #15 therefore remains open.
+Issue creation uses the same helper with a local optional expected-status check.
+Only HTTP 201 with a matching issue identity and frozen request is accepted.
+Authoritative HTTP 422 remains `MirrorCreateRejected`; every other status,
+redirect, transport failure or invalid response remains `MirrorCreateUncertain`.
+Error bodies are not interpreted as rejection evidence. Feature mirrors and
+Autofix promotion retain their pending receipts across restart and an empty
+marker search; they never automatically repeat an uncertain POST. Existing
+operator reconciliation can bind the matching issue or record independent proof
+that the request was not sent.
+
+Raw job logs still use `gh` for a bounded streamed tail. The broader transport
+task in #15 therefore remains open.
 
 JSON transport verification is credential-free; live GitHub acceptance is a later
 maintainer step.

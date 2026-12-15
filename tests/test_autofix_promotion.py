@@ -290,3 +290,41 @@ def test_definitive_rejection_after_lease_loss_cannot_settle_intent(autofix, mon
     saved = f.store.finding(original["fingerprint"])
     assert saved["promotion_attempt"]["state"] == "pending"
     assert saved["promotion_intent"] == "create" and scm.writes == 0
+
+
+def test_http_lost_issue_reply_preserves_receipt_across_restart(autofix, monkeypatch):
+    import urllib.request
+    from oh_factory.scm import GitHub
+    from test_github_writes import respond
+
+    f, _, scm, _, _ = autofix
+    original = discover_one(autofix)
+    create = scm.create_issue
+    github = GitHub(scm.repo, "TEST_TOKEN", env={"TEST_TOKEN": "sentinel"})
+    posts = []
+
+    def request(handler, req):
+        assert req.get_method() == "POST"
+        posts.append(req)
+        payload = json.loads(req.data)
+        create(payload["title"], payload["body"])
+        return respond(req, 201, b"{lost reply")
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", request)
+    monkeypatch.setattr(scm, "create_issue", github.create_issue)
+    with pytest.raises(StageBlocked) as error:
+        f.promote(original["fingerprint"])
+    assert error.value.code == "MirrorCreateUncertain"
+    receipt = f.store.finding(original["fingerprint"])["promotion_attempt"]
+    assert receipt["state"] == "pending"
+    f, _, scm, _, _ = reopen(autofix)
+    with monkeypatch.context() as patch:
+        patch.setattr(scm, "find_issue", lambda marker: None)
+        with pytest.raises(StageBlocked) as error:
+            f.promote(original["fingerprint"])
+        assert error.value.code == "PromotionCreateUncertain"
+        assert f.store.finding(original["fingerprint"])["promotion_attempt"] == receipt
+    linked = f.promote(original["fingerprint"])
+    assert linked["promotion_attempt"]["state"] == "bound"
+    assert linked["promotion_attempt"]["token"] == receipt["token"]
+    assert len(posts) == scm.writes == len(scm.issues) == 1
