@@ -1170,3 +1170,40 @@ def test_label_revoked_during_publication_guard_wait(feature, monkeypatch, bound
     assert contended.is_set() and result["error_code"] == reason
     assert scm.pushes == int(boundary == "draft")
     assert scm.creates == scm.updates == 0
+
+
+def test_http_lost_mirror_reply_never_reposts_after_restart(unbound_mirror, monkeypatch):
+    import urllib.request
+    from oh_factory.scm import GitHub
+    from test_github_writes import respond
+
+    cfg, store, scm, agents, _, factory = unbound_mirror
+    create = scm.create_issue
+    github = GitHub(scm.repo, "TEST_TOKEN", env={"TEST_TOKEN": "sentinel"})
+    posts = []
+
+    def request(handler, req):
+        assert req.get_method() == "POST"
+        posts.append(req)
+        payload = json.loads(req.data)
+        create(payload["title"], payload["body"])
+        return respond(req, 201, b"{lost reply")
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", request)
+    monkeypatch.setattr(scm, "create_issue", github.create_issue)
+    waiting = factory.tick("f")
+    assert waiting["error_code"] == "MirrorCreateUncertain"
+    receipt = waiting["mirror_attempt"]
+    reopened = StateStore(store.path)
+    try:
+        resumed = FeatureFactory(Coordinator(cfg, reopened, agents.factory, scms={"demo": scm}))
+        with monkeypatch.context() as patch:
+            patch.setattr(scm, "find_issue", lambda marker: None)
+            waiting = resumed.tick("f")
+            assert waiting["error_code"] == "MirrorCreateUncertain"
+            assert waiting["mirror_attempt"] == receipt
+        bound = resumed.tick("f")["tasks"]["a"]
+        assert reopened.feature_member(bound["identity"]) == ("f", "a")
+        assert len(posts) == scm.writes == 1
+    finally:
+        reopened.close()

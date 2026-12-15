@@ -166,14 +166,24 @@ class GitHub(GitRemote):
         self.remote = f"https://github.com/{repo}.git"
 
     def _api(self, path, method="GET", data=None, raw=False, issue_create=False):
-        if not raw and not issue_create:
+        if issue_create:
+            try:
+                return github_client.github_request(self.token, method, "/" + path, body=data,
+                                                    expected_status=201)[0]
+            except HTTPError as error:
+                status = error.code
+                error.close()
+                if status == 422:
+                    raise StageBlocked("GitHub issue create rejected (HTTP 422)", "MirrorCreateRejected") from None
+            except (OSError, HTTPException, ValueError, TypeError, RuntimeError):
+                pass
+            raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain") from None
+        if not raw:
             try:
                 return github_client.github_request(self.token, method, "/" + path, body=data)[0]
             except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
                 self._request_error(error, "pull request", method)
         command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
-        if issue_create:
-            command.append("--include")
         if data is not None:
             command += ["--input", "-"]
         try:
@@ -188,28 +198,7 @@ class GitHub(GitRemote):
                     return diagnostic_text(output.read().decode("utf-8", errors="replace"), self.token,
                                            truncated=size > DIAGNOSTIC_LIMIT)
         except (OSError, subprocess.TimeoutExpired, UnicodeError):
-            if issue_create:
-                raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain") from None
             raise StageBlocked("GitHub request could not run; check gh and connectivity", "SCMFailed") from None
-        if issue_create:
-            output = result.stdout.replace("\r\n", "\n")
-            # gh may print multiple HTTP header blocks before the response body.
-            statuses = []
-            while output.startswith("HTTP/"):
-                header, separator, output = output.partition("\n\n")
-                status = re.fullmatch(r"HTTP/[0-9.]+ ([0-9]{3})(?: [^\n]*)?", header.split("\n", 1)[0])
-                if not status or not separator:
-                    statuses.clear()
-                    break
-                statuses.append(int(status[1]))
-            if statuses and statuses[-1] == 422:
-                raise StageBlocked("GitHub issue create rejected (HTTP 422)", "MirrorCreateRejected")
-            if statuses and statuses[-1] == 201 and not result.returncode:
-                try:
-                    return json.loads(output)
-                except ValueError:
-                    pass
-            raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain")
         if result.returncode:
             stderr = result.stderr or ""
             status = re.search(r"\(HTTP (401|403)\)", stderr)
