@@ -1,4 +1,4 @@
-# SDK 1.69 archive and worker handoff
+# SDK archive and worker handoff (1.69.0 and 1.71.1)
 
 **Keep [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) and
 unattended delivery under #8 blocked.** In two controlled HTTP interleavings,
@@ -6,6 +6,42 @@ archive returned 200 with a replacement runtime already registered. After a
 simulated restart with failed cleanup, archive also returned 200 without a stop
 attempt. The caller cannot distinguish that case from a successful stop using
 the returned runtime information. Passing these tests reproduces the failures.
+
+## SDK 1.71.1 recheck — 15 December 2026
+
+The [1.71.1 release](https://github.com/OpenHands/software-agent-sdk/releases/tag/v1.71.1)
+at [f3a055dbfb1b66857bf2a2c1bff37ce129989d0a](https://github.com/OpenHands/software-agent-sdk/tree/f3a055dbfb1b66857bf2a2c1bff37ce129989d0a)
+**does not resolve the handoff blocker**. All eight existing offline scenarios
+passed against the published packages, reproducing the same failures:
+
+- H2a and H2b returned archive HTTP 200 with generation B already registered
+  and simulated running, including at the instant archive returned.
+- H3a returned HTTP 200 after failed startup cleanup, with no stop attempt and
+  generation A still simulated running.
+- H4 retained A after a failed stop. H5 recovered the archive marker after a
+  lost response, but supplied no activation-specific stop evidence.
+
+Compared with 1.69.0, the Docker registry is unchanged. The router changes
+remove a reactions feature gate; the conversation-service changes compose
+reasoning-effort metadata. Neither changes archive admission or teardown.
+The original 1.69 observations and source references below remain historical.
+This recheck uses the same probe, with an exact version-to-environment allowlist;
+it adds no new runtime implementation and changes no factory dependency pins.
+
+Verification: Python 3.13.7; all four OpenHands packages 1.71.1; LiteLLM
+1.108.30; HTTPX 0.29.0; FastAPI 0.168.1; pytest 9.2.0. All nine installed
+source files listed below matched the pinned checkout byte for byte. The probe
+collected and passed 8 tests (15.71 s), with no unexpected I/O. Both invalid
+environment controls refused collection before importing OpenHands or LiteLLM.
+The separate factory environment (Python 3.12.16, SDK 1.67.0) passed all 24
+documentation tests and skipped the version-gated probe as intended.
+The full dependency freeze and verbose observations were retained locally at
+`/private/tmp/factory-issue46.u3nkHmBk/sdk171.freeze` and `observations.log` in
+the same directory. These temporary artifacts are not required to reproduce it.
+
+This remains a scripted command-boundary experiment, not live Docker shutdown
+acceptance. Keep #26 and unattended delivery blocked pending the guarantees in
+“Decision for #26”; a package upgrade alone does not establish them.
 
 ## Decision for #26
 
@@ -218,15 +254,22 @@ material generated in memory.
 ```bash
 set -euo pipefail
 CO="$(pwd -P)"
-SDK=/private/tmp/factory-sdk169-source
-REV=fc1719954702f65c97f9eb8d36fc93f5d3b88e57
+# Latest recheck. For the historical run use the alternative values below.
+SDK=/private/tmp/factory-sdk171-source
+REV=f3a055dbfb1b66857bf2a2c1bff37ce129989d0a
+SDK_VERSION=1.71.1
+VENV_NAME=sdk171
+# SDK=/private/tmp/factory-sdk169-source
+# REV=fc1719954702f65c97f9eb8d36fc93f5d3b88e57
+# SDK_VERSION=1.69.0
+# VENV_NAME=sdk169
 ROOT=$(mktemp -d /private/tmp/factory-issue46.XXXXXXXX)
-V="$ROOT/sdk169"
+V="$ROOT/$VENV_NAME"
 FV="$ROOT/factory"
 PY="$(command -v python3.13)"
 PROBE="$CO/tests/test_sdk169_archive_contract.py"
 test "$(git -C "$SDK" rev-parse HEAD)" = "$REV"
-test "$(git -C "$SDK" rev-parse 'v1.69.0^{commit}')" = "$REV"
+test "$(git -C "$SDK" rev-parse "v${SDK_VERSION}^{commit}")" = "$REV"
 test -z "$(git -C "$SDK" --no-optional-locks status --short)"
 mkdir -p "$ROOT"/{probe,factory-check,install}/{home,tmp,persist,work}
 COMMON=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -243,10 +286,10 @@ FACTORY_ENV=("${COMMON[@]}" HOME="$ROOT/factory-check/home" TMPDIR="$ROOT/factor
 "${INSTALL_ENV[@]}" "$PY" -I -m venv "$V"
 "${INSTALL_ENV[@]}" "$PY" -I -m venv "$FV"
 "${INSTALL_ENV[@]}" "$V/bin/python" -I -m pip install \
-  'openhands-agent-server==1.69.0' 'openhands-sdk==1.69.0' \
-  'openhands-tools==1.69.0' 'openhands-workspace==1.69.0' 'litellm==1.108.30' pytest
+  "openhands-agent-server==$SDK_VERSION" "openhands-sdk==$SDK_VERSION" \
+  "openhands-tools==$SDK_VERSION" "openhands-workspace==$SDK_VERSION" 'litellm==1.108.30' pytest
 "${INSTALL_ENV[@]}" "$FV/bin/python" -I -m pip install -e "${CO}[test]"
-"${PROBE_ENV[@]}" "$V/bin/python" -I -m pip freeze > "$ROOT/sdk169.freeze"
+"${PROBE_ENV[@]}" "$V/bin/python" -I -m pip freeze > "$ROOT/$VENV_NAME.freeze"
 "${FACTORY_ENV[@]}" "$FV/bin/python" -I -m pip freeze > "$ROOT/factory.freeze"
 ```
 
@@ -254,13 +297,13 @@ FACTORY_ENV=("${COMMON[@]}" HOME="$ROOT/factory-check/home" TMPDIR="$ROOT/factor
 
 ```bash
 cd "$ROOT/probe/work"
-"${PROBE_ENV[@]}" "$V/bin/python" -I -B - "$SDK" <<'PY'
+"${PROBE_ENV[@]}" "$V/bin/python" -I -B - "$SDK" "$SDK_VERSION" <<'PY'
 from importlib.metadata import distribution, version
 from pathlib import Path
 import sys
 print(sys.version)
 for name in ("openhands-agent-server", "openhands-sdk", "openhands-tools", "openhands-workspace"):
-    assert version(name) == "1.69.0", name
+    assert version(name) == sys.argv[2], name
     print(name, version(name))
 assert version("litellm") == "1.108.30"
 for name in ("litellm", "httpx", "fastapi", "pytest"):

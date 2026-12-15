@@ -1,4 +1,4 @@
-"""Offline SDK 1.69.0 observations. Run only as in docs/sdk-169-archive-lifecycle.md."""
+"""Offline SDK archive observations. Run only as in docs/sdk-169-archive-lifecycle.md."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -21,8 +21,9 @@ try:
     SERVER = version("openhands-agent-server")
 except PackageNotFoundError:
     SERVER = "absent"
-if SERVER != "1.69.0":
-    pytest.skip(f"archive probe requires openhands-agent-server==1.69.0 (found {SERVER})",
+PROBE_ENVS = {"1.69.0": "sdk169", "1.71.1": "sdk171"}
+if SERVER not in PROBE_ENVS:
+    pytest.skip(f"archive probe requires openhands-agent-server in {tuple(PROBE_ENVS)} (found {SERVER})",
                 allow_module_level=True)
 
 
@@ -43,7 +44,7 @@ def _isolated():
         and all(os.getenv(k) == v for k, v in required.items())
         and root.parent.parent == Path("/private/tmp")
         and root.parent.name.startswith("factory-issue46.") and root.name == "probe"
-        and Path(sys.prefix).resolve() == root.parent / "sdk169"
+        and Path(sys.prefix).resolve() == root.parent / PROBE_ENVS[SERVER]
         and Path.cwd().resolve() == root / "work"
         and all(Path(os.getenv(k, ".")).resolve() == root / v for k, v in paths.items())
         and all((root / d).is_dir() for d in ("tmp", "persist", "home"))
@@ -55,7 +56,7 @@ if not _isolated():
     pytest.exit("Unsafe archive probe environment. See docs/sdk-169-archive-lifecycle.md", 4)
 for package in ("openhands-sdk", "openhands-tools", "openhands-workspace"):
     if version(package) != SERVER:
-        pytest.exit("Archive probe requires all four OpenHands packages at 1.69.0", 4)
+        pytest.exit(f"Archive probe requires all four OpenHands packages at {SERVER}", 4)
 
 TIMEOUT = 10
 STOP = ["docker", "stop", "A"]
