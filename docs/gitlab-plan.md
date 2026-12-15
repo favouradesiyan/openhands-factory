@@ -201,8 +201,9 @@ retains uncertain results across interruption, and binds only an exact visible
 marker under the current scheduler lease. No new tracker client, retry loop,
 schema table or Jira-specific delivery is introduced. The pinned upstream transport
 and existing SDK, numeric REST adapter, shared Delivery and trusted publisher remain
-in use. The upstream factory skill's Jira station targets GitHub; Jira-to-GitLab
-mirror and approval-policy acceptance remains #9 and its guard stays enabled.
+in use. The upstream factory skill's Jira station targets GitHub; the subsequent
+[#9 Jira adapter](features.md#jira-cloud-intake) reuses these bindings with quoted
+mirror text and mandatory parent-label approval. Live site acceptance remains open.
 
 Credential-free regression tests reproduce the original replacement-project write
 and verify pre/post-mirror restart, parent-only and child project changes, different

@@ -164,7 +164,7 @@ result as a code defect or automatically restart all jobs.
 | `JiraAuthRequired` | Dedicated Jira identity/token is unavailable or invalid. Restore approved reader access. |
 | `JiraSiteDisabled` | Intake site not enabled/accepted. Complete live acceptance and enable intentionally. |
 | `HierarchyIncomplete` | Jira hierarchy/revision cannot be proven complete. Restore read visibility or wait for a consistent snapshot. |
-| `DestinationUnsupported` | Intake route uses an unsupported destination (currently Jira requires GitHub mapping). Use a supported mapping or implement/accept that integration first. |
+| `DestinationUnsupported` | Historical Jira intake rejected GitLab destinations. New imports support verified numeric GitLab mappings. Preserve any saved block and reconcile its source/route before retrying; upgrading does not erase existing blocks. |
 | `UnsupportedWorkItems` | GitLab instance lacks required Work Item hierarchy schema. Use supported import/spec flow or upgrade the instance. |
 | `WorkItemNotFound` | Namespace/IID is absent or inaccessible. Check both namespace-local identity and token visibility. |
 | `WorkItemQueryFailed` | Work Item GraphQL read failed. Inspect schema/access/query diagnostics before retrying. |

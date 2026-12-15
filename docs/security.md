@@ -133,6 +133,19 @@ of a namespace path. Missing legacy bindings block reads and writes until explic
 historical reconciliation. Mirror attempts retain their numeric destination and
 uncertain outcome across restarts; do not delete them to retry a POST blindly.
 
+Jira-to-GitLab mirror descriptions normalize physical line endings and prefix every
+line with `> ` before appending the factory's reconciliation marker. GitLab's
+[quick-action extractor at fc2cdd4](https://gitlab.com/gitlab-org/gitlab/-/blob/fc2cdd4c8665e31b4f7eefd57c0995253ab337a0/lib/gitlab/quick_actions/extractor.rb)
+removes carriage returns and excludes Markdown quote blocks from command parsing.
+Quoting all lines prevents imported `/label`, including commands beside code fences
+or HTML, from granting approval. Original Jira requirements stay unchanged in the
+stored specification; the projection is generated once from that source on each
+attempt. GitHub mirrors and non-Jira manifests keep their existing rendering.
+Credential-free tests check the projection and approval guards, not the behavior of
+a deployed GitLab version. Live acceptance must verify commands remain inert and
+labels stay absent on that instance. Mirrors never grant parent approval or child
+readiness automatically.
+
 Protect the default branch, require checks and independent approving review, and
 reserve bot branch prefixes. Publishing a draft does not authorize merging. Do not
 share the operator's broad account token with a model or implementation checkout.
