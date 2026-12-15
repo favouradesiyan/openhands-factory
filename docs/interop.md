@@ -46,6 +46,33 @@ implementation and obtain fresh checks and reviews before retrying. Saved delive
 without an intake snapshot also require reconciliation; a retry cannot silently
 adopt the current requirements.
 
+## During delivery: bundled code-review guidance
+
+Normal and repaired exact-commit diff reviews load an adapted copy of the pinned
+[code-review skill](https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8/skills/code-review/SKILL.md).
+It requires concrete, evidenced findings and approves when none remain. It uses
+supplied/local evidence before PR creation; absent remote CI or a PR number is not
+a defect. A repository rule requiring human review rejects automatic approval.
+
+The factory uses SDK `Skill.load` and `AgentContext`, with no configuration change,
+custom skill parser or runtime download. API agents receive guidance through the
+SDK keyword trigger; ACP agents receive the SDK's skill catalog and a materialized
+copy under conversation persistence, outside the reviewed worktree. The context
+is retained across API fallback and rebuilt for each ACP fallback attempt.
+User, public and project skill auto-loading is disabled for this context. Repository
+instructions still apply; native ACP clients may have their own configuration.
+
+Only Delivery's code-review calls opt in. Planning, implementation, manual stages
+and feedback-finding verification do not load this skill. Finding verification
+uses the opposite verdict meaning: approval confirms a defect, while code-review
+approval confirms that no material defect remains. The strict stage verdict parser,
+model independence, reviewed-SHA checks and publication policy are unchanged.
+
+Credential-free tests cover SDK loading and trigger injection, ACP materialization,
+fallback and the real Delivery/feedback boundary. They do not demonstrate improved
+live model review quality or provider acceptance. Other role guidance and full
+upstream station execution remain outside this slice of #15.
+
 ## After the factory: review and delivery watchdog
 
 The factory publishes a draft with the issue link, exact reviewed SHA, stage

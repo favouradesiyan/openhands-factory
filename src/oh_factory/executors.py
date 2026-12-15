@@ -412,6 +412,7 @@ class ApiExecutor:
         self.env = os.environ if env is None else env
         self._factory = conversation_factory
         self.independent_models = set()
+        self.agent_context = None
         self.response_models = []
         self.fallback_profiles = {}
         self.effective_profile = name
@@ -475,6 +476,8 @@ class ApiExecutor:
         llm.telemetry.set_log_completions_callback(
             lambda filename, data: self.record_response(filename, data, configured_model=llm.telemetry.model_name))
         agent = get_default_agent(llm=llm, cli_mode=True)
+        if self.agent_context is not None:
+            agent = agent.model_copy(update={"agent_context": self.agent_context})
         for agent_llm in agent.get_all_llms():
             agent_llm.telemetry.set_log_completions_callback(
                 lambda filename, data, telemetry=agent_llm.telemetry:
@@ -547,6 +550,7 @@ class AcpExecutor:
         self.name, self.profile = name, profile
         self.env = os.environ if env is None else env
         self.independent_models = set()
+        self.agent_context = None
         self.on_metadata = self.before_prompt = None
         self.conversation = self.outcome = None
 
@@ -558,6 +562,7 @@ class AcpExecutor:
             acp_model=model or p.model,
             acp_startup_timeout=p.startup_timeout,
             acp_prompt_timeout=p.prompt_timeout,
+            agent_context=self.agent_context,
         )
         if remote:
             return ACPAgent(**options)

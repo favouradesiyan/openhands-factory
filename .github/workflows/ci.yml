@@ -14,6 +14,7 @@ on:
       - '*.lock'
       - '.github/workflows/**'
       - '!**/*.md'
+      - 'src/oh_factory/_vendor/skills/**/SKILL.md'
   push:
     branches: [main]
     paths: *ci-paths
