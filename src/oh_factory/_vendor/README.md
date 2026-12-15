@@ -4,8 +4,9 @@ Source: https://github.com/OpenHands/extensions/blob/c40a36f7ee8e11f5ad6b3011356
 MIT license: LICENSE in this directory.
 
 The factory calls `github_request` and `github_paginate` with its explicit publisher
-token for JSON GET reads. Local changes use a per-request same-origin HTTPS redirect
-handler and follow an advertised `rel="next"`, including through empty pages, while
+token for JSON GET reads and draft PR POST/PATCH writes. Local changes use a
+per-request redirect handler that refuses all write redirects and allows only
+same-origin HTTPS read redirects and follow an advertised `rel="next"`, including through empty pages, while
 keeping the original API path and bounded numeric pagination. Repeated Link headers
 are combined so no advertised next page is lost. No global urllib state
 is changed. `GitHubRepository.dependencies_complete` is also called with an injected

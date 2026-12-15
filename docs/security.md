@@ -34,6 +34,13 @@ host-scoped header, disables redirects and allows HTTPS transport only. Raw
 publisher-token variables are not passed to Git. Non-Git toolchain and certificate
 variables remain subject to the normal environment policy.
 
+GitHub JSON reads and draft PR writes use the pinned upstream HTTP helper with
+an explicit publisher token. Reads allow same-origin HTTPS redirects; POST/PATCH
+requests refuse every redirect before forwarding credentials or bodies. PR
+responses must pass the same structural validation as reads, then the existing
+ownership and reviewed-SHA checks. See [interop](interop.md) for the remaining
+`gh` transport paths.
+
 Global Git URL rewrites, credential helpers, signing defaults and settings such as
 `http.sslCAInfo` are intentionally ignored. Configure repository-local non-secret
 settings where needed and provision the publisher's trusted system CA store.

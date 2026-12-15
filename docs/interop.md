@@ -95,9 +95,10 @@ ownership checks, leases and review protocols remain in use.
 
 The pinned dependency-parser adapter uses an injected callback without constructing
 the upstream repository. JSON GET reads reuse the pinned `github_request` and
-`github_paginate` helpers with local redirect and pagination safeguards. Write
-transport, role skills, watchdog lifecycle and revision ownership from #15 remain
-follow-up work; `gh` still handles mutations and raw logs. The durable graph and
+`github_paginate` helpers with local redirect and pagination safeguards. Draft PR
+writes reuse the same request helper; issue creation and raw logs still use `gh`.
+The remaining transport, role skills, watchdog lifecycle and revision ownership
+work is tracked in #15. The durable graph and
 parallel workers are described in [feature coordination](features.md).
 GitLab reuses its pinned upstream transport; see below.
 
@@ -125,6 +126,19 @@ publication remains external; reading CI does not authorize merging.
 Work Item hierarchy is read-only, with namespace/project identities retained;
 child scheduling, dependency resolution and tracker writes are not part of this
 adapter slice. Unsupported instance schema/widgets block explicitly.
+
+GitHub draft PR creation and updates also reuse `github_request` with the explicit
+publisher token. All POST/PATCH redirects are refused, including same-origin ones,
+so a redirect cannot change the method or replay a write at another endpoint.
+Authentication failures remain `SCMAuthRequired`; rate limits, transport failures
+and invalid responses remain sanitized `SCMFailed` blocks. There is no automatic
+write retry: the next publication attempt first reconciles the branch's existing
+draft and validates its ownership and reviewed SHA.
+
+Raw job logs still use `gh` for a bounded streamed tail. Issue creation still uses
+`gh --include` because mirror reconciliation distinguishes explicit HTTP 201/422
+outcomes from uncertain writes; the pinned helper does not expose response status.
+The broader transport task in #15 therefore remains open.
 
 JSON transport verification is credential-free; live GitHub acceptance is a later
 maintainer step.

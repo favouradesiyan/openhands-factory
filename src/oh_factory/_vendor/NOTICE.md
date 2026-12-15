@@ -43,7 +43,7 @@ credential discovery, response logging, or dispatch code is included.
 `c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8` of
 https://github.com/OpenHands/extensions (MIT; see LICENSE). It is unmodified except
 for two local transport safeguards: a per-request same-origin HTTPS redirect
-handler, and bounded numeric pagination following `rel="next"` even through empty
+handler (all write redirects are refused), and bounded numeric pagination following `rel="next"` even through empty
 pages. Repeated Link headers are combined before pagination decisions. Link target
 URLs are never followed. The factory uses `github_request`,
 `github_paginate` and `GitHubRepository.dependencies_complete`; it never constructs

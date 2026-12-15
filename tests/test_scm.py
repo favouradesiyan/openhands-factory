@@ -135,8 +135,9 @@ def test_publish_rechecks_ready_for_review_before_update(github, monkeypatch):
 
 
 def test_provider_errors_do_not_persist_output_or_credentials(github, monkeypatch):
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
-        cmd, 1, "sentinel", "sentinel"))
+    def fail(*args, **kwargs):
+        raise OSError("sentinel")
+    monkeypatch.setattr("oh_factory._vendor.github_client.github_request", fail)
     with pytest.raises(StageBlocked) as error:
         github._api("repos/owner/repo/pulls", "POST", {})
     assert "sentinel" not in str(error.value)
@@ -162,13 +163,12 @@ def test_bundle_staging_contains_reviewed_commit_without_pushing(github, monkeyp
     assert len(called) == 1
 
 
-def test_missing_gh_is_an_actionable_block(github, monkeypatch):
+def test_missing_gh_is_an_actionable_log_block(github, monkeypatch):
     def missing(*args, **kwargs):
         raise FileNotFoundError("gh")
     monkeypatch.setattr(subprocess, "run", missing)
-    monkeypatch.setattr(github, "find_draft", lambda branch: None)
     with pytest.raises(StageBlocked, match="check gh"):
-        github.publish(FakeSCM().issues[3], "main", "factory/issue-3", "reviewed", "body")
+        github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
 
 
 def test_merge_evidence_comes_from_pull_request_not_issue_state(github, github_router):
