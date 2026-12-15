@@ -2,7 +2,15 @@
 
 [Documentation index](README.md) · [Configuration](configuration.md) · [Live smoke procedure](smoke-procedure.md)
 
-The manual self-build example is [examples/factory.toml](../examples/factory.toml).
+The canonical supervised delivery template is
+[examples/self-development.toml](../examples/self-development.toml): every role
+requests **Claude (`opus`) → Astra (`gpt-6.3-astra`) → Sol (`gpt-6.2-sol`)**.
+Follow the [self-development guide](self-development.md) to verify your native
+client selectors before use. The template is dry-run by default and uses the
+SCM Delivery review gates. This is configuration policy, not proof that every
+account or installed adapter supports those selectors.
+
+The older manual executor smoke example is [examples/factory.toml](../examples/factory.toml).
 It requests Claude primaries and ordered, all-Codex fallback chains. Role selection
 skips any reviewer candidate used by its author, including contributors whose
 partial work was retained. This often selects a Codex reviewer even when Claude
@@ -58,7 +66,7 @@ eligible independent reviewer.
 
 Astra 6.3 passed an isolated native ACP inference check with its exact selected
 model reported by the server. This is evidence for the operator's installed
-client and account. The portable example above retains its older client-compatible
+client and account. The older manual smoke example above retains its client-compatible
 selectors; adopting the new IDs requires a compatible native client, configured
 through trusted command argv, and the same protocol-level identity check.
 
@@ -110,7 +118,7 @@ opening it for status.
 4. Use exact server selectors and verify the installed adapter/client. This host's
    raw-protocol native inference checks passed `opus`, `gpt-6.2-sol` and
    `gpt-6.2-astra`; that is evidence for that installation, not account-wide access
-   on every machine. The example retains the older client-compatible IDs; replace
+   on every machine. The manual smoke example retains the older client-compatible IDs; replace
    them only after validating your chosen client. A custom launcher belongs in the
    trusted `command` argv, outside agent-controlled workspaces.
 5. Run a disposable live smoke, record requested/server/persisted identity, then

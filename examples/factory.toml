@@ -1,4 +1,5 @@
-# Model matrix for building openhands-factory with itself. See docs/model-matrix.md.
+# Manual executor smoke only: review text does not gate subsequent stages.
+# For tracked self-development use self-development.toml and docs/self-development.md.
 # Use exact ACP server selectors, not API model aliases.
 state_db = ".oh-factory/state.db"
 

@@ -58,11 +58,14 @@ live credentials to CI or mark an unrun acceptance check as passed.
 
 ## How the factory builds itself
 
-`examples/factory.toml` is a manual self-build profile: planner, plan reviewer,
-implementer and diff reviewer. It demonstrates role prompts and fallback choices.
-It is not an SCM delivery configuration and does not prove unattended recovery.
-For a tracked self-build issue, use a dedicated delivery project and persistent
-isolated checkout instead of pointing a worker at a contributor's dirty repository.
+Use [examples/self-development.toml](../examples/self-development.toml) for tracked
+issues and follow the [supervised self-development guide](self-development.md).
+It selects the existing SCM Delivery pipeline, so rejected plans block implementation
+and publication requires checks and independent review on the same commit.
+
+`examples/factory.toml` is only a manual executor smoke example. Its stages pass
+text to the next stage without enforcing delivery review verdicts. A completed
+smoke is not evidence of approved work or unattended recovery.
 
 Authors follow the reviewed plan; reviewers verify concrete defects and acceptance
 criteria, including source-bound tests. Delivery reviews end with exactly
