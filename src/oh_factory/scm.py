@@ -166,6 +166,11 @@ class GitHub(GitRemote):
         self.remote = f"https://github.com/{repo}.git"
 
     def _api(self, path, method="GET", data=None, raw=False, issue_create=False):
+        if not raw and not issue_create:
+            try:
+                return github_client.github_request(self.token, method, "/" + path, body=data)[0]
+            except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+                self._request_error(error, "pull request", method)
         command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
         if issue_create:
             command.append("--include")
@@ -218,7 +223,7 @@ class GitHub(GitRemote):
     def _malformed(resource):
         return StageBlocked(f"GitHub returned a malformed {resource} response", "SCMFailed")
 
-    def _read_error(self, error, resource):
+    def _request_error(self, error, resource, method="GET"):
         code = "SCMFailed"
         if isinstance(error, HTTPError):
             status = error.code
@@ -233,15 +238,15 @@ class GitHub(GitRemote):
             finally:
                 error.close()
             if status == 401:
-                code, message = "SCMAuthRequired", "GitHub GET failed (HTTP 401); check publisher token"
+                code, message = "SCMAuthRequired", f"GitHub {method} failed (HTTP 401); check publisher token"
             elif status == 429 or status == 403 and limited:
-                message = f"GitHub GET rate limited (HTTP {status}); retry later"
+                message = f"GitHub {method} rate limited (HTTP {status}); retry later"
             elif status == 403:
-                code, message = "SCMAuthRequired", "GitHub GET failed (HTTP 403); check token scope"
+                code, message = "SCMAuthRequired", f"GitHub {method} failed (HTTP 403); check token scope"
             else:
-                message = f"GitHub GET failed (HTTP {status})"
+                message = f"GitHub {method} failed (HTTP {status})"
         elif isinstance(error, github_client.RedirectRefused):
-            message = "GitHub redirected a read away from https://api.github.com; request refused"
+            message = f"GitHub {method} redirect refused; request refused before forwarding"
         elif isinstance(error, HTTPException):
             message = "GitHub returned a malformed HTTP response; retry later"
         elif isinstance(error, (URLError, OSError)):
@@ -256,13 +261,13 @@ class GitHub(GitRemote):
         try:
             return github_client.github_request(self.token, "GET", "/" + path, params=params)[0]
         except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
-            self._read_error(error, resource)
+            self._request_error(error, resource)
 
     def _list(self, path, resource, params):
         try:
             return github_client.github_paginate(self.token, "/" + path, params)
         except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
-            self._read_error(error, resource)
+            self._request_error(error, resource)
 
     def _wrapped_pages(self, path, resource, params, key):
         records, total = {}, None
@@ -271,7 +276,7 @@ class GitHub(GitRemote):
                 data, headers = github_client.github_request(
                     self.token, "GET", "/" + path, params={**params, "per_page": 100, "page": page})
             except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
-                self._read_error(error, resource)
+                self._request_error(error, resource)
             if (not isinstance(data, dict) or not isinstance(data.get(key), list)
                     or type(data.get("total_count")) is not int or data["total_count"] < 0):
                 raise self._malformed(resource)
@@ -592,7 +597,7 @@ class GitHub(GitRemote):
             data = self._api(f"repos/{self.repo}/pulls", "POST", {
                 "title": issue.title, "body": body, "head": branch, "base": base, "draft": True,
             })
-        draft = self._draft(data)
+        draft = self._read_draft(data, "pull request")
         validate_draft(draft, self.repo, base, branch, issue)
         if draft.sha != sha:
             raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")

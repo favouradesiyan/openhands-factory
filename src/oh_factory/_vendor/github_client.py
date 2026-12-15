@@ -79,6 +79,9 @@ class RedirectRefused(ValueError):
 
 class _SameOriginRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never change a mutation into a GET or replay its body at a redirected endpoint.
+        if req.get_method() not in ("GET", "HEAD"):
+            raise RedirectRefused("GitHub write redirect refused")
         target = urlsplit(urljoin(req.full_url, newurl))
         if (target.scheme != "https" or target.hostname != "api.github.com"
                 or target.port not in (None, 443) or target.username is not None

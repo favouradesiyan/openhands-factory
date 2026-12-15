@@ -302,23 +302,24 @@ def test_real_github_auth_adapter_recovers_with_local_git_and_one_issue(autofix,
     router.add("/repos/owner/repo/pulls", lambda: [
         {**draft, "head": {**draft["head"], "sha": head(draft["head"]["ref"])}} for draft in drafts],
         {"state": "all", "head": f"owner:{branch}", "per_page": 100, "page": 1})
+    def request(token, method, path, params=None, **kwargs):
+        if method == "GET":
+            return router.request(token, method, path, params, **kwargs)
+        assert token == "credential-fixture-only" and method == "POST"
+        assert path == "/repos/owner/repo/pulls"
+        data = kwargs["body"]
+        assert data["draft"] is True
+        draft = {"number": 7, "html_url": "https://github.com/owner/repo/pull/7", "state": "open", "draft": True,
+                 "body": data["body"], "base": {"repo": {"full_name": "owner/repo"}, "ref": data["base"]},
+                 "head": {"repo": {"full_name": "owner/repo"}, "ref": data["head"], "sha": head(data["head"])}}
+        drafts.append(draft)
+        return draft, {}
+    monkeypatch.setattr("oh_factory._vendor.github_client.github_request", request)
     def wire(command, **kwargs):
-        if command[0] != "gh":
-            if command[0] == "git" and "push" in command and "refs/heads/factory/" in command[-1]:
-                pushes.append(command[-1])
-            return actual_run(command, **kwargs)
-        path = command[4]
-        if path == "repos/owner/repo/pulls" and command[-1] == "-":
-            assert "POST" in command
-            data = json.loads(kwargs["input"])
-            draft = {"number": 7, "html_url": "https://github.com/owner/repo/pull/7", "state": "open", "draft": True,
-                     "body": data["body"], "base": {"repo": {"full_name": "owner/repo"}, "ref": data["base"]},
-                     "head": {"repo": {"full_name": "owner/repo"}, "ref": data["head"], "sha": head(data["head"])}}
-            drafts.append(draft)
-            output = draft
-        else:
-            pytest.fail(f"unexpected offline GitHub request {path}")
-        return subprocess.CompletedProcess(command, 0, json.dumps(output), "")
+        assert command[0] != "gh", "draft publication must use the pinned transport"
+        if command[0] == "git" and "push" in command and "refs/heads/factory/" in command[-1]:
+            pushes.append(command[-1])
+        return actual_run(command, **kwargs)
     monkeypatch.setattr(subprocess, "run", wire)
     f.c.scms["demo"] = gh
     f = AutofixFactory(f.c, "demo", sandbox)
