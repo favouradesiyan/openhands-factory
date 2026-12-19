@@ -37,6 +37,38 @@ the same files. Losing ownership stops the worker before it can publish. Blocked
 issues remain for operator attention while `tick` can select other admitted issues;
 `submit` can retry a transient check or authentication failure.
 
+### Re-plan changed requirements
+
+For an unpublished standalone issue blocked with `RequirementsChanged`, inspect
+the current issue and generate an explicit retry manifest:
+
+```bash
+oh-factory retry -c examples/github.toml --project sandbox --issue 3 --plan > retry.json
+# Read the updated issue; fill in the nonempty "reason" field in retry.json.
+oh-factory retry -c examples/github.toml --project sandbox --issue 3 --manifest retry.json
+```
+
+The manifest binds the old/new issue snapshots, saved evidence, destination,
+configuration (including fallback profiles), checkout and consumed repair count.
+Keep it outside the agent checkout. Applying it consumes **one existing initial
+repair round**, retains the committed work and history, and runs fresh planning,
+plan review, implementation, checks and code review. The three normal plus two
+buffer limit is never reset. Dry-run still performs no publication.
+
+This recovery requires initial-repair v2 enrollment, a clean owned checkout,
+known contributors and no pending worker/check drain or saved interruption-recovery
+checkpoint. Resume/reconcile that lifecycle separately first. It excludes legacy or
+missing snapshots, feature/Jira-managed tasks, Autofix findings, publication
+intents, drafts and existing remote branches. Those require their own source or
+revision-ownership reconciliation. Polling never silently adopts new requirements.
+
+If the manifest becomes stale, inspect again. If the process stops **after** the
+new requirements are saved, use ordinary `submit` (or `tick`) to resume the pending
+revision; replaying the old manifest cannot spend a second round. Previous task,
+stage outputs, checks and approvals remain in the requirements receipt, and old
+review findings still need explicit dispositions against the new requirements.
+Credential-free tests cover these transitions; live provider acceptance is separate.
+
 ### Functional defect discovery
 
 Run `discover` as a one-shot OpenHands Automation or scheduled command. Add

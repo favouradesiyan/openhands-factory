@@ -131,7 +131,7 @@ GitLab reuses its pinned upstream transport; see below.
 
 ## Recovery and edge cases
 
-- **`RequirementsChanged`.** If an issue's title or body changes after intake, the factory blocks and will not publish against stale requirements. There is no automated re-plan yet: restore the original issue text to continue. A `retry` command is tracked in issue #15.
+- **`RequirementsChanged`.** If an issue's title or body changes after intake, the factory blocks and will not publish against stale requirements. Eligible unpublished standalone issues can use the [explicit retry manifest](delivery.md#re-plan-changed-requirements) to re-plan with fresh evidence and one charge to the existing repair budget. Published, feature/Jira, Autofix, legacy and uncertain-worker cases still require separate reconciliation; restoring the original issue text also retains the original requirements contract.
 - **Edited after publication.** `submit` checks the snapshot before anything else, so editing an already published issue moves the stored status from `published` to `blocked`; the recorded draft URL is kept.
 - **Commits.** Implementers leave changes uncommitted; the coordinator commits them, so the reviewed and published commit is always created by trusted code.
 

@@ -757,6 +757,64 @@ class StateStore:
         row = self.db.execute("SELECT data FROM deliveries WHERE job_id=?", (job_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    def requirements_checkpoint(self, job_id):
+        job = self.job(job_id)
+        stages = [dict(row) for row in self.db.execute(
+            "SELECT * FROM stages WHERE job_id=? ORDER BY seq", (job_id,))]
+        evidence = [self.delivery(job_id), dict(job) if job else None, stages]
+        return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+
+    def retry_requirements(self, job_id, owner, checkpoint, snapshot, task, reason):
+        """Retire one requirements revision without discarding work or replenishing its budget."""
+        from .errors import StageBlocked
+        with self.db:
+            self._owned((job_id, owner), job_id, begin="EXCLUSIVE")
+            data = self.delivery(job_id)
+            if (self.requirements_checkpoint(job_id) != checkpoint
+                    or self.feature_member(data["issue_identity"])
+                    or self.finding_for_issue(data["issue_identity"])):
+                raise StageBlocked("retry evidence or source association changed; inspect again",
+                                   "RequirementsRetryConflict")
+            policy = data["initial_repair"]
+            if len(policy["receipts"]) >= policy["limit"]:
+                raise StageBlocked("initial delivery exhausted its persisted repair budget",
+                                   "InitialRepairBudgetExhausted")
+            rows = {r["stage"]: dict(r) for r in self.db.execute(
+                "SELECT * FROM stages WHERE job_id=?", (job_id,))}
+            policy["receipts"].append({
+                "key": checkpoint, "round": len(policy["receipts"]) + 1,
+                "phase": "normal" if len(policy["receipts"]) < 3 else "buffer",
+                "stage": "requirements", "kind": "requirements", "at": time.time(),
+                "input": {"from_snapshot": data["issue_snapshot"], "to_snapshot": snapshot,
+                          "task": data["task"], "reason": reason},
+                "checks": data.get("checks"), "reviewed_sha": data.get("reviewed_sha"),
+                "snapshots": rows,
+                "checkpoint": {k: policy[k] for k in ("active", "commit_intent", "revise_from") if k in policy},
+            })
+            if len(json.dumps(policy["receipts"], ensure_ascii=False)) > 200_000:
+                raise StageBlocked("complete requirements history exceeds the prompt budget",
+                                   "InitialRepairHistoryTooLarge")
+            for key in ("active", "commit_intent", "revise_from", "clean_retry"):
+                policy.pop(key, None)
+            data.update(task=task, issue_snapshot=snapshot, status="pending", error=None, error_code=None,
+                        updated_at=time.time())
+            for key in ("checks", "reviewed_sha", "interrupted_error"):
+                data.pop(key, None)
+            # Attempts, effective contributor identities and their original evidence remain intact.
+            self.db.execute(
+                "UPDATE stages SET status='pending',conversation_id=NULL,evidence_id=NULL,output=NULL,"
+                " input_sha=NULL,model=NULL,model_identity_source=NULL,tokens=NULL,cost=NULL,log_path=NULL,"
+                " models=CASE WHEN role IN ('planner','implementer') THEN models ELSE '[]' END,"
+                " started_at=NULL,finished_at=NULL,fallback_reason=NULL,error=NULL,error_code=NULL,updated_at=?"
+                " WHERE job_id=?", (time.time(), job_id))
+            self.db.execute("DELETE FROM stage_baselines WHERE job_id=?", (job_id,))
+            self.db.execute("UPDATE jobs SET task=? WHERE job_id=?", (task, job_id))
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            self.db.execute("UPDATE runs SET status='pending',current_stage='planner',finished_at=NULL,"
+                            " error=NULL,error_code=NULL,updated_at=? WHERE job_id=?", (time.time(), job_id))
+            self._check_owner((job_id, owner))
+            return data
+
     def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None) -> None:
         now = time.time()
         data.setdefault("created_at", now)

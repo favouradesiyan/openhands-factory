@@ -122,7 +122,7 @@ accepted there. The delivery coordinator constructs its own evidence-bound promp
 | `branch_prefix` | `factory/` | Reserved bot prefix ending `/`; letters/digits/underscore/hyphen; no `codex` |
 | `checks` | `[]`; nonempty for SCM | Shell commands in the isolated checkout, using the [minimal check environment](security.md#credentials-and-environment). Keep output well under 200,000 characters so review prompts fit the redaction bound |
 | `check_timeout` | `600`, >0 seconds | Timeout for each check invocation |
-| `initial_max_repairs` | `5`, 0–5 | Shared initial repair reservations: three normal plus two buffer; `0` opts out for new deliveries |
+| `initial_max_repairs` | `5`, 0–5 | Shared initial repair reservations, including explicit requirements retries: three normal plus two buffer; `0` opts out for new deliveries |
 | `lease_seconds` | `120`, ≥1 | Owned renewable delivery lease duration |
 | `max_active` | `2`, ≥1 | Capacity for this actual target project |
 | `feature` | Defaults below | Feature graph policy |
