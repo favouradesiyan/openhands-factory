@@ -51,3 +51,12 @@ two-value return contract are unchanged. The factory uses `github_request`,
 `github_paginate` and `GitHubRepository.dependencies_complete`; it never constructs
 `GitHubRepository` or invokes credential discovery. Verification is credential-free;
 live GitHub acceptance remains a later maintainer step.
+
+`skills/factory-code-review/SKILL.md` adapts `skills/code-review/SKILL.md`
+from the same extensions pin `c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8`
+(MIT; see LICENSE). The decision standard and review workflow are reused.
+Local changes rename the skill/trigger, restrict it to supplied/local exact-commit
+pre-publication evidence, forbid edits and remote actions, and retain the factory's
+`VERDICT` contract. Human-review gates reject automatic approval. Upstream hosting,
+dependency-update policy, risk summary, output and PR-comment footer sections are
+omitted because they belong to subsequent hosted review, not this stage.

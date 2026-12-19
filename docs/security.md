@@ -8,6 +8,17 @@ and use network access. A role prompt saying “do not push” is an instruction
 an OS permission boundary. Untrusted repository content, tests and issue text can
 influence model behavior; branch protection alone does not protect the host.
 
+## Bundled review guidance
+
+Delivery code reviews load only the packaged, pinned `factory-code-review` skill
+through the SDK. Its prompt requires read-only local evidence and forbids provider,
+SCM and publication calls. Skill text is guidance, not a sandbox: existing process,
+credential, worktree and reviewed-commit safeguards remain necessary. The skill
+adds no MCP servers or secrets. ACP copies are stored with conversation evidence,
+not in the reviewed worktree. This context disables SDK user/public/project skill
+auto-loading; it does not disable native ACP client settings or repository instructions.
+See [interop](interop.md) for scope and the distinct feedback-verifier contract.
+
 ## Credentials and environment
 
 Config contains credential-variable **names**. Load values through an approved

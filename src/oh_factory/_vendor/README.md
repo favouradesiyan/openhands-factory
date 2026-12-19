@@ -25,3 +25,9 @@ watchdog, and uses the generic selector with numeric app IDs for check grouping.
 
 The Jira extracts provide ADF text and comment payloads, ready-ticket JQL and
 timestamp handling for the factory's explicit and polled Jira intake.
+
+The bundled `factory-code-review` skill adapts the pinned upstream code-review
+standard for the factory's local exact-commit review. The SDK loads the packaged
+`SKILL.md`; no runtime download or custom skill parser is used. Preserve the local
+verdict, read-only and pre-publication scope when updating it. See NOTICE.md for
+provenance and docs/interop.md for the activation boundary.

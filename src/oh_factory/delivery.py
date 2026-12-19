@@ -1067,6 +1067,7 @@ class Delivery:
                 result = self.c.execute_stage(
                     self.name, job_id, stage, prompt, workspace,
                     independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
+                    code_review=stage == "diff_reviewer",
                 )
             except Exception as exc:
                 if isinstance(exc, StateReconciliationError):

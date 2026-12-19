@@ -205,7 +205,7 @@ class Coordinator:
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None,
                       executor_factory=None, require_effective_model=False, discovery_retry=False,
-                      independent_conversation=None, discovery_metadata=None):
+                      independent_conversation=None, discovery_metadata=None, code_review=False):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
         self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
@@ -213,7 +213,7 @@ class Coordinator:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease,
                                        executor_factory, require_effective_model, discovery_retry,
-                                       independent_conversation, discovery_metadata)
+                                       independent_conversation, discovery_metadata, code_review)
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
             if code == "LeaseLost":
@@ -228,7 +228,7 @@ class Coordinator:
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
                        independent_from=None, require_independent=False, lease=None,
                        executor_factory=None, require_effective_model=False, discovery_retry=False,
-                       independent_conversation=None, discovery_metadata=None):
+                       independent_conversation=None, discovery_metadata=None, code_review=False):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -352,6 +352,10 @@ class Coordinator:
                         executor = (executor_factory or self.executor_factory)(name, profile, env)
                     if isinstance(executor, (AcpExecutor, ApiExecutor)):
                         executor.independent_models = forbidden
+                        if code_review:
+                            from .review_skills import code_review_context
+                            executor.agent_context = code_review_context()
+                            attempt_prompt += "\n\nUse /factory-code-review for this exact-commit review."
                     if isinstance(executor, AcpExecutor):
                         executor.before_prompt = lease.check if lease else None
                         def checkpoint_metadata(data):
