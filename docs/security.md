@@ -1,5 +1,13 @@
 # Security and trust boundary
 
+Explicit `retry --manifest` authorizes a new requirements snapshot for a narrow
+unpublished standalone delivery. The trusted operator must inspect that issue;
+hashes bind the choice but do not make issue content trusted. Admission retains
+the existing work and contributor identities, consumes the persisted repair
+budget, and retires old approvals/checks. It requires clean, quiescent owned work
+and rejects publication intents, unknown writers, and special-source provenance.
+The manifest is not a worker-drain proof or authority to overwrite remote work.
+
 [Documentation index](README.md) · [Usage](usage.md) · [Architecture](architecture.md)
 
 Run the factory only on a trusted, dedicated account or managed runner. Local agent
