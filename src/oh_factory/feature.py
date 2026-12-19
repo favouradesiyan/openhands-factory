@@ -312,6 +312,9 @@ class FeatureFactory:
         marker = f"<!-- oh-factory feature-task: {token} -->"
         scm = self.c.scm(project)
         found = scm.find_issue(marker)
+        if saved["spec"].get("jira") and p.scm == "gitlab":
+            # Quote every physical line so Jira prose cannot execute GitLab quick actions.
+            body = "\n".join("> " + line for line in body.splitlines())
         expected_body = body + "\n\n" + marker
         if found and (found.title != title or found.body != expected_body):
             raise StageBlocked("marked tracker object changed before reconciliation", "RequirementsChanged")

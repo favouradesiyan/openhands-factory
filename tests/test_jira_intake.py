@@ -57,12 +57,6 @@ def test_approved_spec_root_rejected_before_initial_claim(delivery):
     assert len(store.features()) == 1
 
 
-PENDING_GITLAB_JIRA = pytest.mark.skip(
-    reason="Pending #9: GitLab Jira mirrors need quick-action and approval-policy acceptance; "
-           "the shared numeric destination guard does not enable these targets")
-
-
-@PENDING_GITLAB_JIRA
 def test_gitlab_parent_and_child_mirror_text_cannot_set_labels(delivery, monkeypatch):
     from dataclasses import replace
 
@@ -209,7 +203,7 @@ def jira_item(issue_id, key, *, parent=None, children=(), components=(), kind="S
 
 
 @pytest.mark.parametrize("shape", ["standalone", "mixed-parent"])
-def test_gitlab_destination_deferred_before_claim(delivery, shape):
+def test_unverified_gitlab_destination_refused_before_claim(delivery, monkeypatch, shape):
     from oh_factory.feature import FeatureFactory
     from oh_factory.jira import import_verified_snapshot
     from test_feature import Tracker
@@ -221,7 +215,15 @@ def test_gitlab_destination_deferred_before_claim(delivery, shape):
     demo.jira_comments = True
     cfg.projects["lab"] = demo.model_copy(update={
         "scm": "gitlab", "repo": "group/lab", "gitlab_api_url": "https://gitlab.example/api/v4"})
-    trackers = {"demo": Tracker(), "lab": Tracker("group/lab")}
+    from oh_factory.gitlab import GitLab
+    lab = GitLab("group/lab", "TOKEN", "https://gitlab.example/api/v4", env={"TOKEN": "fixture"})
+    calls = []
+    def unresolved(method, path, **kwargs):
+        calls.append((method, path))
+        assert method == "GET" and path == "/projects/group%2Flab"
+        return {"id": True}
+    monkeypatch.setattr(lab.transport, "request", unresolved)
+    trackers = {"demo": Tracker(), "lab": lab}
     coordinator.scms.update(trackers)
     if shape == "standalone":
         items = [jira_item("10010", "PAY-10", components=["42"])]
@@ -236,12 +238,11 @@ def test_gitlab_destination_deferred_before_claim(delivery, shape):
             routes={("PAY", None): "demo", ("PAY", "42"): "lab"},
             initial=items, final=items, post_comment=posts.append,
         )
-    assert blocked.value.code == "DestinationUnsupported"
-    assert "#9" in str(blocked.value) and "lab" in str(blocked.value)
+    assert blocked.value.code == "SourceMismatch"
+    assert calls == [("GET", "/projects/group%2Flab")]
     assert store.db.execute("SELECT count(*) FROM jira_sources").fetchone()[0] == 0
     assert store.features() == [] and not posts and not agents.calls
-    for target in trackers.values():
-        assert target.writes == target.pushes == target.creates == 0
+    assert trackers["demo"].writes == trackers["demo"].pushes == trackers["demo"].creates == 0
 
 
 @pytest.mark.parametrize("retry", ["equal", "still-incomplete", "changed", "ambiguous"])

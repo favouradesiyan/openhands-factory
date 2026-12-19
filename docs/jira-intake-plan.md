@@ -1,10 +1,41 @@
-# Jira Story and Epic intake · issue #9 (independent GitHub phase)
+# Jira Story and Epic intake · issue #9
 
-Current follow-up: #27 supplies shared numeric GitLab delivery and Feature mirror
-bindings. It does not enable Jira-to-GitLab intake: quick-action and approval-policy
-acceptance remains part of #9. The historical planning references to a pending #27
-below describe the original phase boundary. The direct numeric mirror adapter
-probes now run; the Jira GitLab approval probe remains explicitly skipped.
+## Current implementation
+
+GitHub intake and shared GitLab numeric destinations are implemented. Jira routes
+now accept GitLab projects and mixed-provider graphs. Each GitLab route records the
+normalized API origin and numeric project ID before source claims, and rechecks it
+on resume. Duplicate aliases and unverified numeric destinations fail before any
+mirror or agent work. Existing historical blocks are preserved for reconciliation.
+
+GitLab parent and child mirror descriptions quote every physical line of Jira text
+before the reconciliation marker is appended. The saved specification keeps its
+original text. Parent-label approval is mandatory; neither a Jira ready label nor
+an `approved` field grants authority. The existing Feature mirror ledger handles
+uncertain creates and restarts without blind reposting. Unknown GitLab create
+errors remain uncertain; this change does not add a provider-specific retry policy.
+See [security and pinned extractor evidence](security.md) and
+[current setup instructions](features.md#jira-cloud-intake).
+
+Reuse: the existing pinned GitLab transport, numeric adapter, Feature destination
+binding, mirror ledger, approval checks and Delivery remain unchanged. The upstream
+Jira skill targets GitHub; it supplies the existing intake conventions but not the
+cross-provider binding or safe GitLab text projection. New code only admits verified
+GitLab routes and projects Jira mirror text; no new scheduler, publisher or parser.
+
+Credential-free coverage includes verified Story/Epic imports, mixed providers,
+CR/LF and Markdown command forms, exact source retention, approval revocation,
+replay, numeric alias reassignment and lost parent/child create responses. The
+previous Jira quick-action probe now runs. **Live Jira hierarchy/visibility and
+comment acceptance, GitLab quick-action behavior, and verified publication on the
+selected deployment remain open acceptance gates.** Sites stay disabled until that
+evidence is recorded; this change does not activate a site or runtime.
+
+## Historical GitHub-phase plan
+
+The sections below preserve the original plan and its baseline findings. References
+to pending #27, GitLab deferral or skipped probes describe that earlier boundary;
+the current contract and remaining gates are above.
 
 This phase implements one Jira Cloud intake path that ends at the existing Feature import. A parentless leaf Story becomes a one-task feature. A Story with subtasks, or an Epic, becomes one feature that owns its direct children. Both kinds of feature enter the existing Delivery pipeline through feature-tick. The planning baseline is f3ab934, which includes #3, #4, #5, #6 and #12. This design does not depend on #7 (Autofix) or #8 (packaging). It also does not assume the unmerged #16 fallback in draft PR24. [Issue #9](https://github.com/favouradesiyan/openhands-factory/issues/9) · [Factory recipes in #1](https://github.com/favouradesiyan/openhands-factory/issues/1)
 

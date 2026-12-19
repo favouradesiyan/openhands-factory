@@ -223,6 +223,10 @@ Under `[[jira.NAME.routes]]`:
 | `component_id` | Unset | Optional positive numeric ID string |
 | `project` | Required | Existing SCM project name in this TOML |
 
-Duplicate routes and duplicate site origins are rejected. The current intake
-supports GitHub-mapped work; a schema-valid GitLab route does not make that Jira
-delivery combination supported.
+Duplicate routes and duplicate site origins are rejected. Jira routes can target
+GitHub or GitLab projects, including both in one graph. GitLab targets require a
+unique verified API origin and numeric project ID before source claims. Keep
+`parent-label` approval on the root: Jira fields cannot grant approval. GitLab
+mirror descriptions quote Jira text to prevent quick actions; original source
+requirements are retained. Site-specific live acceptance and GitLab publication
+verification remain required before enabling unattended delivery.

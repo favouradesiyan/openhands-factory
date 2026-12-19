@@ -63,9 +63,12 @@ def resolve_route(routes, item):
 def target(factory, name):
     p = factory._project(name)
     if p.scm == "gitlab":
-        raise StageBlocked(f"Jira project target {name} requires the deferred #9 GitLab mirror "
-                           "and approval-policy acceptance",
-                           "DestinationUnsupported")
+        destination = factory.c.scm(name).canonical_repo
+        mapped, _ = factory._mapped(destination, "gitlab")
+        if mapped != name:
+            raise StageBlocked(f"GitLab repository for {name} has multiple delivery mappings",
+                               "RepoMappingAmbiguous")
+        return [name, p.scm, p.repo, p.base_branch, destination]
     peers = [n for n, cfg in factory.c.config.projects.items()
              if cfg.scm == "github" and cfg.repo.lower() == p.repo.lower()]
     if len(peers) != 1:

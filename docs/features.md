@@ -125,7 +125,7 @@ must be reconciled against its exact marker before another create is allowed.
 
 GitLab delivery still requires the verified project-token publication contract;
 numeric REST binding alone does not make a Git URL immutable. Native Epic discovery
-and Jira-to-GitLab enablement remain separate work. Automated tests use local Git,
+remains separate work; Jira intake reuses these numeric mirror bindings. Automated tests use local Git,
 fake SCM and the fixture ACP server; they do not prove live GitLab enforcement.
 
 ## Jira Cloud intake
@@ -151,10 +151,15 @@ claimed roots can be checked again without using a new handoff slot.
 
 The route maps the Jira project key and optional component ID to the name of
 an existing factory project. A component match takes precedence over a project
-default. Multiple distinct matching targets, a missing mapping, and a GitLab
-target block the entire graph. GitLab Jira mirror and approval-policy acceptance
-remain deferred under [#9](https://github.com/favouradesiyan/openhands-factory/issues/9).
-The shared numeric identity guard does not enable that integration. Existing
+default. Multiple distinct matching targets or a missing mapping block the entire
+graph. GitHub and GitLab targets can share one graph. Before any Jira source is
+claimed, each GitLab route must resolve uniquely to its API origin and numeric
+project ID. This identity is saved with the route and rechecked on replay.
+Jira text in GitLab parent and child descriptions is quoted line by line, so it
+cannot issue GitLab quick actions such as adding approval or ready labels. The
+original requirements remain unchanged in the saved specification. Mirrors carry
+no labels; a maintainer must approve the parent and mark children ready.
+
 GitLab deliveries use the shared publication guards; new enabled deliveries and direct
 Git pushes are currently restricted until a server-enforced destination is verified
 (see the [GitLab restriction](../README.md#gitlab-issue-to-draft-mr)).
@@ -192,10 +197,10 @@ project = "ledger"
 ```
 
 Jira dependency edges come from the configured link IDs and directions.
-An external Jira prerequisite needs an existing, bound GitHub delivery.
+An external Jira prerequisite needs an existing, bound SCM delivery.
 Feature uses the root project's `parent-label` approval policy and each child
 project's ready label. Jira's ready label affects discovery only. The opt-in
-`feature.tracker_writes` controls GitHub mirror creation on each target, and
+`feature.tracker_writes` controls SCM mirror creation on each target, and
 the existing publication policy controls pushes and drafts.
 
 A parent prerequisite applies to its children. A prerequisite inside the same
