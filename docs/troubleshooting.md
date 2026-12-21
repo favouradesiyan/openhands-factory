@@ -129,6 +129,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. |
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. |
+| `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
 | `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
 | `DraftMismatch` | Existing draft differs in source, base, branch, state or SHA. Inspect the remote artifact and reconcile ownership explicitly. |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |

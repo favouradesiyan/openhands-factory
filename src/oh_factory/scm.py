@@ -575,6 +575,26 @@ class GitHub(GitRemote):
         except (AttributeError, TypeError, KeyError, ValueError):
             raise self._malformed("feedback") from None
 
+    def publish_status(self, sha, context, state, description):
+        if (not re.fullmatch(r"[0-9a-f]{40}", sha)
+                or context not in {"software-factory/tests", "software-factory/review"}
+                or state not in {"success", "pending"}
+                or not re.fullmatch(r"Factory evidence [0-9a-f]{64}", description)):
+            raise StageBlocked("invalid watchdog status input", "WatchdogStatusFailed")
+        try:
+            data = github_client.github_request(self.token, "POST", f"/repos/{self.repo}/statuses/{sha}",
+                body={"context": context, "state": state, "description": description}, expected_status=201)[0]
+            if (not isinstance(data, dict) or type(data.get("id")) is not int or data["id"] <= 0
+                    or data.get("context") != context or data.get("state") != state
+                    or data.get("description") != description):
+                raise ValueError("invalid status response")
+        except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+            if isinstance(error, HTTPError):
+                error.close()
+            raise StageBlocked("GitHub status write is unconfirmed; check Commit statuses write permission "
+                               "and retry the handoff", "WatchdogStatusFailed") from None
+        return data["id"]
+
     def publish(self, issue, base, branch, sha, body):
         existing = self.find_draft(branch)
         if existing:

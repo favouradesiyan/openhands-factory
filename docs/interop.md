@@ -96,11 +96,36 @@ non-draft, mergeable PR, a current base, passing CI, and successful
 `software-factory/tests` and `software-factory/review` statuses on the exact head.
 Other reported commit statuses must also pass.
 
-**No producer of `software-factory/tests` or `software-factory/review` exists yet
-in this factory or the audited relevant station bundles.** A later upstream review
-does not automatically publish those statuses. Configuring the branch prefix and
-running the reviewer therefore does not complete an automatic merge handoff.
-Status publishing is tracked in a follow-up issue.
+For GitHub projects, opt in with `watchdog_statuses = true` alongside
+`publication = "enabled"`. The trusted coordinator publishes
+`software-factory/tests` from passing configured local checks and
+`software-factory/review` from independent exact-commit review, after validating
+the owned remote draft and current admission. Give its token **Commit statuses:
+write** permission ([GitHub API contract](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status)).
+These statuses attest local evidence, not remote CI or a later upstream review.
+
+Acknowledged statuses are saved per commit and evidence digest. Interrupted writes
+resume through normal `tick`/`submit` without replaying agents or republishing the
+PR. A lost response can create a duplicate status record for the same context and
+SHA; GitHub uses the latest state. Repeated lost responses can eventually reach
+GitHub's per-context limit, so investigate persistent `WatchdogStatusFailed`
+instead of spinning an unbounded retry loop.
+
+Trusted unresolved feedback makes the review status pending before verification.
+Dismissed/obsolete feedback restores success only when no other known finding
+remains unresolved. Confirmed/exhausted findings keep it pending; a repaired commit
+needs its own fresh checks, review and statuses. Dry-run and the default disabled
+setting make no status writes. Autofix deliveries are excluded from this handoff
+because discovery freshness needs additional lifecycle integration.
+
+Draft readiness remains a human decision. Mark ready only after a successful
+handoff and feedback reconciliation. Existing maintainer protection stops factory
+writes once the PR is ready; do not expect continued draft-repair coordination
+on a ready PR. Statuses are historical attestations: future issue edits, new
+feedback, downtime, or failed withdrawal writes cannot retroactively invalidate a
+success already on GitHub. Pause the external watchdog during recovery/incidents.
+No live watchdog merge acceptance or unattended runtime activation is claimed by
+the credential-free tests for this integration.
 
 ## Revision ownership and retained custom code
 

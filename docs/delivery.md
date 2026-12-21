@@ -18,6 +18,8 @@ explicit model IDs and check commands for your sandbox. Install `git` and `gh`
 (required for publication, issue creation and job logs; JSON reads use the pinned
 in-process transport) and export the configured publisher token and agent API keys on the trusted runner.
 The publisher needs issue/PR read access, contents write, and pull-request write.
+Opt-in `watchdog_statuses = true` also requires Commit statuses write; normal
+`tick`/`submit` reconciles interrupted status handoffs. See [watchdog handoff](interop.md#after-the-factory-review-and-delivery-watchdog) before enabling an external merge watchdog.
 `workspace` is the parent of isolated task checkouts, not a checkout to modify.
 Keep both the SQLite database and workspaces on persistent disk.
 
