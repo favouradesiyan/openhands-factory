@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 import uuid
+from copy import deepcopy
 from threading import local
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -671,8 +672,11 @@ class StateStore:
                  | {"attempt": row["attempts"]} for row in rows
                  if row["job_id"] == job_id or _feedback_parent(row["job_id"]) == job_id]
         checks = (self.delivery(job_id) or {}).get("checks", {})
-        if checks.get("status") == "running":
-            items.append({"checks": True, **{k: checks.get(k) for k in ("run_id", "sha", "commands")}})
+        if checks.get("status") == "running" or checks.get("timed_out"):
+            item = {"checks": True, **{k: checks.get(k) for k in ("run_id", "sha", "commands")}}
+            if checks.get("timed_out"):
+                item["timed_out"] = True
+            items.append(item)
         return items
 
     def recovery_pending(self, job_id, data):
@@ -722,6 +726,8 @@ class StateStore:
                 data.setdefault("recoveries", []).append(data.pop("recovery"))
             for item in manifest["items"]:
                 if item.get("checks"):
+                    receipt["checks"] = deepcopy({k: v for k, v in data["checks"].items() if k != "reconciled"})
+                    data["checks"].pop("timed_out", None)
                     data["checks"].update(status="interrupted", reconciled=receipt)
                     continue
                 jid, stage = item["job_id"], item["stage"]

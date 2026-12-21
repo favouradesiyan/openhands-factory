@@ -456,8 +456,9 @@ preview without verification turns, edits, consumed attempts or remote writes.
 Initial unpublished delivery still runs locally as before. See the
 [reuse survey and implementation boundary](feedback-plan.md).
 
-Interrupted delivery stages and checks now require `reconcile-interrupted` before retry,
-including after Ctrl-C. Follow the manifest and explicit worker-drain procedure in
+Interrupted delivery stages and checks require `reconcile-interrupted` before retry,
+including after Ctrl-C or a check timeout. This includes zero-budget/legacy deliveries and
+repairs of published drafts. Follow the manifest and explicit worker-drain procedure in
 [usage](usage.md). Reconciliation preserves the existing repair budget and attempt history;
 it does not prove executor shutdown automatically. Changed fingerprints must be restored
 before resuming, and fresh discovery evidence waits until recovery has advanced.
@@ -468,6 +469,13 @@ branch and checked SHA before generating a new manifest; mismatches are rejected
 settling the work. Reconciliation also settles interrupted feedback child runs as blocked.
 Recovery receipts snapshot the current stage and reference the original attempt history,
 which stays in the attempts table; repeated recovery does not copy earlier receipts recursively.
+For checks, the receipt preserves the prior checkpoint, including its failed status,
+timeout marker and result output. Timed-out manifest items include `timed_out: true`;
+a manifest from before the timeout cannot settle it. Only an accepted reconciliation
+clears the active timeout and makes fresh checks eligible. Completed agent stages and
+repair budgets remain intact. Stopping the process group does not establish that detached
+descendants exited; operators must independently confirm their shutdown. This is explicit
+recovery, not automatic executor drain or the remaining live handoff acceptance under #26.
 
 
 The GitHub JSON transport change has credential-free verification only; live GitHub

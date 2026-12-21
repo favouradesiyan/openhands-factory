@@ -211,13 +211,19 @@ and work claimed by another worker remain ordinary skips.
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
 
-For `WorkspaceDrainRequired` on interrupted stages/checks, confirm the coordinator and all
+For `WorkspaceDrainRequired` on interrupted stages/checks (including timed-out checks), confirm the coordinator and all
 executor children exited, retain their logs/findings, generate a `reconcile-interrupted --plan`
 manifest, add explicit worker-drain evidence and the findings choice for every stage, apply
 with `--manifest`, then submit the same job without editing its checkout. See
 [usage](usage.md). Reviewer/enrolled checkout changes must first be reconciled manually;
 partial writer files and unknown author evidence are retained. Fingerprint mismatch after a
 receipt requires restoring that fingerprint; the original drain receipt remains usable.
+Keep `timed_out: true` on a timed-out check's manifest item. Terminating a process group
+may leave detached descendants alive; independently drain them before recording evidence.
+This recovery is available for initial deliveries, zero-budget/legacy jobs and published
+PR repairs. It retains the failed check output in a recovery receipt, preserves the repair
+budget and completed agent stages, and requires a fresh check run. Repeated submission
+without that evidence remains blocked; increasing retry limits cannot establish shutdown.
 An unsupported directory or submodule also raises `WorkspaceDrainRequired`: reconciliation
 cannot fingerprint its contents safely. Preserve the checkout and history for manual
 reconciliation; do not delete nested work or reset state to bypass the refusal.
