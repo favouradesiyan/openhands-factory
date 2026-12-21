@@ -190,6 +190,7 @@ class Project(_Model):
     base_branch: str = "main"
     ready_label: str = "factory:ready"
     publication: Literal["dry-run", "enabled"] = "dry-run"
+    watchdog_statuses: bool = False
     branch_prefix: str = "factory/"
     checks: list[str] = Field(default_factory=list)
     check_timeout: float = Field(default=600, gt=0)
@@ -218,6 +219,8 @@ class Project(_Model):
 
     @model_validator(mode="after")
     def _delivery(self):
+        if self.watchdog_statuses and self.scm != "github":
+            raise ValueError("watchdog_statuses requires GitHub delivery")
         if self.scm:
             if self.scm == "github":
                 if not self.repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", self.repo):

@@ -261,3 +261,19 @@ There is no supported manual association override for an edited marked issue or
 a legacy tokenless intent without an exact match; their capacity stays reserved.
 Only the adapter's typed `MirrorCreateRejected` proof settles a definite rejection
 without operator attestation. Other provider failures retain the pending receipt.
+
+## Watchdog status credentials and evidence
+
+Opt-in GitHub `watchdog_statuses` writes use only the trusted publisher token,
+with Commit statuses write permission. The pinned transport rejects redirects
+for these POSTs. Agents receive no status credentials or publication capability.
+Only fixed context names, immutable SHAs and a digest of local evidence leave the
+coordinator; no check output, task text or secrets appear in status descriptions.
+Before each write, the coordinator checks lease ownership, local evidence,
+independent model identities, current issue admission and the owned remote draft.
+
+The statuses are evidence attestations, not authorization to merge. The external
+watchdog must still enforce readiness, base currency and CI. Read the
+[handoff limits](interop.md#after-the-factory-review-and-delivery-watchdog): a
+network failure or stopped factory cannot withdraw an earlier remote success.
+Keep PRs draft and pause the watchdog while resolving such incidents.

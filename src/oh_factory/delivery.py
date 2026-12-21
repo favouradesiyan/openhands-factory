@@ -213,7 +213,8 @@ class Delivery:
             dependency_retry = (data and self.project.scm == "github"
                                 and data.get("error_code") in {"DependencyPending", "DependencyUnavailable"}
                                 and not self.store.feature_member(self.c.issue_identity(self.name, issue.number)))
-            if (data and data["status"] == "blocked" and data.get("error_code") not in {"MRNotReady", "HierarchyIncomplete"}
+            if (data and data["status"] == "blocked" and data.get("error_code") not in {
+                    "MRNotReady", "HierarchyIncomplete", "WatchdogStatusFailed"}
                     and not (resume or checkout_interrupted or initial_resume or dependency_retry)):
                 if not self.can_refresh_finding(data, job_id):
                     continue
@@ -225,7 +226,8 @@ class Delivery:
                 continue
             reservation = None
             try:
-                if data and data["status"] == "published" and not data.get("error_code") and not data.get("feedback_pending"):
+                if (data and data["status"] == "published" and not data.get("error_code")
+                        and not data.get("feedback_pending") and not self.project.watchdog_statuses):
                     try:
                         draft = self._owned_remote(issue, data, {data["reviewed_sha"]})
                         snapshot = self.scm.feedback(draft, self.project.feedback.review_bots)
@@ -1129,7 +1131,8 @@ class Delivery:
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
-        if not data.get("repair") and (data["status"] == "published" or data.get("feedback_pending")):
+        if not data.get("repair") and (data["status"] == "published" or data.get("feedback_pending")
+                                       or data.get("error_code") == "WatchdogStatusFailed"):
             if not self._feedback(job_id, issue, data, lease):
                 return
         repair = data.get("repair")
@@ -1398,6 +1401,70 @@ class Delivery:
         data.pop("restart_remote_sha", None)
         data.pop("auth_recovery", None)
         self.store.save_delivery(job_id, data, owner=lease.owner)
+        self._watchdog_statuses(job_id, issue, data, lease)
+
+    def _watchdog_statuses(self, job_id, issue, data, lease):
+        if (not self.project.watchdog_statuses or self.project.publication != "enabled"
+                or self.project.scm != "github" or data.get("autofix_fingerprint")):
+            return
+        if (not data.get("draft_url") or data.get("publication_intent") or data.get("repair")
+                or not self._review_checkpoint(data, job_id)):
+            raise StageBlocked("settled exact-commit evidence is required for watchdog handoff", "PublicationBlocked")
+        sha, checks = data["reviewed_sha"], data["checks"]
+        review = next(r for r in self.store.stages(job_id) if r.stage == "diff_reviewer")
+        workspace = Path(data["workspace"])
+        evidence = hashlib.sha256(json.dumps({"checks": checks, "review": review.evidence_id,
+            "input": review.input_sha, "output": review.output, "models": review.models},
+            sort_keys=True).encode()).hexdigest()
+        status = data.get("watchdog_statuses", {})
+        if status.get("sha") != sha or status.get("evidence") != evidence:
+            status = data["watchdog_statuses"] = {"sha": sha, "evidence": evidence}
+        for name in ("tests", "review"):
+            context = f"software-factory/{name}"
+            with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+                draft = self._owned_remote(issue, data, {sha})
+                state = "success"
+                if name == "review":
+                    snapshot = self.scm.feedback(draft, self.project.feedback.review_bots)
+                    if snapshot.sha != sha:
+                        raise StageBlocked("watchdog feedback differs from reviewed SHA", "HeadMismatch")
+                    receipts = data.get("feedback_receipts", {})
+                    unresolved = any(f.trusted(draft, self.project.feedback.review_bots)
+                                     and self._awaits_feedback(receipts, f.key) for f in snapshot.findings)
+                    unresolved |= any(r.get("status") in {"confirmed", "exhausted", "verifying"}
+                                      and r.get("finding", {}).get("sha") == sha for r in receipts.values())
+                    state = "pending" if unresolved else "success"
+                    lease.check()
+                    self._owned_remote(issue, data, {sha})
+                if status.get(name, {}).get("state") == state and not status[name].get("pending"):
+                    continue
+                # Save before POST: a lost pending reply must not leave an old success cache usable.
+                status[name] = {"state": state, "pending": True}
+                self._save_watchdog_receipt(job_id, data, lease)
+                lease.check()
+                identifier = self.scm.publish_status(sha, context, state, f"Factory evidence {evidence}")
+                lease.check()
+                self._owned_remote(issue, data, {sha})
+                status[name] = {"state": state, "id": identifier}
+                self._save_watchdog_receipt(job_id, data, lease)
+
+    def _save_watchdog_receipt(self, job_id, data, lease):
+        try:
+            self.store.save_delivery(job_id, data, owner=lease.owner)
+        except (StageBlocked, StateReconciliationError):
+            raise
+        except Exception:
+            # The save may have committed: never let failure handling restore an older acknowledgement.
+            try:
+                saved = self.store.delivery(job_id)
+                if saved is None:
+                    raise ValueError("missing delivery")
+            except Exception as exc:
+                raise StateReconciliationError("cannot reconcile watchdog status receipt") from exc
+            data.clear()
+            data.update(saved)
+            raise StageBlocked("watchdog receipt save was interrupted; retry the handoff",
+                               "WatchdogStatusFailed") from None
 
     @staticmethod
     def _repair_heads(data):
@@ -1438,6 +1505,7 @@ class Delivery:
             data["feedback_preview"] = [asdict(f) for f in candidates.values()]
             self.store.save_delivery(job_id, data, owner=lease.owner)
             return False
+        self._watchdog_statuses(job_id, issue, data, lease)
         data.pop("feedback_preview", None)
         receipts = data.setdefault("feedback_receipts", {})
         key = data.get("feedback_pending")
@@ -1456,6 +1524,7 @@ class Delivery:
             if key is None:
                 data.update(status="published", error=None, error_code=None)
                 self.store.save_delivery(job_id, data, owner=lease.owner)
+                self._watchdog_statuses(job_id, issue, data, lease)
                 return False
             receipts.setdefault(key, {"finding": asdict(candidates[key]), "status": "verifying"})
             data.update(feedback_pending=key, status="feedback")
@@ -1530,6 +1599,7 @@ class Delivery:
         data.pop("feedback_pending")
         data.update(status="published", error=None, error_code=None)
         self.store.save_delivery(job_id, data, owner=lease.owner)
+        self._watchdog_statuses(job_id, issue, data, lease)
         return False
 
     def _git(self, workspace, *args, raw=False):
