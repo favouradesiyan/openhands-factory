@@ -93,6 +93,27 @@ def _cmd_reconcile(args):
     return 0
 
 
+def _cmd_retry(args):
+    from .delivery import Delivery
+    cfg = load_config(args.config)
+    store = StateStore(args.state_db or cfg.state_db)
+    try:
+        try:
+            manifest = json.loads(Path(args.manifest).read_text()) if args.manifest else None
+        except (OSError, ValueError) as exc:
+            raise ConfigError(f"cannot read retry manifest: {exc}") from exc
+        if args.manifest and not isinstance(manifest, dict):
+            raise ConfigError("retry manifest must be an object")
+        result = Delivery(Coordinator(cfg, store), args.project).retry(args.issue, manifest)
+        if result is None:
+            print("Delivery capacity or checkout is busy; retry after the current owner finishes.")
+            return 2
+        print(json.dumps(result, indent=2))
+        return 2 if result.get("status") == "blocked" else 0
+    finally:
+        store.close()
+
+
 def _cmd_status(args) -> int:
     cfg = load_config(args.config)
     store = StateStore(args.state_db or cfg.state_db)
@@ -289,6 +310,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--state-db")
     sp.add_argument("--project", required=True)
     sp.add_argument("--job-id", required=True)
+    mode = sp.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--plan", action="store_true")
+    mode.add_argument("--manifest")
+
+    sp = add("retry", _cmd_retry, "authorize a bounded re-plan after issue requirements change")
+    sp.add_argument("--state-db")
+    sp.add_argument("--project", required=True)
+    sp.add_argument("--issue", required=True, type=int)
     mode = sp.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--manifest")

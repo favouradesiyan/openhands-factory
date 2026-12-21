@@ -348,8 +348,8 @@ class Delivery:
         if data.get("issue_snapshot") != issue_snapshot(issue):
             raise StageBlocked(
                 "issue title/body changed since intake, or the saved snapshot is missing. The factory will not "
-                "publish against stale requirements. Restore the original issue text to continue; "
-                "there is no automated re-plan yet (a `retry` command is tracked in issue #15)",
+                "publish against stale requirements. Inspect an eligible unpublished delivery with "
+                "`retry --plan` to authorize a re-plan, or restore the original issue text to continue",
                 "RequirementsChanged",
             )
 
@@ -566,7 +566,105 @@ class Delivery:
             self.store.save_delivery(job_id, data, owner=lease.owner)
         return False
 
-    def submit(self, number, reservation=None):
+    def _requirements_inspection(self, number, issue):
+        job_id = self._job_id(number)
+        checkpoint = self.store.requirements_checkpoint(job_id)
+        data = self.store.delivery(job_id)
+        policy = (data or {}).get("initial_repair", {})
+        identity = self.c.issue_identity(self.name, number)
+        if (not data or data.get("status") != "blocked" or data.get("error_code") != "RequirementsChanged"
+                or policy.get("version") != 2 or not re.fullmatch(r"[0-9a-f]{64}", data.get("issue_snapshot", ""))
+                or data.get("autofix_fingerprint") or self.store.finding_for_issue(identity)
+                or self.store.feature_member(identity)
+                or any(data.get(k) for k in ("draft_url", "draft_number", "publication_intent", "repair",
+                                            "repairs", "feedback_pending", "checkout_install", "restart_remote_sha"))):
+            raise StageBlocked("retry requires an enrolled, unpublished standalone RequirementsChanged delivery",
+                               "RequirementsRetryUnavailable")
+        p = self.project
+        expected = {"repo": p.repo, "base": p.base_branch, "branch": f"{p.branch_prefix}issue-{number}",
+                    "issue": issue.url, "issue_identity": identity}
+        if p.scm == "gitlab":
+            expected["destination"] = self.scm.canonical_repo
+        root = Path(p.workspace).expanduser().resolve() / ".oh-factory-workspaces"
+        workspace = root / hashlib.sha256(job_id.encode()).hexdigest()[:24]
+        if (any(data.get(k) != v for k, v in expected.items()) or data.get("workspace") != str(workspace)
+                or not data.get("base_sha") or policy.get("commands") != p.checks):
+            raise StageBlocked("saved destination, checkout or checks changed", "RequirementsRetryConflict")
+        rows = self.store.stages(job_id)
+        job = self.store.job(job_id)
+        assignments = [(s.name, s.role, p.roles[s.role].profile,
+                        p.roles[s.role].model or self.c.config.profiles[p.roles[s.role].profile].model)
+                       for s in p.stages]
+        if (not job or job["project"] != self.name or job["task"] != data["task"]
+                or [(r.stage, r.role, r.configured_profile, r.configured_model) for r in rows] != assignments):
+            raise StageBlocked("saved roles or task differ from configuration", "RequirementsRetryConflict")
+        if (policy.get("drain_required") or policy.get("dispatch") or data.get("recovery")
+                or data.get("interrupted_error") or self.store.interrupted_items(job_id)
+                or data.get("checks", {}).get("timed_out")
+                or any(r.status not in ("completed", "pending") or (r.attempts and (
+                    r.identity_version != 1 or None in self.store.contributing_models(job_id, r.stage))) for r in rows)):
+            raise StageBlocked("uncertain or interrupted work needs separate reconciliation", "WorkspaceDrainRequired")
+        self._check_checkout_source(data)
+        self._initial_workspace(data)
+        head = self._head(workspace)
+        intent = policy.get("commit_intent")
+        if intent:
+            implementation = next(r for r in rows if r.stage == "implementer")
+            if (implementation.status != "completed" or intent.get("evidence") != implementation.evidence_id
+                    or intent.get("parent") != self._git(workspace, "rev-parse", "HEAD^")
+                    or intent.get("tree") != self._git(workspace, "rev-parse", "HEAD^{tree}")):
+                raise StageBlocked("initial commit intent is not settled", "WorkspaceDrainRequired")
+        self._git(workspace, "merge-base", "--is-ancestor", data["base_sha"], head)
+        self._admit(issue, check_source=True, delivery_base=data["base_sha"])
+        if self.scm.remote_head(data["branch"]) or self.scm.find_draft(data["branch"]):
+            raise StageBlocked("remote work requires revision-ownership reconciliation", "RequirementsRetryUnavailable")
+        if len(policy["receipts"]) >= policy["limit"]:
+            raise StageBlocked("initial delivery exhausted its persisted repair budget", "InitialRepairBudgetExhausted")
+        snapshot = issue_snapshot(issue)
+        if snapshot == data["issue_snapshot"]:
+            raise StageBlocked("requirements are unchanged; use submit to resume", "RequirementsRetryConflict")
+        names = {name for role in p.roles.values()
+                 for name in self.c.config.profile_chain(role.profile, role.fallback)}
+        config = [p.model_dump(mode="json"), {n: self.c.config.profiles[n].model_dump(mode="json") for n in names}]
+        return {"version": 1, "job_id": job_id, **expected, "workspace": str(workspace), "head": head,
+                "fingerprint": self.workspace_fingerprint(workspace), "from_snapshot": data["issue_snapshot"],
+                "to_snapshot": snapshot, "repair_count": len(policy["receipts"]),
+                "checkpoint": checkpoint,
+                "config": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(), "reason": ""}
+
+    def retry(self, number, manifest=None):
+        if not isinstance(number, int) or number < 1:
+            raise ConfigError("issue number must be a positive integer")
+        if manifest is not None:
+            return self.submit(number, requirements_retry=manifest)
+        job_id = self._job_id(number)
+        with self._checkout_lock(job_id) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise StageBlocked("checkout is still held by a coordinator", "WorkspaceDrainRequired") from None
+            if self.store.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?", (job_id, time.time())).fetchone():
+                raise StageBlocked("delivery has an active owner; wait for it to finish", "LeaseActive")
+            return self._requirements_inspection(number, self.scm.get_issue(number))
+
+    def _retry_requirements(self, number, issue, manifest, lease):
+        current = self._requirements_inspection(number, issue)
+        if (not isinstance(manifest, dict) or set(manifest) != set(current)
+                or any(manifest[k] != value for k, value in current.items() if k != "reason")
+                or not isinstance(manifest.get("reason"), str) or not manifest["reason"].strip()
+                or len(manifest["reason"]) > 2000):
+            raise StageBlocked("retry manifest is stale or invalid; obtain a new plan and supply a reason",
+                               "RequirementsRetryConflict")
+        # The remote snapshot can move while local evidence is inspected.
+        fresh = self.scm.get_issue(number)
+        if issue_snapshot(fresh) != current["to_snapshot"]:
+            raise StageBlocked("issue changed after retry inspection", "RequirementsRetryConflict")
+        self._admit(fresh, check_source=True)
+        reason = self._prompt_redacted(manifest["reason"], "InitialRepairHistoryTooLarge")
+        return self.store.retry_requirements(lease.job_id, lease.owner, current["checkpoint"],
+            current["to_snapshot"], f"{fresh.title}\n\n{fresh.body}\n\nSource: {fresh.url}", reason)
+
+    def submit(self, number, reservation=None, *, requirements_retry=None):
         issue, feature = self._intake(number)
         reservation = reservation or self._reserve(number, feature)
         if reservation is None:
@@ -594,6 +692,9 @@ class Delivery:
                     raise StageBlocked("delivery membership changed; reserve capacity again", "SourceMismatch")
                 lease.check()
                 data = self.store.delivery(job_id)
+                # Admission errors deliberately escape before failure recording can overwrite old evidence.
+                if requirements_retry is not None:
+                    data = self._retry_requirements(number, issue, requirements_retry, lease)
                 if data and self._recovery_gate(job_id, data, lease):
                     return {"job_id": job_id, **data}
                 identity = {"repo": p.repo, "base": p.base_branch,
