@@ -286,3 +286,9 @@ watchdog must still enforce readiness, base currency and CI. Read the
 [handoff limits](interop.md#after-the-factory-review-and-delivery-watchdog): a
 network failure or stopped factory cannot withdraw an earlier remote success.
 Keep PRs draft and pause the watchdog while resolving such incidents.
+
+Autofix watchdog success also validates the saved-base discovery proof and original
+reproducer's repaired-commit receipt. The pending-only legacy withdrawal reuses
+lease, remote ownership and durable status receipts but cannot grant approval
+from incomplete discovery evidence. Base currency remains the external watchdog's
+merge gate; these statuses do not authorize adopting upstream edits.

@@ -327,7 +327,7 @@ class Delivery:
         return {ref: self.store.feature_member(ref) for ref in identities}
 
     @contextmanager
-    def _publication_guard(self, issue, data, workspace, sha, review, checks, lease):
+    def _publication_guard(self, issue, data, workspace, sha, review, checks, lease, *, saved_base=False):
         while True:
             members = self._publication_members(issue)
             features = {member[0] for member in members.values() if member}
@@ -337,7 +337,8 @@ class Delivery:
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
-                self._admit(fresh, check_source=not data.get("repair"), delivery_base=data["base_sha"])
+                self._admit(fresh, check_source=not (saved_base or data.get("repair")),
+                            delivery_base=data["base_sha"])
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
@@ -1191,6 +1192,7 @@ class Delivery:
                 if snapshot.sha != draft.sha:
                     raise StageBlocked("feedback head changed", "HeadMismatch")
                 data["ci"] = {"sha": draft.sha, "status": snapshot.ci}
+                self._withdraw_watchdog(job_id, issue.number, data, draft.sha, lease)
                 receipts = data.setdefault("feedback_receipts", {})
                 for receipt in snapshot.findings:
                     if receipt.trusted(draft, p.feedback.review_bots) and self._awaits_feedback(receipts, receipt.key):
@@ -1497,7 +1499,7 @@ class Delivery:
 
     def _watchdog_statuses(self, job_id, issue, data, lease):
         if (not self.project.watchdog_statuses or self.project.publication != "enabled"
-                or self.project.scm != "github" or data.get("autofix_fingerprint")):
+                or self.project.scm != "github"):
             return
         if (not data.get("draft_url") or data.get("publication_intent") or data.get("repair")
                 or not self._review_checkpoint(data, job_id)):
@@ -1512,8 +1514,9 @@ class Delivery:
         if status.get("sha") != sha or status.get("evidence") != evidence:
             status = data["watchdog_statuses"] = {"sha": sha, "evidence": evidence}
         for name in ("tests", "review"):
-            context = f"software-factory/{name}"
-            with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+            # Published Autofix feedback/repairs attest the saved base; the watchdog checks base currency.
+            with self._publication_guard(issue, data, workspace, sha, review, checks, lease,
+                                         saved_base=bool(data.get("autofix_fingerprint"))):
                 draft = self._owned_remote(issue, data, {sha})
                 state = "success"
                 if name == "review":
@@ -1528,17 +1531,31 @@ class Delivery:
                     state = "pending" if unresolved else "success"
                     lease.check()
                     self._owned_remote(issue, data, {sha})
-                if status.get(name, {}).get("state") == state and not status[name].get("pending"):
-                    continue
-                # Save before POST: a lost pending reply must not leave an old success cache usable.
-                status[name] = {"state": state, "pending": True}
-                self._save_watchdog_receipt(job_id, data, lease)
-                lease.check()
-                identifier = self.scm.publish_status(sha, context, state, f"Factory evidence {evidence}")
-                lease.check()
-                self._owned_remote(issue, data, {sha})
-                status[name] = {"state": state, "id": identifier}
-                self._save_watchdog_receipt(job_id, data, lease)
+                self._write_watchdog_status(job_id, issue, data, lease, name, state)
+
+    def _withdraw_watchdog(self, job_id, issue_number, data, sha, lease):
+        status = data.get("watchdog_statuses", {})
+        if (self.project.watchdog_statuses and self.project.publication == "enabled"
+                and self.project.scm == "github" and status.get("sha") == sha):
+            # Missing proof can withdraw even an unacknowledged success, never approve.
+            issue = self.scm.get_issue(issue_number)
+            self._write_watchdog_status(job_id, issue, data, lease, "review", "pending")
+
+    def _write_watchdog_status(self, job_id, issue, data, lease, name, state):
+        status = data["watchdog_statuses"]
+        if status.get(name, {}).get("state") == state and not status[name].get("pending"):
+            return
+        # Save before POST: a lost pending reply must not leave an old success cache usable.
+        status[name] = {"state": state, "pending": True}
+        self._save_watchdog_receipt(job_id, data, lease)
+        lease.check()
+        self._owned_remote(issue, data, {status["sha"]})
+        identifier = self.scm.publish_status(status["sha"], f"software-factory/{name}", state,
+                                             f"Factory evidence {status['evidence']}")
+        lease.check()
+        self._owned_remote(issue, data, {status["sha"]})
+        status[name] = {"state": state, "id": identifier}
+        self._save_watchdog_receipt(job_id, data, lease)
 
     def _save_watchdog_receipt(self, job_id, data, lease):
         try:
@@ -1747,6 +1764,7 @@ class Delivery:
         self._clean(workspace)
         if factory.repaired_receipt_valid(checks.get("autofix_replay"), finding, workspace, sha):
             return
+        self._withdraw_watchdog(job_id, issue_number, data, sha, lease)
         receipt = {"input": factory.repaired_input(finding, workspace, sha),
                    "status": "running", "replays": {}}
         checks["autofix_replay"] = receipt

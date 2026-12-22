@@ -64,7 +64,7 @@ dedupe only the latest acknowledgement, never historical success. Cover lost
 pending acknowledgement followed by ignored feedback and success restoration,
 multiple findings and partial-handoff recovery without an intervening success.
 WatchdogStatusFailed retries enter existing feedback handling without replaying
-roles or publishing the draft again. This slice excludes Autofix deliveries
-(including their legacy early-return path): their additional discovery freshness
-contract needs a separate handoff design. They never receive these statuses.
+roles or publishing the draft again. The initial slice excluded Autofix deliveries. The follow-up
+[Autofix handoff plan](autofix-watchdog-plan.md) extends it with saved-base
+discovery, repaired-replay gates and pending-only legacy withdrawal.
 Document Commit statuses:write and human readiness. No live activation.

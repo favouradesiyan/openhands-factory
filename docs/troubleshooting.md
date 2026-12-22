@@ -213,7 +213,7 @@ result as a code defect or automatically restart all jobs.
 | `ProbeTimeout` | Reproducer exceeded its execution bound. Investigate the disposable runtime and reproducer; never infer correctness from timeout. For repaired-commit replay, retry the same issue/SHA: host checks remain intact and this interruption does not consume a repair round. |
 | `VerificationInterrupted` | Saved verification stopped mid-attempt. Preserve counted work and use the bounded recovery path. |
 | `RepairedVerificationRequired` | Publication lacks a successful replay bound to the repaired commit and current discovery evidence. Retry `submit` to backfill the receipt when discovery evidence is complete; otherwise reacquire that evidence first. Do not reset budgets or edit receipts. |
-| `VerificationRequired` | Linked finding needs fresh independent evidence for the current source. Reverify the exact source before delivery/promotion. |
+| `VerificationRequired` | Linked finding needs fresh independent evidence for its source. Reverify the exact source (the saved base for an owned published draft) before delivery/promotion. An existing Autofix watchdog approval is withdrawn to pending while evidence is incomplete; keep the PR draft and pause external merging until discovery, repaired replay and review reconcile. |
 | `StaleVerification` | Proof no longer matches source/claim/receipt. Obtain new bound evidence rather than attaching an old proof. |
 | `FindingConflict` | Finding/scan/promotion identity conflicts. Compare saved source, harness and tracker ownership before reconciliation. |
 | `FindingUnregistered` | Requested finding is absent from this project's store. Use the correct finding/project/DB; do not fabricate a receipt. |

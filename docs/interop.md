@@ -115,8 +115,23 @@ Trusted unresolved feedback makes the review status pending before verification.
 Dismissed/obsolete feedback restores success only when no other known finding
 remains unresolved. Confirmed/exhausted findings keep it pending; a repaired commit
 needs its own fresh checks, review and statuses. Dry-run and the default disabled
-setting make no status writes. Autofix deliveries are excluded from this handoff
-because discovery freshness needs additional lifecycle integration.
+setting make no status writes.
+
+Autofix handoffs additionally require complete independent discovery evidence and
+a successful replay of the original defect's saved harnesses on the repaired
+commit. Published-draft statuses attest that exact commit against the delivery's
+saved base; advancing upstream does not stop feedback or same-branch repair. The
+external watchdog still checks current-base currency before merging. Initial
+publication retains its current-source discovery requirement.
+
+If discovery evidence becomes incomplete, observation-only legacy polling can
+only withdraw an existing handoff's review status to pending on its owned remote
+SHA. This includes a success whose HTTP reply was lost. It never creates a success,
+reruns agents or resets budgets. Records without prior handoff receipts make no
+status writes on this path. An invalid or missing repaired-replay receipt also
+withdraws existing approval before replay begins, so an interrupted sandbox cannot
+leave the previous approval active. Reacquire discovery evidence for the saved base before
+resuming approval; normal submit revalidates the repaired replay and review.
 
 Draft readiness remains a human decision. Mark ready only after a successful
 handoff and feedback reconciliation. Existing maintainer protection stops factory

@@ -200,13 +200,6 @@ def test_remote_moves_between_status_writes(handoff):
     assert result['watchdog_statuses']['tests']['pending']
 
 
-def test_autofix_handoff_is_explicitly_excluded(handoff):
-    from oh_factory.delivery import Delivery
-    helper = Delivery(handoff[-1], 'demo', handoff[2])
-    helper._watchdog_statuses('demo:issue-3', handoff[2].issues[3], {'autofix_fingerprint': 'finding'}, None)
-    assert not handoff[2].status_calls
-
-
 def test_gitlab_cannot_enable_github_handoff(handoff):
     cfg = handoff[0].model_dump()
     cfg['projects']['demo']['scm'] = 'gitlab'
