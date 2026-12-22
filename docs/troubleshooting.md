@@ -1,5 +1,21 @@
 # Troubleshooting
 
+## A provider error was saved as a completed review
+
+Use the [operator review recovery procedure](usage.md#recover-a-retained-unusable-review)
+only after inspecting the exact conversation and confirming worker exit and no usable
+review findings. `reconcile-review --plan` is read-only; applying its manifest marks only
+that reviewer pending. Existing repair receipts and their limit are unchanged.
+
+`ReviewRecoveryUnavailable` means this is outside the narrow supported initial-delivery
+case, or the review contains a decision/progress marker or already consumed evidence.
+Keep those findings and use normal repair or separate source/ownership reconciliation.
+`ReviewRecoveryConflict` means the manifest, input, configuration, prerequisites or
+attestation is invalid or changed; inspect the current state and request a fresh plan.
+`WorkspaceDrainRequired`, `LeaseActive` and `HeadMismatch` retain their existing meanings:
+do not remove history, overwrite files, or reset the budget to bypass them. A fresh rejection
+after recovery can still produce `InitialRepairBudgetExhausted`.
+
 [Documentation index](README.md) · [Usage](usage.md) · [Security](security.md)
 
 Start with `oh-factory status -c CONFIG --job-id ID` and the dashboard's last
