@@ -53,6 +53,10 @@ reset that cap or erase findings.
    require setup; schema validation does not prove executable availability.
    See [the verified Claude setup](model-matrix.md#native-claude-56-setup) for the
    distinction between family selectors and native response versions.
+   For both backup profiles, replace the native `codex`, Node and built adapter
+   paths as described in [the native backup setup](model-matrix.md#native-codex-client-versions).
+   These commands are also mandatory: the SDK's default bundled client predates
+   the requested models. Keep adapter installation outside every agent workspace.
 4. Set `FACTORY_CONFIG` to the absolute config path and `ISSUE_NUMBER` to one small
    existing, labelled sandbox issue with objective acceptance criteria. Use the
    runner virtual environment's executable:

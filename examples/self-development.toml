@@ -1,6 +1,6 @@
 # Gated issue delivery for supervised self-development; see docs/self-development.md.
 # Copy outside agent workspaces and set absolute persistent paths before use.
-# Replace both /absolute/path/to/claude and /absolute/path/to/npx below.
+# Replace every /absolute/path/to/... below with a verified operator-owned executable.
 # Requires native Claude Code >=2.1.354 and Node >=22; verify the local adapter.
 state_db = ".oh-factory-self/state.db"
 
@@ -25,12 +25,14 @@ kind = "acp"
 provider = "codex"
 auth = "native"
 model = "gpt-6.3-astra"
+command = ["/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex", "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js"]
 
 [profiles.codex-sol]
 kind = "acp"
 provider = "codex"
 auth = "native"
 model = "gpt-6.2-sol"
+command = ["/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex", "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js"]
 
 [projects.self]
 scm = "github"

@@ -103,7 +103,39 @@ logged warnings. No SDK upgrade or remote contract acceptance is implied.
 
 ## Native Codex client versions
 
-In the operator installation, ACP adapter 2.2.2 bundles Codex CLI 0.160.1,
+On 22 December 2026, the operator verified both `gpt-6.3-astra` and `gpt-6.2-sol`
+with native CLI **0.179.0** and ACP **2.16.2**, built unmodified from release commit
+[`d2dce1d8d893bb89d0a12002a5958f0ad75eadc5`](https://github.com/agentclientprotocol/codex-acp/tree/d2dce1d8d893bb89d0a12002a5958f0ad75eadc5).
+Both factory probes returned `READY` with exact protocol-selected model IDs.
+The operator's eight role configurations use this verified launcher. These are
+local dispatch checks, not remote identity, induced-outage or unattended delivery acceptance.
+
+The exact 2.16.2 release was not yet published on npm at verification time.
+The self-development template therefore requires a separately installed adapter
+path rather than silently selecting the SDK default. To reproduce the verified
+source build, choose a new operator-owned directory outside agent workspaces:
+
+```sh
+(
+set -eu
+: "${ADAPTER_DIR:?Set ADAPTER_DIR to a new absolute operator-owned directory}"
+case "$ADAPTER_DIR" in /*) ;; *) exit 1 ;; esac
+git clone --branch v2.16.2 --depth 1 https://github.com/agentclientprotocol/codex-acp.git "$ADAPTER_DIR"
+cd "$ADAPTER_DIR"
+test "$(git rev-parse HEAD)" = d2dce1d8d893bb89d0a12002a5958f0ad75eadc5
+npm ci --ignore-scripts
+npm run build
+)
+```
+
+Stop if the commit check or any build step fails. Replace the template's adapter
+path with `$ADAPTER_DIR/dist/index.js`, its Node path with `command -v node`, and
+`CODEX_PATH` with the verified native CLI executable. The directory must be
+absolute and must not be writable by role agents. Repeat factory identity and
+inference checks after native-client or adapter updates. Removing these commands
+reverts to the older SDK defaults; it does not establish backup model support.
+
+The earlier operator installation used ACP adapter 2.2.2, which bundles Codex CLI 0.160.1,
 whose registry omits the 6.2 IDs. The trusted native launcher sets `CODEX_PATH`
 in its command argv to the installed CLI. The operator originally verified ACP model
 selection for `gpt-6.2-sol` and `gpt-6.2-astra` with exact effective IDs and

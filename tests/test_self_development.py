@@ -52,6 +52,11 @@ def test_template_selects_delivery_gates_and_requested_chain():
         assert "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6" in command
         assert "CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude" in command
         assert command[-1] == "@agentclientprotocol/claude-agent-acp@0.116.0"
+    for profile in ("codex-astra", "codex-sol"):
+        assert cfg.profiles[profile].argv == [
+            "/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex",
+            "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js",
+        ]
 
 
 def test_rejected_plan_cannot_reach_implementation_or_publication(self_delivery):
