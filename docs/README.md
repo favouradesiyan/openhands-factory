@@ -25,6 +25,7 @@
 - [Fallback SDK integration](fallback-sdk-prerequisites.md).
 - [SDK archive lifecycle (1.69.0 / 1.71.1)](sdk-169-archive-lifecycle.md) explains why worker handoff remains blocked.
 - [Writer handoff guard](writer-handoff-plan.md): when a delivery waits for an attested drain, and what remains under #26.
+- [Local Git timeout recovery](git-drain-plan.md): why a timed-out Git command also waits for a drain, and its limits.
 - [Factory improvement roadmap and research](factory-improvement.md).
 - [Astra 6.3 audit and prioritized follow-ups](reviews/2026-12-12-astra-audit.md).
 - Design history: [delivery handoff](openhands-handoff.md), [GitLab](gitlab-plan.md),

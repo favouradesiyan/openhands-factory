@@ -481,6 +481,13 @@ repair budgets remain intact. Stopping the process group does not establish that
 descendants exited; operators must independently confirm their shutdown. This is explicit
 recovery, not automatic executor drain or the remaining live handoff acceptance under #26.
 
+A local Git command that times out in the delivery checkout also requires reconciliation,
+because its filters or other helpers can outlive it. The receipt keeps the original timeout
+marker. Finished author work can stay uncommitted during recovery; after the fingerprint
+matches, delivery resumes without replaying the author or changing repair budgets. A timed-out
+network push keeps its existing publication-intent recovery. See the
+[Git timeout plan](git-drain-plan.md) for the boundary and limits.
+
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

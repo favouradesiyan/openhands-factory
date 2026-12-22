@@ -95,11 +95,28 @@ class SCM(Protocol):
     def feedback(self, draft: Draft, bots: dict[str, int]) -> FeedbackSnapshot: ...
 
 
+class GitTimeout(subprocess.TimeoutExpired):
+    """Git was killed, but filters or other helpers it started may still be writing."""
+
+    code = "GitTimeout"
+
+    def __init__(self, workspace, operation, timeout):
+        # Arguments and output can include server-provided secrets; keep only the subcommand.
+        super().__init__("git", timeout)
+        self.workspace, self.operation = Path(workspace), operation
+
+    def __str__(self):
+        return f"git {self.operation} timed out after {self.timeout} seconds; its helpers may still be running"
+
+
 def git(workspace: Path, *args: str, env=None, raw=False) -> str | bytes:
-    result = subprocess.run(
-        ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=workspace, env=env, text=not raw, capture_output=True, timeout=120,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null", *args],
+            cwd=workspace, env=env, text=not raw, capture_output=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitTimeout(workspace, args[0], exc.timeout) from None
     if result.returncode:
         # Git errors can include server-provided secrets; keep them out of prompts/state.
         raise StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
