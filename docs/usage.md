@@ -309,8 +309,10 @@ Save the printed JSON. Keep its job, workspace, fingerprint and item identities 
 Set `reason` to a short explanation and set `worker_drain` to an explicit attestation, for
 example `{"confirmed":true,"stopped_by":"operator","evidence":"coordinator PID and all recorded executor PIDs exited; logs retained"}`.
 Each stage must have exactly one of `"no_findings": true` or `"findings_file": "/path/to/findings.txt"`.
-Checks retain their exact run ID, SHA and commands. Apply and then resubmit without editing
-the checkout:
+Checks retain their exact run ID, SHA and commands; timed-out checks also retain
+`"timed_out": true` in the manifest item. A timeout and a killed process group do not prove
+that detached check descendants stopped: independently identify and drain them before
+attesting. Apply and then resubmit without editing the checkout:
 
 ```sh
 oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --manifest recovery.json
@@ -327,6 +329,11 @@ discarded but retained in history. Writers preserve partial files and unknown co
 That preservation lasts until the stage completes, including no-contribution failures,
 provider cooldowns and resumed backoff waits; reset policy cannot erase reconciled work.
 Enrolled deliveries require a clean checkout and retain the original repair budget/receipts.
+Check recovery also requires a clean checkout at the checked SHA. It preserves the entire
+failed check checkpoint (including timeout/output) in the recovery receipt and runs fresh
+checks on resubmission. Completed agent stages are retained; reconciliation neither spends
+nor replenishes the repair budget. This applies to zero-budget deliveries and published
+PR repairs as well as enrolled initial deliveries.
 Fresh discovery restarts wait until recovered work advances. A fingerprint mismatch can be
 resolved by restoring the recorded checkout; do not discard its recovery history.
 `smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,

@@ -319,7 +319,7 @@ def test_failed_or_timed_out_checks_block(delivery, command):
     delivery[0].projects["demo"].checks = [command]
     delivery[0].projects["demo"].check_timeout = .1
     result = submit(delivery)
-    assert result["error_code"] == "CheckFailed"
+    assert result["error_code"] == ("WorkspaceDrainRequired" if command == "sleep 2" else "CheckFailed")
     assert result["checks"]["status"] == "failed"
     assert "diff_reviewer" not in delivery[3].calls
     assert delivery[2].pushes == 0

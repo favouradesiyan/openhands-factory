@@ -485,8 +485,6 @@ class Delivery:
             intent = policy.get("commit_intent")
             if intent and policy.get("owned_head") == intent["parent"]:
                 raise ConfigError("pending commit intent must be settled before reconciliation")
-            if data.get("checks", {}).get("timed_out"):
-                raise ConfigError("timed-out check drain requires separate reconciliation")
             if not items or policy and len(items) != 1:
                 raise ConfigError("expected interrupted work, at most one item for enrolled delivery")
             redactor = Redactor(self.store.db.execute("SELECT length,digest FROM prompt_redactions"), max_text=200_000)
@@ -497,7 +495,7 @@ class Delivery:
             for supplied in manifest["items"]:
                 if not isinstance(supplied, dict):
                     raise ConfigError("manifest item must be an object")
-                allowed = ({"checks", "run_id", "sha", "commands"} if supplied.get("checks") else
+                allowed = ({"checks", "run_id", "sha", "commands", "timed_out"} if supplied.get("checks") else
                            {"job_id", "stage", "conversation_id", "input_sha", "log_path", "attempt",
                             "findings_file", "no_findings"})
                 if set(supplied) - allowed:
@@ -935,11 +933,11 @@ class Delivery:
                 review_progress.validate(data["initial_repair"], stage, source.input_sha, source.output or "")
             except ValueError:
                 malformed = True
+        if stage == "checks" and source.get("timed_out"):
+            raise StageBlocked("timed-out checks need an explicit workspace drain", "WorkspaceDrainRequired")
         if not data.get("initial_repair") or data.get("draft_url") or data.get("repair"):
             raise StageBlocked("checks failed" if stage == "checks" else "review rejected or malformed",
                                "CheckFailed" if stage == "checks" else "ReviewRejected")
-        if stage == "checks" and source.get("timed_out"):
-            raise StageBlocked("timed-out checks need an explicit workspace drain", "WorkspaceDrainRequired")
         fresh = self.scm.get_issue(issue_number)
         source_finding = self.store.finding_for_issue(data["issue_identity"])
         self._check_requirements(fresh, data)
