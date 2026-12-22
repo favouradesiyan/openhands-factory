@@ -81,9 +81,9 @@ remain separate from this local verification.
 | `AuthConflict` | Native login would override requested key mode. Separate provider homes/login from the key-auth runner; do not erase a personal login blindly. |
 | `ACPSpawnError` | Adapter command could not launch. Install approved CLI/Node tools and fix trusted argv/PATH/permissions. |
 | `ACPStartupTimeout` | Adapter startup exceeded its bound. Inspect installation, transport and startup logs; retry only after ownership is safe. |
-| `ACPTimeout` | Prompt timed out. Inspect process/drain state before another writer starts. |
-| `UsageLimit` | Provider allowance exhausted. Eligible fallback candidates are tried and a cooldown is saved; wait for reset if no independent candidate remains. |
-| `ProviderUnavailable` | Recognized transient provider/transport failure. Bounded retry/fallback handles it; inspect service availability if all candidates fail. |
+| `ACPTimeout` | Prompt timed out. A delivery stops with `WorkspaceDrainRequired`; drain the worker before another writer starts. |
+| `UsageLimit` | Provider allowance exhausted; a cooldown is saved. Eligible fallback candidates are tried when the failed turn proved it contributed nothing. A delivery without that proof stops with `WorkspaceDrainRequired`. |
+| `ProviderUnavailable` | Recognized transient provider/transport failure. Bounded retry/fallback handles it under the same no-contribution rule; inspect service availability if all candidates fail. |
 | `ProfileUnavailable` | Saved circuit is still cooling down. Wait for expiry; do not reset counters manually. |
 | `NoUsableProfile` | Every candidate failed readiness, availability or independence. Read each attempt reason and configure a usable independent candidate. |
 | `FallbackConflict` | API chain repeats a model/endpoint pair. Use distinct valid profiles rather than aliases to the same execution target. |
@@ -109,8 +109,9 @@ with isolated ACP, switch to distinct response-backed API roles and obtain
 fresh evidence. Existing unknown contributors still prevent approval.
 
 Native cooldown is persisted, so restarting does not immediately reuse a known
-exhausted primary. After expiry the primary is eligible again. Fallback cannot
-continue an initial delivery when an attempted writer's contribution/drain status
+exhausted primary. After expiry the primary is eligible again. Retry, fallback and
+`partial_work = "reset"` cannot continue any delivery (zero-budget, enrolled, published
+repair or feedback verification) when an attempted agent's contribution/drain status
 is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 
 ## Review, checks and workspace ownership
@@ -237,6 +238,24 @@ and work claimed by another worker remain ordinary skips.
 The tests inventory named factory block codes; upstream codes remain documented
 through this handling rule and the pinned SDK.
 
+Any executor failure can leave a delivery stage waiting for a drain, not only Ctrl-C or a
+timeout. The first `submit` may report the original code, such as `RuntimeError` or
+`ModelConflict`; the next reports `WorkspaceDrainRequired`. The stage
+stays `running` with an `uncertain` attempt that retains the original code and error, visible
+in the dashboard's attempt history. This is expected in these cases:
+
+- The turn started and failed without proof that it contributed nothing.
+- The turn returned, but its model evidence was rejected or its result could not be saved.
+- The executor failed during construction. The attempt had started, so the factory does not
+  assume that nothing ran. Reconciling an author's attempt also records an unknown contributor,
+  so a later independent review can stop with `ModelIdentityMissing`.
+
+Failures before an attempt starts, and failures the executor reports as non-contributing
+(such as a login refusal before the first prompt), need no drain. After a reconciliation,
+`submit` resumes the job. `tick` can also resume a published repair, spending one of its three
+saved resume attempts, unless the original failure was an ordinary exception such as
+`RuntimeError`; that case needs an explicit `submit`.
+
 For `WorkspaceDrainRequired` on interrupted stages/checks (including timed-out checks), confirm the coordinator and all
 executor children exited, retain their logs/findings, generate a `reconcile-interrupted --plan`
 manifest, add explicit worker-drain evidence and the findings choice for every stage, apply
@@ -261,7 +280,13 @@ moved checkout before changing check state. Inline `findings` or unknown item fi
 invalid; use `findings_file` or `no_findings: true`. Repeated recoveries carry all findings
 for the same input SHA since the last completed attempt into the next prompt in order; the
 combined findings count toward the complete prompt budget.
-Timed-out checks and pending commit intents are deliberately refused by this command.
+Pending commit intents are deliberately refused by this command.
+
+This gate protects stages that fail while running this version. Upgrading does not reopen
+stages that an older version already marked `blocked`: a zero-budget or published-repair stage
+can start a successor without a drain request. Before upgrading, stop intake, drain every
+worker and inspect blocked deliveries. An enrolled delivery already blocked without a
+no-contribution checkpoint has no manifest route; preserve its checkout and history.
 
 `LeaseLost` means an owned mutation's lease expired, moved, or does not govern its target
 (or a mirror token belongs to another feature); stop the former coordinator.

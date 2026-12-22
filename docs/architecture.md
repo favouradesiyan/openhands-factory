@@ -77,9 +77,13 @@ An expired lease is not proof that an agent process stopped. Uncertain writers o
 checks require `WorkspaceDrainRequired`; replacing them safely is the remaining
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) runtime gate.
 Provider fallback handles availability only when the attempt's contribution and
-handoff state permit it. A separate transaction checks the owning lease
+handoff state permit it. Every delivery-governed stage, including a feedback child,
+follows one rule: proof of no contribution settles the stage as `pending`; without it the
+stage stays `running`, with an `uncertain` attempt, until operator reconciliation. The
+checkout lock excludes live coordinators only and is never evidence of worker exit.
+A separate transaction checks the owning lease
 (including a parent scan lease), saves the cooldown and records a `circuit`
-attempt and event before an initial writer stops for drain. Ordinary fallback
+attempt and event before a delivery stops for drain. Ordinary fallback
 records its reason and circuit together. Neither path grants a repair round.
 
 ## Publication and restart reconciliation

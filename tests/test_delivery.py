@@ -120,7 +120,9 @@ class Agents:
                     try:
                         outer.hooks[name](workspace)
                     except BaseException as exc:
-                        exc.stage_metadata = {"model": model}
+                        # A hook may supply its own proof, e.g. that no turn contributed.
+                        if not hasattr(exc, "stage_metadata"):
+                            exc.stage_metadata = {"model": model}
                         raise
                 if name == "implementer":
                     (workspace / "answer.txt").write_text("42\n")
@@ -690,6 +692,12 @@ def test_pr_discloses_effective_fallback_profiles_and_retained_models(delivery):
     coordinator.executor_factory = default_executor_factory
     enable(delivery)
     with patch("time.sleep", lambda delay: None):
+        stopped = submit(delivery)
+        # The primary left partial work, so its fallback waits for an attested drain.
+        assert stopped["error_code"] == "WorkspaceDrainRequired", stopped
+        assert store.stages(stopped["job_id"])[2].profile == "implementer"
+        assert store.circuit("implementer") and scm.pushes == scm.creates == 0
+        reconcile_delivery(delivery)
         result = submit(delivery)
     assert result["status"] == "published", result
     row = store.stages(result["job_id"])[2]

@@ -649,6 +649,8 @@ def test_successful_feedback_retry_clears_error_across_delivery_run_and_dashboar
     failed = submit(delivery)
     assert failed['error_code'] == 'TransientVerifierError'
     assert store.delivery(old['job_id'])['error_code'] == 'TransientVerifierError'
+    # The failed verifier entered its turn, so its exit needs an attested drain first.
+    reconcile_delivery(delivery)
     agents.hooks.pop('diff_reviewer')
     agents.replies['diff_reviewer'] = 'No actionable defect.\nVERDICT: REJECT'
     if resolution == 'obsolete-before':

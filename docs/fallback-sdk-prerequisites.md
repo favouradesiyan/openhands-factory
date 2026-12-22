@@ -106,6 +106,11 @@ are persisted before waiting. SDK internal retries are not configurable per
 profile through a public policy in this release; this remains an upstream gap.
 The SDK may retry a usage-limit `-32603` before returning it to the coordinator.
 
+On deliveries, coordinator retry, fallback and reset require proof that the failed attempt
+contributed nothing; otherwise the stage waits for an
+[operator-attested drain](writer-handoff-plan.md). The rest of this section describes proven
+handoffs and manual jobs, which do not have that gate.
+
 A fallback always starts a fresh conversation. By default the working tree is
 preserved and the new agent receives a handoff note. Every possibly contributing
 model remains excluded from subsequent independent review. Missing evidence,

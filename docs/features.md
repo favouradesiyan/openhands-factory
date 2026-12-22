@@ -42,7 +42,8 @@ SQLite connection and isolated Delivery checkout. Existing roles and model overr
 select the planner, independent reviewers and implementer for each target project.
 Capacity lasts for the active delivery attempt, not for the human merge wait.
 Leases are renewed during worker startup and execution; expired reservations can
-be reclaimed after a restart. Checkout locks still protect against a stalled owner.
+be reclaimed after a restart. Checkout locks still exclude a stalled coordinator, but do
+not show that its detached agent processes stopped; see [drain recovery](troubleshooting.md).
 
 The default policy requires the parent to be open and carry the exact approval
 label. Every child also needs its target project's ready label. Approval,

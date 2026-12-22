@@ -261,11 +261,15 @@ unlimited restart loop. Old deliveries are not automatically enrolled in the new
 repair policy. Increasing config limits, changing models, deleting the DB or
 inventing a new job ID is not a valid way to bypass a failed review.
 
-A timed-out agent/check may still write. For `WorkspaceDrainRequired`, stop intake,
+A failed or timed-out agent/check may still write. On every delivery path, a turn that
+fails without proving it contributed nothing keeps its stage `running`. Retry, fallback,
+reset, `submit`, `tick` and restarts all wait until an operator attests the drain.
+For `WorkspaceDrainRequired`, stop intake,
 identify and drain the old writer, preserve the checkout/evidence and follow the
 [recovery guidance](troubleshooting.md). Current code does not prove that an
-abandoned process has stopped. Historical failures remain history even when a
-replacement PR has merged. Use the [archive annotation](troubleshooting.md#dashboard-and-historical-runs)
+abandoned process has stopped. Manual `smoke` jobs do not have this gate: they can retry
+or fall back over uncertain work, so do not use them to hand a checkout between writers.
+Historical failures remain history even when a replacement PR has merged. Use the [archive annotation](troubleshooting.md#dashboard-and-historical-runs)
 to hide resolved historical cards while keeping their original evidence; do not
 relabel rejected work as a successful review.
 
@@ -322,7 +326,8 @@ a missed schedule does not authorize stealing a live workspace or resetting a
 lease. For reliable service use an always-on managed runner after the handoff gate
 and live pilot pass. Keep scheduling and retry policy separate.
 
-To recover a delivery interrupted during an agent turn or checks (including Ctrl-C), first
+To recover a delivery interrupted during an agent turn or checks (including Ctrl-C and
+executor errors that leave a stage `running`), first
 confirm that its coordinator **and executor children have exited**, retaining their logs and
 partial work. Generate a bound manifest:
 
