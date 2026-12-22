@@ -145,6 +145,23 @@ ledger through cleanup and restart; ambiguous failures still retain an unknown a
 
 ## Source evidence and untested provider payloads
 
+Codex ACP 2.16.2 includes upstream
+[PR #874](https://github.com/agentclientprotocol/codex-acp/pull/874): standard
+ACP v1 terminal failures reject `session/prompt` with sanitized structured error
+data rather than returning successful output. The factory's installed SDK still
+defaults to adapter 2.2.2; the fix is not activated by updating this documentation.
+The opt-in [released adapter contract](provider-failure-contract-plan.md) exercises
+2.16.2 and app-server 0.179.0 through the real local SDK/executor and initial
+Delivery path, using a loopback provider and fake SCM. It distinguishes a typed
+503, an unclassified model failure, quoted outage text, and substantive rejection.
+Provider failures retain repair receipts and the restart drain barrier. A typed
+terminal error does not itself prove that a worker can no longer write.
+
+This local contract does not establish remote typed-error propagation, remote
+model identity, live provider availability, or safe replacement of an uncertain
+worker. Retained malformed reviews still need audited recovery; #52, #16 and
+#26 remain open. Do not erase their budgets or evidence to force a retry.
+
 No real provider was contacted or intentionally exhausted. No live exhausted-
 provider response or reset/Retry-After payload was available in sanitized logs.
 The fake ACP cases are **source-derived protocol examples, not live captures**:
