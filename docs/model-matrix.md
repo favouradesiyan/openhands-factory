@@ -3,8 +3,9 @@
 [Documentation index](README.md) · [Configuration](configuration.md) · [Live smoke procedure](smoke-procedure.md)
 
 The canonical supervised delivery template is
-[examples/self-development.toml](../examples/self-development.toml): every role
-requests **Claude (`opus`) → Astra (`gpt-6.3-astra`) → Sol (`gpt-6.2-sol`)**.
+[examples/self-development.toml](../examples/self-development.toml): planning and
+implementation request **Opus 5.6 (`opus`) → Astra (`gpt-6.3-astra`) → Sol
+(`gpt-6.2-sol`)**; reviews request **Sonnet 5.6 (`sonnet`) → Astra → Sol**.
 Follow the [self-development guide](self-development.md) to verify your native
 client selectors before use. The template is dry-run by default and uses the
 SCM Delivery review gates. This is configuration policy, not proof that every
@@ -56,11 +57,12 @@ satisfy independent review.
 See [fallback behavior and evidence](fallback-sdk-prerequisites.md) for policy,
 SDK integration, retry ownership, recorded live evidence and remaining runtime gates.
 
-## Current operator policy (12 December 2026)
+## Current operator policy (22 December 2026)
 
-The active self-development installation requests **Claude (`opus`) → Astra
-(`gpt-6.3-astra`) → Sol (`gpt-6.2-sol`)** for planning, implementation, repairs and
-reviews. The dashboard displays that ordered chain. Review selection still skips
+The active self-development installation requests **Opus 5.6 (`opus`) → Astra
+(`gpt-6.3-astra`) → Sol (`gpt-6.2-sol`)** for planning, implementation and repairs;
+reviews request **Sonnet 5.6 (`sonnet`) → Astra → Sol**. The dashboard displays
+the protocol selectors and ordered chains. Review selection still skips
 models that contributed retained work; a healthy primary is not necessarily an
 eligible independent reviewer.
 
@@ -69,6 +71,35 @@ model reported by the server. This is evidence for the operator's installed
 client and account. The older manual smoke example above retains its client-compatible
 selectors; adopting the new IDs requires a compatible native client, configured
 through trusted command argv, and the same protocol-level identity check.
+
+## Native Claude 5.6 setup
+
+The operator verified native Claude Code **2.1.354**, released Claude ACP adapter
+**0.116.0**, and factory SDK **1.67.0** with isolated, no-tool inference on
+22 December 2026. Both factory calls returned `READY`. The adapter reported
+`opus` and `sonnet` through its selected-model response; the corresponding native
+assistant records reported `claude-opus-5-6` and `claude-sonnet-5-6`. The Sonnet
+probe also excluded `opus` as an author identity. These are local installation
+observations, not remote-server or unattended delivery acceptance.
+
+Use the explicit launcher in the self-development template with your absolute
+native Claude and `npx` paths. It pins `@agentclientprotocol/claude-agent-acp@0.116.0`,
+sets `CLAUDE_CODE_EXECUTABLE`, and pins the aliases using
+`ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6` and
+`ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6`. This uses the provider's
+[documented alias settings](https://code.claude.com/docs/en/model-config) and the
+adapter's [native executable support](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.116.0/README.md).
+No model-equivalence exception is added to the factory.
+
+The SDK's older default adapter **0.99.1** rejected full 5.6 selectors in the
+probe. Adapter 0.116.0 accepted them but reported the family aliases, so asking
+the factory for a full version ID correctly produced `ModelMismatch` before
+inference. Request the server's `opus`/`sonnet` selectors with explicit version
+settings. ACP verifies those family selectors; it does not prove a version from
+a menu label or an SDK-echoed request. Repeat the local acceptance check after
+client/adapter changes. The newer adapter also emits `auth/status_update`
+notifications unsupported by SDK 1.67.0; both probes completed despite those
+logged warnings. No SDK upgrade or remote contract acceptance is implied.
 
 ## Native Codex client versions
 
