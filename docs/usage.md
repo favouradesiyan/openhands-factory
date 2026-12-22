@@ -342,7 +342,9 @@ Each stage must have exactly one of `"no_findings": true` or `"findings_file": "
 Checks retain their exact run ID, SHA and commands; timed-out checks also retain
 `"timed_out": true` in the manifest item. A timeout and a killed process group do not prove
 that detached check descendants stopped: independently identify and drain them before
-attesting. Apply and then resubmit without editing the checkout:
+attesting. A timed-out local Git command appears as an item with only `git`, `run_id` and
+`operation`; leave it unchanged and follow the [Git timeout steps](troubleshooting.md#local-git-timeouts)
+before generating the plan. Apply and then resubmit without editing the checkout:
 
 ```sh
 oh-factory reconcile-interrupted -c factory.toml --project demo --job-id demo:issue-3 --manifest recovery.json
@@ -359,6 +361,8 @@ discarded but retained in history. Writers preserve partial files and unknown co
 That preservation lasts until the stage completes, including no-contribution failures,
 provider cooldowns and resumed backoff waits; reset policy cannot erase reconciled work.
 Enrolled deliveries require a clean checkout and retain the original repair budget/receipts.
+Git items are the exception: they allow uncommitted files, which may be a finished author's work.
+Inspect those files before attesting, because the factory commits them when it resumes.
 Check recovery also requires a clean checkout at the checked SHA. It preserves the entire
 failed check checkpoint (including timeout/output) in the recovery receipt and runs fresh
 checks on resubmission. Completed agent stages are retained; reconciliation neither spends

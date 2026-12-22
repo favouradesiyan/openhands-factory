@@ -21,7 +21,7 @@ from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationE
 from .lease import Lease
 from .feedback import Finding
 from . import review_progress
-from .scm import git, validate_draft
+from .scm import GitTimeout, git, validate_draft
 
 
 RESTART_WITH_FRESH_EVIDENCE = ("CheckFailed", *AUTH_ERRORS)
@@ -479,7 +479,7 @@ class Delivery:
             if manifest is None:
                 return {"job_id": job_id, **inspection, "reason": "",
                         "worker_drain": {"confirmed": False, "stopped_by": "", "evidence": ""},
-                        "items": [dict(item, no_findings=True) if not item.get("checks") else item for item in items]}
+                        "items": [dict(item, no_findings=True) if item.get("stage") else item for item in items]}
             if (not isinstance(manifest, dict) or manifest.get("job_id") != job_id
                     or any(manifest.get(k) != v for k, v in inspection.items())):
                 raise ConfigError("workspace or manifest identity changed; obtain a new plan")
@@ -490,7 +490,9 @@ class Delivery:
                 raise ConfigError("explicit evidence that the coordinator and executor children exited is required")
             policy = data.get("initial_repair", {}) if not data.get("draft_url") else {}
             intent = policy.get("commit_intent")
-            if intent and policy.get("owned_head") == intent["parent"]:
+            # A timed-out commit leaves its intent pending; _initial_commit still verifies parent and tree.
+            if (intent and policy.get("owned_head") == intent["parent"]
+                    and not (items and all(item.get("git") for item in items))):
                 raise ConfigError("pending commit intent must be settled before reconciliation")
             if not items or policy and len(items) != 1:
                 raise ConfigError("expected interrupted work, at most one item for enrolled delivery")
@@ -502,13 +504,17 @@ class Delivery:
             for supplied in manifest["items"]:
                 if not isinstance(supplied, dict):
                     raise ConfigError("manifest item must be an object")
-                allowed = ({"checks", "run_id", "sha", "commands", "timed_out"} if supplied.get("checks") else
+                allowed = ({"git", "run_id", "operation"} if supplied.get("git") else
+                           {"checks", "run_id", "sha", "commands", "timed_out"} if supplied.get("checks") else
                            {"job_id", "stage", "conversation_id", "input_sha", "log_path", "attempt",
                             "findings_file", "no_findings"})
                 if set(supplied) - allowed:
                     raise ConfigError("unexpected manifest item fields; findings must come from findings_file")
                 item = {key: supplied[key] for key in allowed if key in supplied}
                 normalized["items"].append(item)
+                if item.get("git"):
+                    # A finished author's uncommitted work may be here; the fingerprint binds it.
+                    continue
                 if item.get("checks"):
                     try:
                         self._clean(workspace)
@@ -551,7 +557,9 @@ class Delivery:
     def _recovery_gate(self, job_id, data, lease):
         interrupted = self.store.interrupted_items(job_id)
         pending = self.store.recovery_pending(job_id, data)
-        mismatch = bool(pending and self.workspace_fingerprint(data["workspace"]) != data["recovery"]["fingerprint"])
+        # Do not run more Git beside work that already needs a drain.
+        mismatch = bool(not interrupted and pending
+                        and self.workspace_fingerprint(data["workspace"]) != data["recovery"]["fingerprint"])
         if interrupted or mismatch:
             data.update(status="blocked", error_code="WorkspaceDrainRequired",
                         error="checkout changed after reconciliation; restore its fingerprint" if mismatch else
@@ -568,6 +576,8 @@ class Delivery:
         if pending and data["recovery"].pop("fingerprint_blocked", False):
             data.update(error_code=None, error="reconciled checkout fingerprint restored")
             self.store.save_delivery(job_id, data, owner=lease.owner)
+        # Settle Git now: the factory's own commit would later look like a fingerprint mismatch.
+        pending = [item for item in pending if not item.get("git")]
         if data.get("recovery") and not pending:
             data.setdefault("recoveries", []).append({**data.pop("recovery"), "resumed_at": time.time()})
             self.store.save_delivery(job_id, data, owner=lease.owner)
@@ -709,7 +719,8 @@ class Delivery:
             reservation = self._reserve(number, None)
             if reservation is None:
                 raise StageBlocked("delivery capacity or ownership is busy", "LeaseActive")
-            with Lease(self.store, *reservation, self.project.lease_seconds) as lease:
+            with (Lease(self.store, *reservation, self.project.lease_seconds) as lease,
+                  self._git_timeouts(job_id, lease)):
                 current = self._review_recovery_inspection(number, self.scm.get_issue(number), stage)
                 editable = {"reason", "no_findings", "worker_drain"}
                 if (not isinstance(manifest, dict) or set(manifest) != set(current)
@@ -774,7 +785,7 @@ class Delivery:
         if job_id != self._job_id(number) or not self.store.owns(job_id, owner):
             raise StageBlocked("delivery reservation expired or changed", "LeaseLost")
         p = self.project
-        with Lease(self.store, job_id, owner, p.lease_seconds) as lease:
+        with Lease(self.store, job_id, owner, p.lease_seconds) as lease, self._git_timeouts(job_id, lease):
             root = Path(p.workspace).expanduser().resolve() / ".oh-factory-workspaces"
             root.mkdir(parents=True, exist_ok=True)
             key = hashlib.sha256(job_id.encode()).hexdigest()[:24]
@@ -859,6 +870,7 @@ class Delivery:
                     restart_checkout_sha = None
                     restart_source = None
                     previous_checkouts = data.get("previous_checkouts", []) if data else []
+                    recoveries = data.get("recoveries") if data else None
                     if restart:
                         restart_source = data.get("restart_source") or {
                             "base_sha": data.get("base_sha"), "checkout_source": data.get("checkout_source")}
@@ -899,6 +911,8 @@ class Delivery:
                         if p.scm == "gitlab":
                             data["restart_source"] = restart_source
                         data["previous_checkouts"] = previous_checkouts
+                        if recoveries:
+                            data["recoveries"] = recoveries
                     if recovering:
                         data["auth_recovery"] = True
                 if data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
@@ -921,6 +935,30 @@ class Delivery:
                 self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
                 return {"job_id": job_id, **data}
 
+    def _mark_git_timeout(self, job_id, data, exc):
+        """Require a drain of the delivery checkout after Git timed out in it."""
+        if (not isinstance(exc, GitTimeout) or exc.workspace != Path(data["workspace"])
+                or any(not item.get("git") for item in self.store.interrupted_items(job_id, data))):
+            return False
+        marker = {"run_id": uuid.uuid4().hex, "operation": exc.operation, "at": time.time()}
+        if previous := data.get("git_timeout"):
+            # A new run ID voids any attestation made before this timeout.
+            marker["superseded"] = previous.pop("superseded", []) + [previous]
+        data["git_timeout"] = marker
+        return True
+
+    @contextmanager
+    def _git_timeouts(self, job_id, lease):
+        """Record owned timeouts that escape _record_failure, leaving other saved state alone."""
+        try:
+            yield
+        except GitTimeout as exc:
+            lease.check()
+            data = self.store.delivery(job_id)
+            if data and self._mark_git_timeout(job_id, data, exc):
+                self.store.save_delivery(job_id, data, owner=lease.owner)
+            raise
+
     def _record_failure(self, job_id, data, lease, exc):
         # Failed reconciliation has no established state outcome to persist.
         if isinstance(exc, StateReconciliationError):
@@ -930,7 +968,8 @@ class Delivery:
         code = getattr(exc, "code", type(exc).__name__)
         running = [r for r in self.store.stages(job_id) if r.status == "running"]
         policy = data.get("initial_repair")
-        if policy and (running or code == "WorkspaceDrainRequired"):
+        git_timeout = self._mark_git_timeout(job_id, data, exc)
+        if policy and (running or git_timeout or code == "WorkspaceDrainRequired"):
             policy["drain_required"] = True
         data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
                     error=str(exc), error_code=code)
@@ -939,7 +978,7 @@ class Delivery:
             data["repairs"][-1].update(status=data["status"], error_code=code,
                                       error=data["error"])
         # A stage still running here never proved non-contribution; only reconciliation settles it.
-        interrupted = self.store.interrupted_items(job_id)
+        interrupted = self.store.interrupted_items(job_id, data)
         if interrupted:
             data["interrupted_items"] = interrupted
         else:

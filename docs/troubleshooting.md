@@ -138,6 +138,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
 | `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
 | `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
+| `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). A timed-out new clone needs no drain; retry `submit`. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
 | `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
 | `PersistentStateRequired` | Operation needs durable SQLite state. Configure a persistent DB and associated workspace, not an ephemeral/in-memory store. |
@@ -280,7 +281,8 @@ moved checkout before changing check state. Inline `findings` or unknown item fi
 invalid; use `findings_file` or `no_findings: true`. Repeated recoveries carry all findings
 for the same input SHA since the last completed attempt into the next prompt in order; the
 combined findings count toward the complete prompt budget.
-Pending commit intents are deliberately refused by this command.
+Pending commit intents are deliberately refused for stage and check items. A Git item accepts one,
+because the resumed delivery still verifies the intended parent and tree.
 
 This gate protects stages that fail while running this version. Upgrading does not reopen
 stages that an older version already marked `blocked`: a zero-budget or published-repair stage
@@ -297,6 +299,20 @@ changed; generate a fresh plan after inspecting state. `InitialRepairHistoryTooL
 covers oversized recovery findings or redaction-budget exhaustion: keep the original log and
 provide a smaller findings file. An omission refuses reconciliation without settling the attempt.
 Dashboard `stale` with `lease_missing` is evidence of missing ownership, never worker exit.
+
+### Local Git timeouts
+
+1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
+   smudge filters, diff drivers and fsmonitor hooks. Killing Git does not stop them.
+2. Preserve any late output outside the checkout. Remove a stale `.git/index.lock` only after all
+   of those processes have exited.
+3. Fix or disable the hanging filter in the checkout. The plan itself runs Git and would hang again.
+4. Generate a `reconcile-interrupted --plan`, attest the drain and apply it. Leave the item's `git`,
+   `run_id` and `operation` unchanged; it takes no findings field.
+5. Run `submit`. Do not rely on `tick` to resume it. Do not edit the checkout after planning.
+
+If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
+those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.
 
 ## Retained raw evidence
 

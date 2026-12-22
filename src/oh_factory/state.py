@@ -679,23 +679,29 @@ class StateStore:
             (job_id, stage),
         ).fetchall()
 
-    def interrupted_items(self, job_id):
+    def interrupted_items(self, job_id, data=None):
+        """Work that needs a drain; pass ``data`` to inspect a delivery before it is saved."""
+        data = (self.delivery(job_id) or {}) if data is None else data
         rows = self.db.execute("SELECT * FROM stages WHERE status='running' ORDER BY job_id,seq").fetchall()
         items = [{k: row[k] for k in ("job_id", "stage", "conversation_id", "input_sha", "log_path")}
                  | {"attempt": row["attempts"]} for row in rows
                  if row["job_id"] == job_id or _feedback_parent(row["job_id"]) == job_id]
-        checks = (self.delivery(job_id) or {}).get("checks", {})
+        checks = data.get("checks", {})
         if checks.get("status") == "running" or checks.get("timed_out"):
             item = {"checks": True, **{k: checks.get(k) for k in ("run_id", "sha", "commands")}}
             if checks.get("timed_out"):
                 item["timed_out"] = True
             items.append(item)
+        if marker := data.get("git_timeout"):
+            items.append({"git": True, "run_id": marker["run_id"], "operation": marker["operation"]})
         return items
 
     def recovery_pending(self, job_id, data):
         pending = []
         for item in data.get("recovery", {}).get("items", []):
-            if item.get("checks"):
+            if item.get("git"):
+                advanced = False  # The recovery gate archives it once the fingerprint matches.
+            elif item.get("checks"):
                 advanced = data.get("checks", {}).get("run_id") != item.get("run_id")
             else:
                 row = next((r for r in self.stages(item["job_id"]) if r.stage == item["stage"]), None)
@@ -722,7 +728,7 @@ class StateStore:
             if not actual or supplied != actual:
                 raise ConfigError("interrupted manifest changed; obtain a new plan")
             for item in actual:
-                target = job_id if item.get("checks") else item["job_id"]
+                target = item.get("job_id", job_id)  # Checks and Git belong to the delivery itself.
                 if (governing_lease(target) != job_id
                         or target != job_id and _feedback_parent(target) != job_id):
                     raise StageBlocked("interrupted item is not governed by this delivery", "LeaseLost")
@@ -738,6 +744,15 @@ class StateStore:
             if data.get("recovery"):
                 data.setdefault("recoveries", []).append(data.pop("recovery"))
             for item in manifest["items"]:
+                if item.get("git"):
+                    receipt["git_timeout"] = data.pop("git_timeout")
+                    dispatch = (policy or {}).get("dispatch")
+                    if dispatch and dispatch["stage"] == "implementer" and not policy.get("commit_intent"):
+                        row = next(r for r in self.stages(job_id) if r.stage == "implementer")
+                        if row.status == "completed" and row.attempts > dispatch["after_attempt"]:
+                            # The author finished; only the factory's own Git work was interrupted.
+                            policy.pop("dispatch")
+                    continue
                 if item.get("checks"):
                     receipt["checks"] = deepcopy({k: v for k, v in data["checks"].items() if k != "reconciled"})
                     data["checks"].pop("timed_out", None)
@@ -761,7 +776,7 @@ class StateStore:
                     policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": row["attempts"]}
                     if policy.get("dispatch", {}).get("stage") == stage:
                         policy.pop("dispatch")
-            for child in {item["job_id"] for item in actual if not item.get("checks") and item["job_id"] != job_id}:
+            for child in {item["job_id"] for item in actual if item.get("job_id", job_id) != job_id}:
                 self._finish_run(child, "blocked", "WorkspaceDrainRequired", "interrupted work reconciled by operator")
             if policy:
                 policy["drain_required"] = False
