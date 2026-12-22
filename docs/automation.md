@@ -16,9 +16,10 @@ For the factory's own tracked issues, use the
 [canonical self-development TOML](../examples/self-development.toml) and
 [supervised guide](self-development.md). It uses the same SCM Delivery gates as
 the generic GitHub example. The manual `examples/factory.toml` smoke does not.
-Registration must use a reviewed commit containing the selected template; the
-historical install pin below predates it. This change does not lift the wrapper's
-publication gate or replace the pending desktop/private-checkout pilot.
+The install pin below includes this template, Claude 5.6 profile settings and the audited
+recovery commands. Use the same commit for the runner, plugin and downloaded
+configuration. This does not lift the wrapper's publication gate or replace the
+pending desktop/private-checkout pilot.
 
 ## Install the CLI on macOS or Linux
 
@@ -27,14 +28,16 @@ SDK-default ACP commands, or install your chosen native CLI and adapter for a tr
 Record the OS, architecture and versions. Use an absolute `RUNNER_VENV` path and a fetchable, reviewed
 40-character commit SHA that contains the plugin manifest and script. The recipe templates carry an
 invalid placeholder until the reviewed commit is available. No clone is needed; reinstalling the same
-SHA is safe.
+SHA is safe for a stopped runner. For upgrades, follow the
+[backup and cutover procedure](usage.md#upgrade-an-existing-runner) before changing
+an existing installation.
 
 ```sh
 # Operator-owned absolute paths outside every agent checkout; adjust as needed.
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=6682afc4c8f6cc85150c5abbb86d067deada2919   # reviewed pin
+PLUGIN_SHA=91d480f36081c7f878a0593009ed2ced9190cd71   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"

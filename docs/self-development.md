@@ -24,10 +24,10 @@ reset that cap or erase findings.
 ## Configure one supervised run
 
 1. Install the runner from a reviewed commit containing this template, following
-   [installation](../README.md#requirements-and-install). The historical install
-   pin in the general guide predates this template; select a reviewed commit that
-   contains it and install the runner from that same commit. Keep the installation
-   and config outside all agent checkouts. Do not overwrite a running service's
+   [installation](../README.md#requirements-and-install). The documented pin includes
+   this template and its Claude 5.6 settings; use that same commit for the runner
+   and downloaded template. Keep the installation and config outside all agent
+   checkouts. Do not overwrite a running service's
    config or reuse its database for this trial.
 2. Copy the template to an operator-owned file, or fetch
    `examples/self-development.toml` from that exact commit without cloning. Set
