@@ -119,7 +119,7 @@ accepted there. The delivery coordinator constructs its own evidence-bound promp
 | `base_branch` | `main` | Target base; must not begin with `-` |
 | `ready_label` | `factory:ready` | Exact admission label, nonempty for SCM |
 | `publication` | `dry-run` | `enabled` permits supervised branch/draft publication after all gates |
-| `watchdog_statuses` | `false` | GitHub only: publish exact-commit local test/review statuses for the upstream watchdog when publication is enabled; excludes Autofix. Requires Commit statuses write permission; see [handoff limits](interop.md#after-the-factory-review-and-delivery-watchdog) |
+| `watchdog_statuses` | `false` | GitHub only: publish exact-commit local test/review statuses for the upstream watchdog when publication is enabled. Autofix also requires discovery and repaired-replay evidence. Requires Commit statuses write permission; see [handoff limits](interop.md#after-the-factory-review-and-delivery-watchdog) |
 | `branch_prefix` | `factory/` | Reserved bot prefix ending `/`; letters/digits/underscore/hyphen; no `codex` |
 | `checks` | `[]`; nonempty for SCM | Shell commands in the isolated checkout, using the [minimal check environment](security.md#credentials-and-environment). Keep output well under 200,000 characters so review prompts fit the redaction bound |
 | `check_timeout` | `600`, >0 seconds | Timeout for each check invocation |
