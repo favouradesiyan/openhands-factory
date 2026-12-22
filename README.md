@@ -28,7 +28,7 @@ Register the plugin in an OpenHands Automation with these plugin-spec values:
 | --- | --- |
 | `source` | `https://github.com/favouradesiyan/openhands-factory.git` |
 | `repo_path` | `plugins/oh-factory` |
-| `ref` | `6682afc4c8f6cc85150c5abbb86d067deada2919` |
+| `ref` | `91d480f36081c7f878a0593009ed2ced9190cd71` |
 
 The `ref` must be a reviewed, full 40-character commit SHA, and the runner below
 must be installed from the same commit. Changing the pin is itself a reviewed change.
@@ -57,7 +57,7 @@ this repository.
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=6682afc4c8f6cc85150c5abbb86d067deada2919   # reviewed pin
+PLUGIN_SHA=91d480f36081c7f878a0593009ed2ced9190cd71   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
@@ -65,7 +65,9 @@ python3.12 -m venv "$RUNNER_VENV"
 ```
 
 The last command proves the installed revision. Re-running the block with the same
-SHA is safe. Fetch the example configuration from the same commit the first time
+SHA is safe for a stopped runner. For an existing service, follow the
+[backup and cutover procedure](docs/usage.md#upgrade-an-existing-runner) first.
+Fetch the example configuration from the same commit the first time
 only; an existing `$CONFIG` is never replaced:
 
 ```sh

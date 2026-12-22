@@ -27,7 +27,7 @@ reviewed commit:
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=6682afc4c8f6cc85150c5abbb86d067deada2919   # reviewed pin
+PLUGIN_SHA=91d480f36081c7f878a0593009ed2ced9190cd71   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
@@ -35,10 +35,35 @@ python3.12 -m venv "$RUNNER_VENV"
 ```
 
 The last command proves the installed revision; re-running the block with the same
-SHA is safe. Use the same SHA as the Automation plugin `ref`. Source checkouts and
-the test suite are for contributors ([contributing](contributing.md)). A new machine
+SHA is safe for a stopped runner. Use the same SHA as the Automation plugin `ref`.
+Source checkouts and the test suite are for contributors ([contributing](contributing.md)). A new machine
 still needs the sign-in and sandbox checks below; this guide is not evidence that a
 clean-Mac acceptance run has been performed.
+
+### Upgrade an existing runner
+
+The pinned install above includes the Claude 5.6 self-development template,
+`retry`, `reconcile-interrupted`, `reconcile-review`, and Autofix watchdog evidence
+handoff. Installing an older pin while following this guide can leave those
+commands or behaviors unavailable.
+
+Pause scheduled intake and confirm all coordinators **and their executor children**
+have stopped before changing an existing service. Follow the drain guidance for
+uncertain workers; a free lease alone is insufficient. Back up the configuration,
+SQLite state and run artifacts. Use SQLite's backup API for the database so
+uncheckpointed WAL transactions are included; copying only the main `.db` file
+can omit retained work. Install the new pin into a **separate** virtual
+environment and check its `direct_url.json` revision with the command above.
+Validate a copy of the configuration and inspect the new CLI's `--help` before
+switching the service's CLI path and the Automation plugin `ref` together. Preserve
+existing configuration; compare new examples manually. Do not restart blocked jobs,
+reset repair budgets or turn on publication as part of an install upgrade.
+
+Keep the previous environment and backup until the cutover is verified. If state
+migration or writes occurred, restoring only the old executable is not a rollback:
+stop and drain again, preserve the new evidence, and inspect state compatibility
+before using a backed-up copy. Never have old and new coordinators own the same
+workspace at once.
 
 ## 2. Configure one sandbox
 
