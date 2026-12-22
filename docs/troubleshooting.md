@@ -47,6 +47,16 @@ run visible again. Do not archive unresolved work merely to clear the screen.
 
 ## Readiness and provider failures
 
+A finished review containing provider-routing text can come from an adapter
+that incorrectly finalized a failed turn as successful. Repeating that review
+can spend the format-repair budget without producing a review. Codex ACP 2.16.2
+fixes the producer-side ACP v1 terminal-error path; the factory SDK's default
+adapter pin remains 2.2.2. Use the credential-free
+[released adapter contract](provider-failure-contract-plan.md) before considering
+an upgrade. Do not classify quoted task text as a provider error or clear saved
+repair receipts. The full remote error/identity path and worker-drain prerequisite
+remain separate from this local verification.
+
 | Code | Meaning and recovery |
 | --- | --- |
 | `ApiKeyMissing` | Named model-key variable is absent. Load it securely into the actual coordinator environment, then retry. |
