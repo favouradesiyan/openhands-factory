@@ -43,9 +43,20 @@ def test_template_selects_delivery_gates_and_requested_chain():
     assert project.scm == "github" and project.publication == "dry-run"
     assert project.initial_max_repairs == 5
     assert [s.name for s in project.stages] == ["planner", "plan_reviewer", "implementer", "diff_reviewer"]
-    for role in project.roles.values():
+    for name, role in project.roles.items():
         chain = cfg.profile_chain(role.profile, role.fallback)
-        assert [cfg.profiles[name].model for name in chain] == ["opus", "gpt-6.3-astra", "gpt-6.2-sol"]
+        primary = "sonnet" if name.endswith("reviewer") else "opus"
+        assert [cfg.profiles[name].model for name in chain] == [primary, "gpt-6.3-astra", "gpt-6.2-sol"]
+        command = cfg.profiles[role.profile].argv
+        assert "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6" in command
+        assert "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6" in command
+        assert "CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude" in command
+        assert command[-1] == "@agentclientprotocol/claude-agent-acp@0.116.0"
+    for profile in ("codex-astra", "codex-sol"):
+        assert cfg.profiles[profile].argv == [
+            "/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex",
+            "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js",
+        ]
 
 
 def test_rejected_plan_cannot_reach_implementation_or_publication(self_delivery):
@@ -76,7 +87,7 @@ def test_feedback_repair_keeps_exact_commit_gate_and_restart_deduplication(self_
     assert len(result["initial_repair"]["receipts"]) == 1
     assert result["base_sha"] != scm.base_heads["main"]  # Preserve the pinned ordinary issue snapshot.
     rows = {r.role: r for r in store.stages(result["job_id"])}
-    assert rows["plan_reviewer"].model == rows["diff_reviewer"].model == "gpt-6.3-astra"
+    assert rows["plan_reviewer"].model == rows["diff_reviewer"].model == "sonnet"
     assert rows["implementer"].model == "opus"
     assert rows["diff_reviewer"].input_sha == result["checks"]["sha"] == result["reviewed_sha"]
     assert scm.pushes == scm.creates == 0
@@ -108,14 +119,15 @@ def test_failed_checks_or_rejected_diff_cannot_publish(self_delivery, failure):
         assert "diff_reviewer" not in agents.calls
 
 
-def test_cooldown_survives_restart_and_keeps_independent_fallbacks(self_delivery, monkeypatch):
+@pytest.mark.parametrize("sonnet_unavailable", [False, True])
+def test_cooldown_survives_restart_and_keeps_independent_fallbacks(self_delivery, monkeypatch, sonnet_unavailable):
     delivery, _, factory_for = self_delivery
     cfg, store, scm, agents, _ = delivery
     delegate = factory_for(store)
     selected = []
     def unavailable(name, profile, env):
         selected.append(name)
-        if name == "claude-opus":
+        if name == "claude-opus" or (sonnet_unavailable and name == "claude-sonnet"):
             failure = ProviderFailure("Fixture pre-dispatch limit", "UsageLimit")
             failure.stage_metadata = {"contributed": False}
             raise failure
@@ -132,10 +144,15 @@ def test_cooldown_survives_restart_and_keeps_independent_fallbacks(self_delivery
     store.close()
     store = StateStore(cfg.state_db)
     assert store.circuit("claude-opus")
-    result = Coordinator(cfg, store, factory_for(store), skip_preflight=True).submit("demo", 3, scm)
+    delegate = factory_for(store)
+    selected.clear()
+    result = Coordinator(cfg, store, unavailable, skip_preflight=True).submit("demo", 3, scm)
     assert result["status"] == "dry-run", result.get("error")
     assert not result["initial_repair"]["receipts"]
     rows = {row.role: row for row in store.stages(result["job_id"])}
     assert rows["planner"].model == rows["implementer"].model == "gpt-6.3-astra"
-    assert rows["plan_reviewer"].model == rows["diff_reviewer"].model == "gpt-6.2-sol"
+    reviewer = "gpt-6.2-sol" if sonnet_unavailable else "sonnet"
+    assert rows["plan_reviewer"].model == rows["diff_reviewer"].model == reviewer
+    assert "claude-opus" not in selected
+    assert bool(store.circuit("claude-sonnet")) == sonnet_unavailable
     assert scm.pushes == scm.creates == 0

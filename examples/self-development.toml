@@ -1,5 +1,7 @@
 # Gated issue delivery for supervised self-development; see docs/self-development.md.
 # Copy outside agent workspaces and set absolute persistent paths before use.
+# Replace every /absolute/path/to/... below with a verified operator-owned executable.
+# Requires native Claude Code >=2.1.354 and Node >=22; verify the local adapter.
 state_db = ".oh-factory-self/state.db"
 
 [profiles.claude-opus]
@@ -8,18 +10,29 @@ provider = "claude-code"
 auth = "native"
 model = "opus"
 fallback = ["codex-astra", "codex-sol"]
+command = ["/usr/bin/env", "CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude", "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6", "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6", "/absolute/path/to/npx", "-y", "@agentclientprotocol/claude-agent-acp@0.116.0"]
+
+[profiles.claude-sonnet]
+kind = "acp"
+provider = "claude-code"
+auth = "native"
+model = "sonnet"
+fallback = ["codex-astra", "codex-sol"]
+command = ["/usr/bin/env", "CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude", "ANTHROPIC_DEFAULT_OPUS_MODEL=claude-opus-5-6", "ANTHROPIC_DEFAULT_SONNET_MODEL=claude-sonnet-5-6", "/absolute/path/to/npx", "-y", "@agentclientprotocol/claude-agent-acp@0.116.0"]
 
 [profiles.codex-astra]
 kind = "acp"
 provider = "codex"
 auth = "native"
 model = "gpt-6.3-astra"
+command = ["/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex", "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js"]
 
 [profiles.codex-sol]
 kind = "acp"
 provider = "codex"
 auth = "native"
 model = "gpt-6.2-sol"
+command = ["/usr/bin/env", "CODEX_PATH=/absolute/path/to/codex", "/absolute/path/to/node", "/absolute/path/to/codex-acp/dist/index.js"]
 
 [projects.self]
 scm = "github"
@@ -38,6 +51,6 @@ publication = "dry-run"
 # Reviewers skip every model that contributed retained work to their author stage.
 [projects.self.roles]
 planner = "claude-opus"
-plan_reviewer = "claude-opus"
+plan_reviewer = "claude-sonnet"
 implementer = "claude-opus"
-diff_reviewer = "claude-opus"
+diff_reviewer = "claude-sonnet"

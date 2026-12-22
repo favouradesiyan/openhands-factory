@@ -9,9 +9,13 @@ diff review → optional draft publication. A rejected plan returns feedback to 
 planner; implementation starts only after approval. Checks and diff approval must
 bind to the same commit before a draft can be published.
 
-The template requests Claude `opus`, then Astra `gpt-6.3-astra`, then Sol
-`gpt-6.2-sol` for all four roles. Reviewers exclude models that contributed retained
-work to the author stage, so a healthy Claude primary may be skipped for review.
+The template requests Claude Opus 5.6 (`opus`) for planning and implementation,
+and Claude Sonnet 5.6 (`sonnet`) for reviews. Both use Astra `gpt-6.3-astra`, then
+Sol `gpt-6.2-sol` as backups. Separate Claude identities let a healthy Claude
+reviewer check an Opus author's work. Reviewers still exclude every model that
+contributed retained work. Cooldowns are profile-scoped: an unavailable Opus
+does not by itself disable Sonnet; if both are unavailable, Astra can author
+and Sol can review independently.
 Rejection is not a provider outage and does not trigger provider fallback.
 Three repair rounds are the normal target; two more are a buffer within the
 persisted five-repair cap shared by the initial delivery. Restarting does not
@@ -39,6 +43,20 @@ reset that cap or erase findings.
    selector and reports its actual selection; `doctor` alone does not prove this.
    Older bundled clients may need a trusted launcher configured through `command`
    as described in [the model matrix](model-matrix.md#native-codex-client-versions).
+   For both Claude profiles, replace `/absolute/path/to/claude` and
+   `/absolute/path/to/npx` in the supplied `command` arrays with the paths from
+   `command -v claude` and `command -v npx`. Update Claude Code to **2.1.354 or
+   later**, and use **Node 22 or later**. Keep the explicit 5.6 environment settings
+   and adapter **0.116.0** pin. These select your native client instead of the
+   adapter's bundled client. Removing the command falls back to the older SDK
+   default and does not establish 5.6 support. The placeholders deliberately
+   require setup; schema validation does not prove executable availability.
+   See [the verified Claude setup](model-matrix.md#native-claude-56-setup) for the
+   distinction between family selectors and native response versions.
+   For both backup profiles, replace the native `codex`, Node and built adapter
+   paths as described in [the native backup setup](model-matrix.md#native-codex-client-versions).
+   These commands are also mandatory: the SDK's default bundled client predates
+   the requested models. Keep adapter installation outside every agent workspace.
 4. Set `FACTORY_CONFIG` to the absolute config path and `ISSUE_NUMBER` to one small
    existing, labelled sandbox issue with objective acceptance criteria. Use the
    runner virtual environment's executable:
