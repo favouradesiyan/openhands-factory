@@ -200,5 +200,16 @@ that the request was not sent.
 Raw job logs still use `gh` for a bounded streamed tail. The broader transport
 task in #15 therefore remains open.
 
+A 22 December 2026 survey of `OpenHands/extensions` at
+`a98e22f5b2a75c10cd11ca4191575b3b940974b7` found that its shared GitHub helper
+still reads JSON bodies in full. GitHub's [job-log endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run)
+redirects to a short-lived download URL. Replacing the current subprocess would
+require credential-free redirect handling, a bounded tail and a whole-download
+timeout. A socket inactivity timeout alone is insufficient for a slowly streaming
+response. Keep the existing 120-second subprocess timeout and temporary-file spool
+until a replacement preserves all three guarantees; do not broaden JSON redirect
+permissions to accommodate logs. PR/issue creation and commit-status writes already
+use the shared HTTP helper and do not require `gh`.
+
 JSON transport verification is credential-free; live GitHub acceptance is a later
 maintainer step.

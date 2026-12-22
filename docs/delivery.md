@@ -15,8 +15,8 @@ watchdog integration, current handoff limits and revision ownership.
 
 Start with [examples/github.toml](../examples/github.toml). Set the allowlisted `repo`,
 explicit model IDs and check commands for your sandbox. Install `git` and `gh`
-(required for publication, issue creation and job logs; JSON reads use the pinned
-in-process transport) and export the configured publisher token and agent API keys on the trusted runner.
+(`gh` is required for job logs; Git handles pushes and the pinned in-process
+transport handles JSON reads and writes) and export the configured publisher token and agent API keys on the trusted runner.
 The publisher needs issue/PR read access, contents write, and pull-request write.
 Opt-in `watchdog_statuses = true` also requires Commit statuses write; normal
 `tick`/`submit` reconciles interrupted status handoffs. See [watchdog handoff](interop.md#after-the-factory-review-and-delivery-watchdog) before enabling an external merge watchdog.

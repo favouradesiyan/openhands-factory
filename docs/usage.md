@@ -12,8 +12,8 @@ desktop backend, because a localhost-only desktop cannot receive public webhooks
 
 ## 1. Install on a clean Mac
 
-Install Python 3.12 or later, Git and, for GitHub publication, issue creation and
-job-log reads, GitHub CLI (`gh`). JSON reads use the pinned in-process transport.
+Install Python 3.12 or later, Git and, for GitHub job-log reads, GitHub CLI (`gh`).
+Git handles publication pushes; JSON reads and writes use the pinned in-process transport.
 Install Node.js/`npx` for the SDK's default ACP commands. Use the official installers or
 your organization's package manager; do not install tools inside the application
 bundle of Agent Canvas. Follow [OpenHands SDK setup](https://docs.openhands.dev/sdk)
