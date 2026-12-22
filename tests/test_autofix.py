@@ -571,7 +571,10 @@ def test_stale_delivery_failure_refreshes_before_publishing(autofix, failure):
     original, number = ready(autofix, discover_one(autofix))
     passing_checks = f.p.checks
     def auth_failure(_):
-        raise StageBlocked("fixture credentials rejected", failure)
+        error = StageBlocked("fixture credentials rejected", failure)
+        # Rejected credentials never start a turn; real executors report the same proof.
+        error.stage_metadata = {"contributed": False, "model": None, "models": []}
+        raise error
 
     if failure == "CheckFailed":
         f.p.checks = ["exit 1"]

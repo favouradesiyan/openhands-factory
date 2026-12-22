@@ -296,7 +296,8 @@ def test_failed_author_requires_clean_attributed_retry(initial, work):
         (workspace / 'unattributed.txt').write_text('outside author')
     calls = list(agents.calls)
     result = submit(reopen(initial))
-    assert result['error_code'] == ('WorkspaceDrainRequired' if work == 'clean' else 'DirtyWorkspace')
+    # The drain gate now precedes the cleanliness check for every kind of leftover work.
+    assert result['error_code'] == 'WorkspaceDrainRequired'
     assert agents.calls == calls
     assert result['initial_repair']['receipts'] == stopped['initial_repair']['receipts']
     assert git(workspace, 'rev-parse', 'HEAD') == stopped['initial_repair']['owned_head']

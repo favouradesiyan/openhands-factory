@@ -459,10 +459,23 @@ class StateStore:
         )
 
     def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None):
-        """Block a stage and its run together, owned by ``lease`` when given."""
+        """Block a stage and its run together, owned by ``lease`` when given.
+
+        A proven no-contribution failure has already settled its stage as pending. A delivery
+        stage that is still running may have a live writer, so it stays running (and therefore
+        listed by ``interrupted_items``) until an operator attests the drain.
+        """
         with self.db:
             self._owned(lease, job_id)
-            self._block(job_id, stage, code, error, no_retained_work)
+            row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
+                                  (job_id, stage)).fetchone()
+            if row and row["status"] == "running" and self.governing_delivery(job_id) is not None:
+                self.db.execute("UPDATE stages SET error_code=?, error=?, updated_at=? WHERE job_id=? AND stage=?",
+                                (code, error, time.time(), job_id, stage))
+                self._log_attempt(job_id, stage, "uncertain", f"{code}: {error}")
+                self._stage_event(job_id, stage, "uncertain")
+            else:
+                self._block(job_id, stage, code, error, no_retained_work)
             self._finish_run(job_id, "blocked", code, error)
 
     def retire_run(self, job_id, code, error, *, lease):
@@ -762,6 +775,10 @@ class StateStore:
     def delivery(self, job_id: str) -> dict | None:
         row = self.db.execute("SELECT data FROM deliveries WHERE job_id=?", (job_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def governing_delivery(self, job_id):
+        """The delivery whose checkout a job writes to: its own, or its feedback parent's."""
+        return self.delivery(job_id) or self.delivery(governing_lease(job_id))
 
     def requirements_checkpoint(self, job_id):
         job = self.job(job_id)

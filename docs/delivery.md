@@ -34,8 +34,9 @@ oh-factory status -c examples/github.toml --job-id sandbox:issue-3
 `factory:ready`). `submit` explicitly selects an issue and enforces the same label
 requirement. Unlabeled issues never enter a checkout. Both commands acquire an
 owned SQLite lease and renew it during agent turns, checks, and provider calls.
-A checkout lock also prevents an expired worker and its replacement from editing
-the same files. Losing ownership stops the worker before it can publish. Blocked
+A checkout lock also keeps two live coordinators out of the same checkout. It says
+nothing about detached agent or check processes, which can outlive the coordinator
+that held it. Losing ownership stops the coordinator before it can publish. Blocked
 issues remain for operator attention while `tick` can select other admitted issues;
 `submit` can retry a transient check or authentication failure.
 
@@ -457,9 +458,12 @@ Initial unpublished delivery still runs locally as before. See the
 [reuse survey and implementation boundary](feedback-plan.md).
 
 Interrupted delivery stages and checks require `reconcile-interrupted` before retry,
-including after Ctrl-C or a check timeout. This includes zero-budget/legacy deliveries and
-repairs of published drafts. Follow the manifest and explicit worker-drain procedure in
-[usage](usage.md). Reconciliation preserves the existing repair budget and attempt history;
+including after Ctrl-C, a check timeout or an executor error without proof that the turn
+contributed nothing. This includes zero-budget/legacy deliveries, repairs of published
+drafts and feedback verification. The gate runs before any retry, fallback or
+`partial_work = "reset"`, and polling spends no resume attempt while it is closed. See the
+[writer handoff plan](writer-handoff-plan.md) for its boundary and limits.
+Follow the manifest and explicit worker-drain procedure in [usage](usage.md). Reconciliation preserves the existing repair budget and attempt history;
 it does not prove executor shutdown automatically. Changed fingerprints must be restored
 before resuming, and fresh discovery evidence waits until recovery has advanced.
 

@@ -95,6 +95,10 @@ class Delivery:
         return data["status"] in ("pending", "dry-run") or data.get("error_code") in (
             "StaleVerification", "IneligibleIssue", *RESTART_WITH_FRESH_EVIDENCE)
 
+    def _delivery_job(self, data):
+        finding = self.store.finding(data.get("autofix_fingerprint", ""))
+        return (finding or {}).get("delivery_job") or self._job_id(int(data["issue"].rsplit("/", 1)[-1]))
+
     def _repair_checkpoint(self, data):
         try:
             repair = data.get("repair") or {}
@@ -103,8 +107,7 @@ class Delivery:
             receipt = data.get("feedback_receipts", {}).get(key, {})
             sha = repair.get("from_sha")
             checks = repair.get("prior_checks", {})
-            finding = self.store.finding(data.get("autofix_fingerprint", ""))
-            job_id = (finding or {}).get("delivery_job") or self._job_id(int(data["issue"].rsplit("/", 1)[-1]))
+            job_id = self._delivery_job(data)
             if (not repairs or repairs[-1].get("receipt") != key
                     or repairs[-1].get("attempt") != repair.get("attempt")
                     or repair.get("attempt") != len(repairs) or len(repairs) > data.get("repair_limit", 0)
@@ -127,6 +130,9 @@ class Delivery:
     def can_resume_repair(self, data):
         if (not data or not data.get("repair") or not data.get("draft_url")
                 or not data.get("draft_number") or not self._repair_checkpoint(data)):
+            return False
+        # Polling must not spend a resume attempt on work that still needs an attested drain.
+        if self.store.interrupted_items(self._delivery_job(data)):
             return False
         number = data["issue"].rsplit("/", 1)[-1]
         if (data.get("repo") != self.project.repo or data.get("base") != self.project.base_branch
@@ -932,10 +938,13 @@ class Delivery:
         if data.get("repair"):
             data["repairs"][-1].update(status=data["status"], error_code=code,
                                       error=data["error"])
+        # A stage still running here never proved non-contribution; only reconciliation settles it.
+        interrupted = self.store.interrupted_items(job_id)
+        if interrupted:
+            data["interrupted_items"] = interrupted
+        else:
+            data.pop("interrupted_items", None)
         self.store.save_delivery(job_id, data, owner=lease.owner)
-        if running and not (policy and policy.get("drain_required")):
-            self.store.block(job_id, running[0].stage, data["error_code"], str(exc),
-                             no_retained_work=getattr(exc, "no_retained_work", False), lease=lease)
         lease.check()
         self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
         return {"job_id": job_id, **data}
