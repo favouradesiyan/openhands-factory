@@ -8,6 +8,15 @@ budget, and retires old approvals/checks. It requires clean, quiescent owned wor
 and rejects publication intents, unknown writers, and special-source provenance.
 The manifest is not a worker-drain proof or authority to overwrite remote work.
 
+`reconcile-review` is an explicit operator-only exception for an unusable completed
+initial review. Its drain and no-findings attestations must come from inspection of
+the exact conversation and worker-exit evidence. Arbitrary output text never establishes
+a provider outage. Explicit decision/progress markers cannot be discarded by this path;
+the operator remains responsible for recognizing substantive feedback without those markers.
+Recovery retains the original review and all repair credit already spent, discards only
+that reviewer's active identity/baseline, and preserves every author identity. The command
+does not stop workers, grant approval, open a provider circuit, or publish work.
+
 [Documentation index](README.md) · [Usage](usage.md) · [Architecture](architecture.md)
 
 Run the factory only on a trusted, dedicated account or managed runner. Local agent

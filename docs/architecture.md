@@ -118,3 +118,10 @@ until the reconciled work starts a new attempt/check run, completes, or its feed
 is durably retired as obsolete. A changed fingerprint blocks resumption; restoring it allows
 resumption using the same drain receipt. The separate #26 runtime safety gate and #46
 executor lifecycle investigation remain required; this durable-state fence does not close them.
+
+Retained completed reviews that contain no usable decision have a separate operator-only
+`reconcile-review` path. Its exact-state transaction stores the original reviewer row,
+baseline and attempt-history reference, then marks only that reviewer pending. The existing
+fingerprint fence applies on resume. Repair reservations, author provenance and review progress
+are unchanged. See the [reuse and recovery plan](review-recovery-plan.md) and
+[operator procedure](usage.md#recover-a-retained-unusable-review).

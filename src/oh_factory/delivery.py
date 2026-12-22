@@ -566,20 +566,21 @@ class Delivery:
             self.store.save_delivery(job_id, data, owner=lease.owner)
         return False
 
-    def _requirements_inspection(self, number, issue):
+    def _retry_context(self, number, issue, discarded_review=None):
         job_id = self._job_id(number)
+        code = "ReviewRecoveryConflict" if discarded_review else "RequirementsRetryConflict"
+        unavailable = "ReviewRecoveryUnavailable" if discarded_review else "RequirementsRetryUnavailable"
         checkpoint = self.store.requirements_checkpoint(job_id)
         data = self.store.delivery(job_id)
         policy = (data or {}).get("initial_repair", {})
         identity = self.c.issue_identity(self.name, number)
-        if (not data or data.get("status") != "blocked" or data.get("error_code") != "RequirementsChanged"
+        if (not data or data.get("status") != "blocked"
                 or policy.get("version") != 2 or not re.fullmatch(r"[0-9a-f]{64}", data.get("issue_snapshot", ""))
                 or data.get("autofix_fingerprint") or self.store.finding_for_issue(identity)
                 or self.store.feature_member(identity)
                 or any(data.get(k) for k in ("draft_url", "draft_number", "publication_intent", "repair",
                                             "repairs", "feedback_pending", "checkout_install", "restart_remote_sha"))):
-            raise StageBlocked("retry requires an enrolled, unpublished standalone RequirementsChanged delivery",
-                               "RequirementsRetryUnavailable")
+            raise StageBlocked("retry requires an enrolled, unpublished standalone delivery", unavailable)
         p = self.project
         expected = {"repo": p.repo, "base": p.base_branch, "branch": f"{p.branch_prefix}issue-{number}",
                     "issue": issue.url, "issue_identity": identity}
@@ -589,7 +590,7 @@ class Delivery:
         workspace = root / hashlib.sha256(job_id.encode()).hexdigest()[:24]
         if (any(data.get(k) != v for k, v in expected.items()) or data.get("workspace") != str(workspace)
                 or not data.get("base_sha") or policy.get("commands") != p.checks):
-            raise StageBlocked("saved destination, checkout or checks changed", "RequirementsRetryConflict")
+            raise StageBlocked("saved destination, checkout or checks changed", code)
         rows = self.store.stages(job_id)
         job = self.store.job(job_id)
         assignments = [(s.name, s.role, p.roles[s.role].profile,
@@ -597,11 +598,11 @@ class Delivery:
                        for s in p.stages]
         if (not job or job["project"] != self.name or job["task"] != data["task"]
                 or [(r.stage, r.role, r.configured_profile, r.configured_model) for r in rows] != assignments):
-            raise StageBlocked("saved roles or task differ from configuration", "RequirementsRetryConflict")
+            raise StageBlocked("saved roles or task differ from configuration", code)
         if (policy.get("drain_required") or policy.get("dispatch") or data.get("recovery")
                 or data.get("interrupted_error") or self.store.interrupted_items(job_id)
                 or data.get("checks", {}).get("timed_out")
-                or any(r.status not in ("completed", "pending") or (r.attempts and (
+                or any(r.status not in ("completed", "pending") or (r.attempts and r.stage != discarded_review and (
                     r.identity_version != 1 or None in self.store.contributing_models(job_id, r.stage))) for r in rows)):
             raise StageBlocked("uncertain or interrupted work needs separate reconciliation", "WorkspaceDrainRequired")
         self._check_checkout_source(data)
@@ -617,20 +618,113 @@ class Delivery:
         self._git(workspace, "merge-base", "--is-ancestor", data["base_sha"], head)
         self._admit(issue, check_source=True, delivery_base=data["base_sha"])
         if self.scm.remote_head(data["branch"]) or self.scm.find_draft(data["branch"]):
-            raise StageBlocked("remote work requires revision-ownership reconciliation", "RequirementsRetryUnavailable")
-        if len(policy["receipts"]) >= policy["limit"]:
-            raise StageBlocked("initial delivery exhausted its persisted repair budget", "InitialRepairBudgetExhausted")
-        snapshot = issue_snapshot(issue)
-        if snapshot == data["issue_snapshot"]:
-            raise StageBlocked("requirements are unchanged; use submit to resume", "RequirementsRetryConflict")
+            raise StageBlocked("remote work requires revision-ownership reconciliation", unavailable)
         names = {name for role in p.roles.values()
                  for name in self.c.config.profile_chain(role.profile, role.fallback)}
         config = [p.model_dump(mode="json"), {n: self.c.config.profiles[n].model_dump(mode="json") for n in names}]
         return {"version": 1, "job_id": job_id, **expected, "workspace": str(workspace), "head": head,
                 "fingerprint": self.workspace_fingerprint(workspace), "from_snapshot": data["issue_snapshot"],
-                "to_snapshot": snapshot, "repair_count": len(policy["receipts"]),
+                "to_snapshot": issue_snapshot(issue), "repair_count": len(policy["receipts"]),
                 "checkpoint": checkpoint,
                 "config": hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest(), "reason": ""}
+
+    def _requirements_inspection(self, number, issue):
+        data = self.store.delivery(self._job_id(number)) or {}
+        if data.get("error_code") != "RequirementsChanged":
+            raise StageBlocked("retry requires an enrolled, unpublished standalone RequirementsChanged delivery",
+                               "RequirementsRetryUnavailable")
+        inspection = self._retry_context(number, issue)
+        if inspection["repair_count"] >= data["initial_repair"]["limit"]:
+            raise StageBlocked("initial delivery exhausted its persisted repair budget", "InitialRepairBudgetExhausted")
+        if inspection["from_snapshot"] == inspection["to_snapshot"]:
+            raise StageBlocked("requirements are unchanged; use submit to resume", "RequirementsRetryConflict")
+        return inspection
+
+    def _review_recovery_inspection(self, number, issue, stage):
+        inspection = self._retry_context(number, issue, discarded_review=stage)
+        job_id = inspection["job_id"]
+        data = self.store.delivery(job_id)
+        policy = data["initial_repair"]
+        rows = {r.stage: r for r in self.store.stages(job_id)}
+        row = rows[stage]
+        if (inspection["from_snapshot"] != inspection["to_snapshot"]
+                or row.role != stage or row.status != "completed" or row.attempts < 1 or not row.conversation_id
+                or not row.input_sha or not row.output or "VERDICT" in row.output.upper()
+                or "REVIEW_PROGRESS" in row.output.upper()
+                or row.evidence_id != f"{job_id}:{stage}:{row.attempts}"
+                or any(r.get("evidence_id") == row.evidence_id for r in policy.get("reviews", []))
+                or any(r.get("input", {}).get("evidence_id") == row.evidence_id
+                       or r.get("snapshots", {}).get(stage, {}).get("evidence_id") == row.evidence_id
+                       for r in policy["receipts"])):
+            raise StageBlocked("recovery requires an unconsumed completed review without a decision or findings report",
+                               "ReviewRecoveryUnavailable")
+        if any(r.attempts and r.stage != stage and not self.store.contributing_models(job_id, r.stage)
+               for r in rows.values()):
+            raise StageBlocked("retained work lacks contributor identities", "WorkspaceDrainRequired")
+        plan = rows["planner"]
+        plan_input = hashlib.sha256((plan.output or "").encode()).hexdigest()
+        if stage == "plan_reviewer":
+            valid = (plan.status == "completed" and row.input_sha == plan_input
+                     and not rows["implementer"].attempts and not rows["diff_reviewer"].attempts
+                     and not data.get("checks") and not data.get("reviewed_sha"))
+        else:
+            prior = rows["plan_reviewer"]
+            checks = data.get("checks", {})
+            valid = (plan.status == "completed" and prior.status == "completed"
+                     and prior.input_sha == plan_input and approved(prior.output or "")
+                     and rows["implementer"].status == "completed"
+                     and checks.get("status") == "passed" and checks.get("commands") == policy["commands"]
+                     and checks.get("sha") == row.input_sha == inspection["head"]
+                     and not data.get("reviewed_sha")
+                     and policy.get("diff_inputs", {}).get(row.input_sha) == self._diff_content(data, row.input_sha))
+        if not valid:
+            raise StageBlocked("review input or prerequisite evidence changed", "ReviewRecoveryConflict")
+        return {**inspection, "stage": stage, "attempt": row.attempts, "input_sha": row.input_sha,
+                "evidence_id": row.evidence_id, "conversation_id": row.conversation_id,
+                "output_sha": hashlib.sha256(row.output.encode()).hexdigest(), "no_findings": False,
+                "worker_drain": {"confirmed": False, "stopped_by": "", "evidence": ""}}
+
+    def reconcile_review(self, number, stage, manifest=None):
+        """Retire one operator-inspected unusable review; never start a replacement worker."""
+        if not isinstance(number, int) or number < 1 or stage not in ("plan_reviewer", "diff_reviewer"):
+            raise ConfigError("review recovery requires a positive issue number and an initial reviewer stage")
+        job_id = self._job_id(number)
+        with self._checkout_lock(job_id) as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise StageBlocked("checkout is still held by a coordinator", "WorkspaceDrainRequired") from None
+            if manifest is None:
+                if self.store.db.execute("SELECT 1 FROM leases WHERE job_id=? AND expires>?",
+                                         (job_id, time.time())).fetchone():
+                    raise StageBlocked("delivery has an active owner", "LeaseActive")
+                return self._review_recovery_inspection(number, self.scm.get_issue(number), stage)
+            reservation = self._reserve(number, None)
+            if reservation is None:
+                raise StageBlocked("delivery capacity or ownership is busy", "LeaseActive")
+            with Lease(self.store, *reservation, self.project.lease_seconds) as lease:
+                current = self._review_recovery_inspection(number, self.scm.get_issue(number), stage)
+                editable = {"reason", "no_findings", "worker_drain"}
+                if (not isinstance(manifest, dict) or set(manifest) != set(current)
+                        or any(manifest[k] != value for k, value in current.items() if k not in editable)
+                        or manifest.get("no_findings") is not True):
+                    raise StageBlocked("recovery manifest is stale or invalid; obtain a new plan",
+                                       "ReviewRecoveryConflict")
+                drain = manifest.get("worker_drain")
+                if (not isinstance(drain, dict) or set(drain) != {"confirmed", "stopped_by", "evidence"}
+                        or drain["confirmed"] is not True
+                        or any(not isinstance(v, str) or not v.strip() or len(v) > 2000
+                               for v in (manifest.get("reason"), drain.get("stopped_by"), drain.get("evidence")))):
+                    raise StageBlocked("recovery requires a reason, no-findings inspection and worker-exit evidence",
+                                       "ReviewRecoveryConflict")
+                fresh = self.scm.get_issue(number)
+                self._check_requirements(fresh, self.store.delivery(job_id))
+                self._admit(fresh, check_source=True)
+                # Recheck the filesystem after potentially slow SCM reads, before the atomic state change.
+                if self.workspace_fingerprint(current["workspace"]) != current["fingerprint"]:
+                    raise StageBlocked("checkout changed after inspection", "ReviewRecoveryConflict")
+                attestation = self._prompt_redacted({k: manifest[k] for k in editable}, "InitialRepairHistoryTooLarge")
+                return self.store.reconcile_review(job_id, lease.owner, current, attestation)
 
     def retry(self, number, manifest=None):
         if not isinstance(number, int) or number < 1:

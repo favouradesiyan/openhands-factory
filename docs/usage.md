@@ -339,6 +339,46 @@ resolved by restoring the recorded checkout; do not discard its recovery history
 `smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,
 feature-scheduled or autofix jobs. Manual-job interruptions retain their existing behavior.
 
+### Recover a retained unusable review
+
+Older adapters could save a provider failure as a **completed review**. Automatic fallback
+cannot safely infer a provider failure from ordinary output text. For an unpublished,
+standalone initial delivery enrolled in repair policy v2, inspect that exact conversation
+and confirm it contains no usable decision or findings. Stop the associated workers and
+retain evidence of their exit before applying a recovery. The command itself stops nothing.
+
+```sh
+oh-factory reconcile-review -c factory.toml --project demo --issue 3 --stage plan_reviewer --plan > review-recovery.json
+```
+
+Use `diff_reviewer` for a completed implementation review. The generated plan binds the
+saved state, configuration, issue snapshot, review attempt/output/input and clean owned
+checkout. Edit only `reason`, `no_findings` and `worker_drain`: provide a nonempty reason,
+set `no_findings` to `true`, and supply `confirmed: true`, `stopped_by` and worker-exit
+`evidence` in `worker_drain`. Each text field is limited to 2,000 characters. This is an
+operator attestation, not something the factory can prove from a message or expired lease.
+
+```sh
+oh-factory reconcile-review -c factory.toml --project demo --issue 3 --stage plan_reviewer --manifest review-recovery.json
+oh-factory submit -c factory.toml --project demo --issue 3
+```
+
+Apply only archives the unusable review and marks its reviewer pending; it starts no worker
+and makes no SCM writes. The subsequent `submit` uses normal model independence and fallback.
+Original output, model/conversation identity, attempt history and recovery attestations remain
+in `review_recoveries` and the attempt log. Completed author work, checks, findings and all
+repair reservations remain intact. An exhausted five-repair budget stays exhausted: a fresh
+approval can proceed, but another rejection does not get extra repair credit.
+
+The command refuses any output containing `VERDICT` or `REVIEW_PROGRESS` (including quoted,
+lowercase or malformed markers), already admitted/consumed review evidence, changed inputs,
+unknown authors, interrupted work and remote publication. Plan recovery requires no prior
+implementation attempts. Diff recovery requires the approved plan, completed implementation
+and passed checks at the owned commit. Feature, Jira, autofix and legacy unenrolled deliveries
+need separate reconciliation. Keep the checkout unchanged until resuming; a changed fingerprint
+blocks execution without deleting local work. A lost apply response is safe to inspect:
+duplicate application cannot retire the same review twice.
+
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

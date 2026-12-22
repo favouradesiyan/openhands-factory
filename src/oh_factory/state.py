@@ -770,6 +770,44 @@ class StateStore:
         evidence = [self.delivery(job_id), dict(job) if job else None, stages]
         return hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
 
+    def reconcile_review(self, job_id, owner, inspection, attestation):
+        """Archive an exact unusable review without changing the artifact or repair ledger."""
+        from .errors import StageBlocked
+        with self.db:
+            self._owned((job_id, owner), job_id, begin="EXCLUSIVE")
+            data = self.delivery(job_id)
+            if (self.requirements_checkpoint(job_id) != inspection["checkpoint"]
+                    or self.feature_member(data["issue_identity"])
+                    or self.finding_for_issue(data["issue_identity"])):
+                raise StageBlocked("recovery evidence or source association changed; inspect again",
+                                   "ReviewRecoveryConflict")
+            stage = inspection["stage"]
+            row = dict(self.db.execute("SELECT * FROM stages WHERE job_id=? AND stage=?",
+                                       (job_id, stage)).fetchone())
+            baseline = self.db.execute("SELECT * FROM stage_baselines WHERE job_id=? AND stage=?",
+                                       (job_id, stage)).fetchone()
+            receipt = {**inspection, **attestation, "at": time.time(), "snapshot": row,
+                       "baseline": dict(baseline) if baseline else None,
+                       "attempt_history": {"job_id": job_id, "stage": stage, "through_attempt": row["attempts"]},
+                       "items": [{k: row[k] for k in ("job_id", "stage", "conversation_id", "input_sha", "log_path")}
+                                 | {"attempt": row["attempts"]}]}
+            self._log_attempt(job_id, stage, "review_reconciled", json.dumps(receipt))
+            data.setdefault("review_recoveries", []).append(receipt)
+            data.update(status="pending", error=None, error_code=None, recovery=receipt, updated_at=time.time())
+            # The discarded review cannot contribute to a new review. Authors and all repair receipts survive.
+            self.db.execute(
+                "UPDATE stages SET status='pending',conversation_id=NULL,evidence_id=NULL,output=NULL,"
+                " model=NULL,model_identity_source=NULL,models='[]',identity_version=1,"
+                " tokens=NULL,cost=NULL,log_path=NULL,started_at=NULL,finished_at=NULL,"
+                " fallback_reason=NULL,error=NULL,error_code=NULL,updated_at=? WHERE job_id=? AND stage=?",
+                (time.time(), job_id, stage))
+            self.db.execute("DELETE FROM stage_baselines WHERE job_id=? AND stage=?", (job_id, stage))
+            self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
+            self.db.execute("UPDATE runs SET status='pending',current_stage=?,finished_at=NULL,"
+                            " error=NULL,error_code=NULL,updated_at=? WHERE job_id=?", (stage, time.time(), job_id))
+            self._check_owner((job_id, owner))
+            return data
+
     def retry_requirements(self, job_id, owner, checkpoint, snapshot, task, reason):
         """Retire one requirements revision without discarding work or replenishing its budget."""
         from .errors import StageBlocked
