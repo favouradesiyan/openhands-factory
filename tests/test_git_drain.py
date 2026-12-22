@@ -18,8 +18,8 @@ from oh_factory.delivery import Delivery
 from oh_factory.errors import ConfigError, StageBlocked
 from oh_factory.scm import GitRemote, git
 from test_autofix import autofix
-from test_autofix_recovery import advance_fixture_base, reviewed_auth_failure
-from test_delivery import delivery, enable, submit
+from test_autofix_recovery import advance_fixture_base, reopen, reviewed_auth_failure
+from test_delivery import delivery, enable, new_head, submit
 from test_feedback import finding, publish, restart
 from test_initial_repair import initial
 from test_lease_ownership import snapshot
@@ -69,8 +69,9 @@ def helper(delivery, tmp_path, monkeypatch):
     script.write_text(FILTER)
     pid_file, run = state / "pid", subprocess.run
 
-    def configure(workspace):
-        (workspace / "README").write_text("Edit\n")  # Same size as Base, so status must run the filter.
+    def configure(workspace, content="Edit\n"):
+        (workspace / "README").write_text(content)  # Same size as Base, so status must run the filter.
+        os.utime(workspace / "README", (1, 1))
         # Closing stderr releases the pipe subprocess.run reads; stdout is Git's private pipe.
         command = shlex.join([sys.executable, "-I", "-S", str(script), str(state)])
         git(workspace, "config", "filter.slow.clean", f"exec {command} 2>/dev/null")
@@ -78,14 +79,16 @@ def helper(delivery, tmp_path, monkeypatch):
         attributes.parent.mkdir(exist_ok=True)
         attributes.write_text("README filter=slow\n")
 
-    def arm(operation):
-        delivery[3].hooks["implementer"] = configure
-
-        def shorten(command, *args, **kwargs):
+    def shorten(operation):
+        def shortened(command, *args, **kwargs):
             if operation in command and not pid_file.exists():
                 kwargs["timeout"] = 3
             return run(command, *args, **kwargs)
-        monkeypatch.setattr(subprocess, "run", shorten)
+        monkeypatch.setattr(subprocess, "run", shortened)
+
+    def arm(operation):
+        delivery[3].hooks["implementer"] = configure
+        shorten(operation)
 
     def alive():
         return pid_file.exists() and running(int(pid_file.read_text()))
@@ -100,22 +103,26 @@ def helper(delivery, tmp_path, monkeypatch):
             pytest.fail("fixture Git filter did not exit after release")
 
     try:
-        yield SimpleNamespace(arm=arm, alive=alive, release=release)
+        yield SimpleNamespace(arm=arm, configure=configure, shorten=shorten, alive=alive, release=release)
     finally:
         release()
 
 
 @pytest.fixture
 def expire(monkeypatch):
-    """Time out the next Git command containing one exact argument, before or after it runs."""
-    def arm(argument, after=False):
+    """Time out the next Git command containing one exact argument, before or after it runs.
+
+    ``when`` filters by working directory; ``stop`` runs first and can raise another interruption.
+    """
+    def arm(argument, after=False, when=lambda cwd: True, stop=lambda: None):
         run, armed = subprocess.run, [True]
 
         def once(command, *args, **kwargs):
-            if armed and argument in command:
+            if armed and argument in command and when(Path(kwargs.get("cwd") or ".")):
                 armed.clear()
                 if after:
                     run(command, *args, **kwargs)
+                stop()
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"], output="PRIVATE")
             return run(command, *args, **kwargs)
         monkeypatch.setattr(subprocess, "run", once)
@@ -351,6 +358,325 @@ def test_fresh_checkout_timeout_retries_in_a_new_directory(delivery, expire):
     abandoned, = Path(failed["workspace"]).parent.glob("*-checkout-*")
     result = submit(delivery)
     assert result["status"] == "dry-run" and abandoned.is_dir()
+
+
+def prepared(store, job=JOB):
+    """Match the prepared directory, but only once its receipt is saved."""
+    def when(cwd):
+        install = (store.delivery(job) or {}).get("checkout_install")
+        return bool(install) and cwd.name == install["name"]
+    return when
+
+
+def record_clones(scm, monkeypatch):
+    checkout, cloned = scm.checkout, []
+
+    def clone(workspace, *args):
+        cloned.append(workspace)
+        return checkout(workspace, *args)
+    monkeypatch.setattr(scm, "checkout", clone)
+    return cloned
+
+
+def stop_before_install(delivery, monkeypatch):
+    """Interrupt the first delivery with a verified prepared checkout that is not installed yet."""
+    rename = Path.rename
+
+    def stop(source, target):
+        if "-checkout-" in source.name:
+            raise KeyboardInterrupt
+        return rename(source, target)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", stop)
+        with pytest.raises(KeyboardInterrupt):
+            submit(delivery)
+    data = delivery[1].delivery(JOB)
+    return Path(data["workspace"]).with_name(data["checkout_install"]["name"])
+
+
+def test_live_helper_in_a_prepared_checkout_never_reaches_the_installed_one(delivery, helper, monkeypatch):
+    """Uses no new API, so it also demonstrates the reuse on the original source."""
+    abandoned = stop_before_install(delivery, monkeypatch)
+    delivery = restart(delivery)
+    helper.configure(abandoned, "Base\n")
+    helper.shorten("status")
+    failed = submit(delivery)
+    assert failed["error_code"] == "GitTimeout" and "git_timeout" not in failed, failed
+    assert helper.alive()
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and helper.alive(), result
+    helper.release()
+    assert (abandoned / "late.txt").is_file()
+    assert not (Path(result["workspace"]) / "late.txt").exists()
+    delivery[1].close()
+
+
+@pytest.mark.parametrize("mode", ["zero-budget", "enrolled"])
+def test_prepared_timeout_clones_again_without_a_drain(delivery, expire, monkeypatch, mode):
+    prepare(delivery, mode)
+    store, cloned = delivery[1], record_clones(delivery[2], monkeypatch)
+    expire("status", when=prepared(store))
+    failed = submit(delivery)
+    assert failed["error_code"] == "GitTimeout" and failed["checkout_install"]["unverified"], failed
+    assert "git_timeout" not in failed and "interrupted_items" not in failed
+    assert not failed.get("initial_repair", {}).get("drain_required")
+    before = snapshot(store)
+    with pytest.raises((ConfigError, StageBlocked)):
+        Delivery(delivery[-1], "demo", delivery[2]).reconcile_interrupted(JOB)
+    assert snapshot(store) == before
+
+    delivery = restart(delivery)
+    result = delivery[-1].tick("demo", delivery[2])
+    assert result["status"] == "dry-run" and "checkout_install" not in result, result
+    assert len(cloned) == 2 and cloned[0].is_dir() and not cloned[1].exists()
+    assert delivery[3].calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer"]
+    assert result.get("initial_repair", {}).get("receipts", []) == []
+    delivery[1].close()
+
+
+@pytest.mark.parametrize("code", ["GitFailed", "SourceMismatch", "CheckoutRecoveryRequired"])
+def test_refused_replacement_clone_is_recorded_until_submit(delivery, expire, monkeypatch, code):
+    cloned = record_clones(delivery[2], monkeypatch)
+    expire("status", when=prepared(delivery[1]))
+    timed_out = submit(delivery)
+    assert timed_out["error_code"] == "GitTimeout"
+    workspace, marked = Path(timed_out["workspace"]), timed_out["checkout_install"]
+    delivery = restart(delivery)
+    _, store, scm, agents, coordinator = delivery
+    clone, occupied = scm.checkout, code == "CheckoutRecoveryRequired"
+
+    def refuse(*args):
+        result = clone(*args)
+        if not occupied:
+            raise StageBlocked("fixture clone refused", code)
+        workspace.mkdir()  # The new clone verifies, then finds its destination occupied.
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scm, "checkout", refuse)
+        assert coordinator.tick("demo", scm)["error_code"] == code
+        saved = store.delivery(JOB)
+        assert saved["status"] == "blocked" and saved["error_code"] == code
+        assert saved["interrupted_error"] is None and not saved.get("base_sha")
+        run = store.db.execute("SELECT status,error_code FROM runs WHERE job_id=?", (JOB,)).fetchone()
+        assert tuple(run) == ("blocked", code)
+        if occupied:  # The marker is gone, but this attempt still started from a marked receipt.
+            assert saved["checkout_install"]["name"] == cloned[1].name
+            assert "unverified" not in saved["checkout_install"]
+        else:
+            assert saved["checkout_install"] == marked and marked["unverified"]
+        assert coordinator.tick("demo", scm) is None
+        assert len(cloned) == 2 and agents.calls == []
+
+    if occupied:
+        workspace.rmdir()
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and "checkout_install" not in result, result
+    assert len(cloned) == (2 if occupied else 3) and cloned[0].is_dir()
+    assert agents.calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer"]
+    store.close()
+
+
+@pytest.mark.parametrize("cut", ["interrupt", "lease", "clear-save"])
+def test_next_owner_never_reuses_an_unverified_checkout(delivery, expire, monkeypatch, cut):
+    store, cloned, saved = delivery[1], record_clones(delivery[2], monkeypatch), []
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    def lose_lease():
+        with store.db:
+            store.db.execute("UPDATE leases SET expires=0")
+        saved.append(snapshot(store))
+
+    if cut == "clear-save":
+        save, seen = store.save_delivery, []
+
+        def fail_clear(job, data, **kwargs):
+            if "unverified" in data.get("checkout_install", {}):
+                seen.append("marked")
+            elif seen == ["marked"]:
+                seen.append("failed")
+                raise OSError("fixture disk is full")
+            return save(job, data, **kwargs)
+        monkeypatch.setattr(store, "save_delivery", fail_clear)
+        assert submit(delivery)["error_code"] == "OSError" and "failed" in seen
+    elif cut == "interrupt":
+        expire("status", when=prepared(store), stop=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            submit(delivery)
+    else:
+        expire("status", when=prepared(store), stop=lose_lease)
+        with pytest.raises(StageBlocked) as lost:
+            submit(delivery)
+        assert lost.value.code == "LeaseLost" and [snapshot(store)] == saved
+    assert store.delivery(JOB)["checkout_install"]["unverified"]
+
+    delivery = restart(delivery)
+    result = delivery[-1].tick("demo", delivery[2])
+    assert result["status"] == "dry-run", result
+    assert len(cloned) == 2 and cloned[0].is_dir()
+    delivery[1].close()
+
+
+@pytest.mark.parametrize("change,code", [(None, None), ("dirty", "DirtyWorkspace"), ("head", "HeadMismatch")])
+def test_returned_git_keeps_the_prepared_checkout(delivery, monkeypatch, change, code):
+    cloned = record_clones(delivery[2], monkeypatch)
+    staged = stop_before_install(delivery, monkeypatch)
+    install = delivery[1].delivery(JOB)["checkout_install"]
+    assert "unverified" not in install
+    if change == "dirty":
+        (staged / "local.txt").write_text("local work\n")
+    elif change == "head":
+        new_head(staged)
+    if change:
+        with pytest.raises(StageBlocked) as refused:
+            submit(delivery)
+        assert refused.value.code == code and staged.is_dir()
+        assert delivery[1].delivery(JOB)["checkout_install"] == install
+    else:
+        assert submit(delivery)["status"] == "dry-run" and not staged.exists()
+    assert cloned == [staged]
+
+
+def replacing(autofix, monkeypatch):
+    """A reviewed delivery whose next tick replaces its checkout with a newer base."""
+    _, stopped = reviewed_auth_failure(autofix, monkeypatch)
+    old = Path(stopped["workspace"])
+    with (old / ".git" / "info" / "exclude").open("a") as excludes:
+        excludes.write("\nnotes.txt\n")
+    (old / "notes.txt").write_text("private note")
+    advance_fixture_base(autofix[-1])
+    assert autofix[0].discover()["attempts"] == 1
+    return stopped, old, record_clones(autofix[2], monkeypatch)
+
+
+def interrupt_rename(factory, monkeypatch, matches):
+    rename = Path.rename
+
+    def stop(source, target):
+        moved = rename(source, target)
+        if matches(source, target):
+            raise KeyboardInterrupt
+        return moved
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", stop)
+        with pytest.raises(KeyboardInterrupt):
+            factory.c.tick("demo")
+
+
+def time_out_replacement(autofix, expire, monkeypatch, old, job, parked):
+    factory = autofix[0]
+    if parked:
+        interrupt_rename(factory, monkeypatch, lambda source, target: source == old)
+        factory = reopen(autofix)[0]
+    expire("status", when=prepared(factory.store, job))
+    failed = factory.c.tick("demo")
+    assert failed["error_code"] == "GitTimeout" and failed["checkout_install"]["unverified"], failed
+    assert "git_timeout" not in failed and old.exists() == (not parked)
+    return factory
+
+
+@pytest.mark.parametrize("case", ["present", "parked", "restore-fails", "restore-interrupted"])
+def test_replacement_timeout_keeps_the_old_checkout(autofix, expire, monkeypatch, case):
+    stopped, old, cloned = replacing(autofix, monkeypatch)
+    job, scm, agents = stopped["job_id"], autofix[2], autofix[3]
+    authored = agents.calls.count("implementer")
+    factory = time_out_replacement(autofix, expire, monkeypatch, old, job, parked=case != "present")
+
+    def restoring(source, target):
+        return target == old and source.name.endswith("-previous")
+
+    if case == "restore-fails":
+        rename = Path.rename
+
+        def fail(source, target):
+            if restoring(source, target):
+                raise OSError("temporary directory rename failure")
+            return rename(source, target)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "rename", fail)
+            assert factory.c.tick("demo")["error_code"] == "OSError"
+    elif case == "restore-interrupted":
+        interrupt_rename(factory, monkeypatch, restoring)
+    assert factory.store.delivery(job)["checkout_install"]["unverified"] and len(cloned) == 1
+    assert old.exists() == (case in ("present", "restore-interrupted"))
+
+    factory = reopen((factory, *autofix[1:]))[0]
+    result = factory.c.tick("demo")
+    assert result["status"] == "published", result
+    assert result["base_sha"] == git(autofix[-1], "rev-parse", "HEAD")
+    backup, = map(Path, result["previous_checkouts"])
+    assert len(cloned) == 2 and cloned[0].is_dir() and backup.name == f"{cloned[1].name}-previous"
+    assert (backup / "notes.txt").read_text() == "private note"
+    assert git(backup, "rev-parse", "HEAD") == stopped["reviewed_sha"]
+    assert scm.pushes == scm.creates == 1 and agents.calls.count("implementer") == authored + 1
+
+
+@pytest.mark.parametrize("change,code", [("head", "HeadMismatch"), ("collision", "CheckoutRecoveryRequired")])
+def test_unsafe_restoration_keeps_every_checkout(autofix, expire, monkeypatch, change, code):
+    stopped, old, cloned = replacing(autofix, monkeypatch)
+    job = stopped["job_id"]
+    factory = time_out_replacement(autofix, expire, monkeypatch, old, job, parked=True)
+    backup = cloned[0].with_name(f"{cloned[0].name}-previous")
+    if change == "head":
+        git(backup, "commit", "--allow-empty", "-m", "test: unrelated local head")
+    else:
+        old.mkdir()
+        (old / "operator.txt").write_text("operator work")
+    head = git(backup, "rev-parse", "HEAD")
+    refused = factory.c.submit("demo", int(job.rsplit("-", 1)[1]))
+    saved = factory.store.delivery(job)
+    assert refused["error_code"] == saved["error_code"] == code and saved["status"] == "blocked"
+    assert saved["interrupted_error"] is None and saved["checkout_install"]["unverified"]
+    assert len(cloned) == 1 and cloned[0].is_dir()
+    kept = old if change == "head" else backup
+    assert (kept / "notes.txt").read_text() == "private note" and git(kept, "rev-parse", "HEAD") == head
+    assert (old / "operator.txt").exists() == (change == "collision")
+
+    if change == "head":
+        git(old, "reset", "--hard", stopped["reviewed_sha"])
+    else:
+        old.rename(old.with_name("operator-work"))
+    # Unlike an ordinary delivery, an Autofix source refresh stays eligible for tick.
+    result = factory.c.tick("demo")
+    assert result["status"] == "published" and len(cloned) == 2, result
+    kept, = map(Path, result["previous_checkouts"])
+    assert (kept / "notes.txt").read_text() == "private note"
+
+
+@pytest.mark.parametrize("case", ["old", "new", "restored"])
+def test_canonical_timeout_during_replacement_still_needs_a_drain(autofix, expire, monkeypatch, case):
+    stopped, old, cloned = replacing(autofix, monkeypatch)
+    job, scm, factory = stopped["job_id"], autofix[2], autofix[0]
+    if case == "restored":
+        factory = time_out_replacement(autofix, expire, monkeypatch, old, job, parked=True)
+    store = factory.store
+
+    def canonical(cwd):
+        return (cwd == old and bool(store.delivery(job).get("checkout_install"))
+                and (case != "new" or any(old.parent.glob("*-previous"))))
+    expire("status", when=canonical)
+    failed = factory.c.tick("demo")
+    assert failed["error_code"] == "GitTimeout" and failed["git_timeout"]["operation"] == "status", failed
+    assert ("unverified" in failed["checkout_install"]) == (case == "restored")
+    number = int(job.rsplit("-", 1)[1])
+    assert factory.c.submit("demo", number)["error_code"] == DRAIN and len(cloned) == 1
+
+    owner = Delivery(factory.c, "demo", scm)
+    manifest = attest(owner.reconcile_interrupted(job))
+    stale = copy.deepcopy(manifest)
+    stale["items"][0]["run_id"] = "stale"
+    before = snapshot(store)
+    with pytest.raises(ConfigError, match="manifest changed"):
+        owner.reconcile_interrupted(job, stale)
+    assert snapshot(store) == before
+    owner.reconcile_interrupted(job, manifest)
+    result = factory.c.submit("demo", number)
+    assert result["status"] == "published" and len(cloned) == (2 if case == "restored" else 1), result
+    backup, = map(Path, result["previous_checkouts"])
+    assert (backup / "notes.txt").read_text() == "private note"
+    assert result["recoveries"][-1]["git_timeout"] == failed["git_timeout"]
 
 
 def test_fresh_evidence_restart_keeps_recovery_history(autofix, monkeypatch):
