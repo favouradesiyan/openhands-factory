@@ -189,6 +189,13 @@ over. [Issue #26](https://github.com/favouradesiyan/openhands-factory/issues/26)
 the private-checkout/live runtime pilot remain required for unattended publication.
 The Automation wrapper currently fails closed for enabled publication.
 
+A saved no-contribution checkpoint can settle a failed between-attempt baseline dispatch
+under its owning lease. It cannot prove that Git helpers exited. Stop and inspect them before
+attesting the current Git item. Historical dispatch recovery requires the exact pending
+`stage-baseline` run, corroborating attempt history and the subsequent fingerprint check.
+A replacement timeout or missing marker grants no such authority. Checkout ownership,
+commit validation and independent review still apply. Production remains paused.
+
 Repaired-commit Autofix replay uses the same disposable workspace boundary. Its
 source is exported from the exact committed tree, excluding `.git`, untracked and
 ignored files; existing symlink and submodule restrictions still apply. The probe

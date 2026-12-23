@@ -36,6 +36,8 @@ post-author, stage-baseline or receipt-backed checkout Git, a wrapper that saves
 stage's retry proof with the baseline marker, and one field in the existing `checkout_install`
 receipt. The canonical checkout checks reuse that marker and the existing auth recovery flag.
 Only the coordinator knows which directory it was about to install or when it will run Git.
+Only the factory owns the dispatch transaction. The coordinator identifies a failed reset after
+a checkpoint, and the store verifies that checkpoint when blocking or reconciling the stage.
 There is no process manager, dependency, database schema, manifest format or configuration change.
 
 ## Behavior
@@ -62,7 +64,16 @@ There is no process manager, dependency, database schema, manifest format or con
   timeout keeps an earlier crashed marker under `superseded`.
 - Stage-baseline Git uses the same pending marker with the operation `stage-baseline`, for delivery
   stages and for the feedback verifier, whose marker is saved on the parent delivery. The saved
-  `dispatch` stays, because no author has finished. A baseline that needs no Git saves no marker.
+  `dispatch` stays during Git. A baseline that needs no Git saves no marker.
+- For unpublished v2 initial stages, a failed reset between attempts can settle the dispatch in
+  the same owned transaction that blocks the stage and run. It requires the original boundary,
+  an advanced pending attempt with exact no-contribution proof, matching retry or fallback history
+  and no competing writer or checks. Retry epochs must match. A later preflight fallback can
+  preserve the proof. Review can retain a completed author's matching intent at an advanced HEAD.
+- Delivery reloads that decision before recording the failure, including a refusal to settle.
+  An uncertain retry, marker opening, block or reload stops failure writes. SQLite determines
+  what committed. A failed clear restores the pending marker in memory for failure recording.
+  A timeout replaces the pending marker only when the terminal delivery save commits.
 - After a failed attempt, the retry or fallback record and any cooldown are saved before the reset. If
   that save fails, no reset runs. If the reset fails, the record stays: the used retry is not granted
   again, and a cooling profile is skipped until its cooldown expires.
@@ -149,10 +160,10 @@ restart preflight still have no advance marker.
   can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
 - Gate and reconciliation fingerprinting have no advance marker. The gate records timeouts,
   reconciliation does not.
-- If the coordinator dies after a failed between-attempts reset has blocked an enrolled stage, but
-  before the delivery is saved, the stage stays blocked even after a successful drain, with nothing
-  left to reconcile. An ordinary refusal there, whose marker was already cleared, ends the same way.
-  The recovery rule is not widened. Stage entry does not have this problem.
+- For older advanced blocked dispatches, only explicit reconciliation of the sole current pending
+  `stage-baseline` item with its exact run ID and the same durable evidence can settle the dispatch.
+  A replacement subcommand, archived or superseded marker, absent marker or missing proof cannot
+  establish that history. The fingerprint gate still applies after reconciliation.
 - An enrolled delivery is also stuck if the coordinator dies after a non-contributing attempt is
   settled but before its retry or fallback record is saved. No reset has started at that point.
 - If no attempt has started in a stage, resuming does not reset an already captured baseline again.
@@ -217,7 +228,7 @@ zero-budget and enrolled deliveries, and a finished author without a marker is s
 `tests/test_baseline_drain.py` kills a real coordinator and then its real `git reset`, leaving only a
 smudge filter alive, for zero-budget and enrolled deliveries. Injected interrupts, timeouts, save
 failures and lease losses cover both baseline windows, retry and cooldown records, the retry proof, the
-feedback verifier, a manual job and the documented blocked-stage limit.
+feedback verifier, a manual job, atomic blocking and historical reconciliation after SQLite reopen.
 `tests/test_checkout_install_drain.py` kills the coordinator and Git during each marked
 verification, leaving a real filter alive. Credential-free controls cover auth evidence,
 refresh, rename ordering, GitLab source receipts and failure handling.

@@ -14,7 +14,7 @@ from .auth import check_profile
 from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
-from .state import StateStore, StageRow
+from .state import MAX_WAIT_INTERVAL, StateStore, StageRow
 from .environment import agent_environment, check_environment, git_environment
 from .redaction import is_secret_key, outbound_redactor
 from .fallback import ProviderFailure, FALLBACK_CODES, PROVIDER_REASONS, conflicts, safe_failure
@@ -207,7 +207,7 @@ class Coordinator:
                       independent_from=None, require_independent=False, lease=None,
                       executor_factory=None, require_effective_model=False, discovery_retry=False,
                       independent_conversation=None, discovery_metadata=None, code_review=False,
-                      baseline_guard=nullcontext):
+                      baseline_guard=nullcontext, _baseline_failure=None):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
         self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
@@ -216,23 +216,32 @@ class Coordinator:
                                        independent_from, require_independent, lease,
                                        executor_factory, require_effective_model, discovery_retry,
                                        independent_conversation, discovery_metadata, code_review,
-                                       baseline_guard=baseline_guard)
+                                       baseline_guard=baseline_guard, _baseline_failure=_baseline_failure)
+        except StateReconciliationError:
+            raise
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
             if code == "LeaseLost":
                 raise
             error = str(exc) if isinstance(exc, StageBlocked) else f"{type(exc).__name__}: {exc}"
-            # The lease check shares a transaction with the stage and run terminal writes.
-            self.store.block_run(job_id, stage, code, error,
-                                 no_retained_work=getattr(exc, "no_retained_work", False),
-                                 lease=(lease.job_id, lease.owner) if lease else None)
+            try:
+                if _baseline_failure:
+                    lease.check()
+                self.store.block_run(job_id, stage, code, error,
+                                     no_retained_work=getattr(exc, "no_retained_work", False),
+                                     lease=(lease.job_id, lease.owner) if lease else None,
+                                     baseline_after_attempt=_baseline_failure[0] if _baseline_failure else None)
+            except Exception as failure:
+                if not _baseline_failure or getattr(failure, "code", None) == "LeaseLost":
+                    raise
+                raise StateReconciliationError("cannot confirm baseline block") from failure
             raise
 
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
                        independent_from=None, require_independent=False, lease=None,
                        executor_factory=None, require_effective_model=False, discovery_retry=False,
                        independent_conversation=None, discovery_metadata=None, code_review=False,
-                       baseline_guard=nullcontext):
+                       baseline_guard=nullcontext, _baseline_failure=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -309,6 +318,9 @@ class Coordinator:
         initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
         ownership = (lease.job_id, lease.owner) if lease else None
+        enrolled = (_baseline_failure is not None and initial and initial.get("version") == 2
+                    and not delivery.get("repair") and lease and lease.job_id == job_id)
+        checkpointed = False
         dispatch_no_contribution = True
         for name in chain:
             profile = self.config.profiles[name]
@@ -473,19 +485,30 @@ class Coordinator:
                     # Record before resetting or waiting; a restart does not erase a failed attempt or cooldown.
                     if retryable:
                         delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
-                        self.store.log_attempt(job_id, stage, "retry", json.dumps(
-                            {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
-                             "initial_revision": initial_epoch,
-                             "not_before": time.time() + delay}), lease=ownership, clean_retry=clean_retry)
-                    else:
-                        self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
-                                            code=exc.code, lease=ownership, clean_retry=clean_retry)
+                        detail = json.dumps({"profile": name, "reason": exc.code, "backoff": delay,
+                                             "repair": repair_epoch, "initial_revision": initial_epoch,
+                                             "not_before": time.time() + delay})
+                    try:
+                        if retryable:
+                            self.store.log_attempt(job_id, stage, "retry", detail, lease=ownership,
+                                                   clean_retry=clean_retry)
+                        else:
+                            self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
+                                                code=exc.code, lease=ownership, clean_retry=clean_retry)
+                    except Exception as failure:
+                        if not enrolled or getattr(failure, "code", None) == "LeaseLost":
+                            raise
+                        raise StateReconciliationError("cannot confirm retry checkpoint") from failure
+                    if clean_retry and attempt > row.attempts:
+                        checkpointed = True
                     if reset:
                         try:
                             self._baseline(job_id, stage, workspace, restore=True, lease=lease,
                                            baseline_guard=baseline_guard)
                         except Exception as failure:
                             # A failed reset does not change what the attempts proved.
+                            if enrolled and dispatch_no_contribution and checkpointed:
+                                _baseline_failure.append(row.attempts)
                             failure.dispatch_no_contribution = dispatch_no_contribution
                             raise
                         no_retained_work = exc.no_retained_work = True
@@ -510,7 +533,7 @@ class Coordinator:
         while delay > 0:
             if lease:
                 lease.check()
-            interval = min(delay, 30)
+            interval = min(delay, MAX_WAIT_INTERVAL)
             time.sleep(interval)
             delay -= interval
 

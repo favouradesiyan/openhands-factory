@@ -350,11 +350,20 @@ HEAD; otherwise the next `submit` stops with `DirtyWorkspace`. If no agent has r
 the next `submit` may not reset the tree again, so inspect it yourself. The used retry and any
 cooldown were saved before the reset and still apply.
 
-An enrolled delivery can still report `WorkspaceDrainRequired` with no item to reconcile. Its
-coordinator died before a finished author's marker was saved, before a failed attempt was recorded,
-or between blocking a stage after a failed reset and saving the delivery; or an older version stopped
-it. The last case can remain after a successful drain. There is no manifest route: preserve its
-checkout and history, and do not edit the database to release it.
+After a returned reset refusal with no Git item, correct the cause and run `submit`. If a database
+operation failed, restore database access and inspect the saved state first. An opening save may
+have committed even though Git never started. Drain any current item as above and keep the
+attested fingerprint unchanged through resubmission.
+
+For an older advanced blocked dispatch, only the sole current pending `stage-baseline` item and
+matching retry evidence allow reconciliation to release it. Every retry in the current repair and
+initial revision must have a finite, nonnegative `not_before`, even if a later attempt recorded
+a fallback. Subtracting 30 seconds must reduce any remaining delay. If either check fails,
+reconciliation archives the attested Git item and keeps the
+dispatch blocked. Draining a replacement `reset`,
+`clean` or `status` item can leave `WorkspaceDrainRequired` with no further item. Archived markers,
+markerless blocks, missing retry checkpoints and a missing finished-author marker have no such
+recovery route. Preserve the checkout and history and do not edit the database to release them.
 
 If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
 those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.

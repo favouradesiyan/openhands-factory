@@ -1,5 +1,7 @@
 """Stage-baseline Git leaves a drain marker, and a failed attempt is recorded before its reset (#26)."""
+import json
 import os
+import sqlite3
 import signal
 import subprocess
 import threading
@@ -14,13 +16,13 @@ from oh_factory import coordinator as coordinator_module
 from oh_factory import delivery as delivery_module
 from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import Delivery
-from oh_factory.errors import StageBlocked
+from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.lease import Lease
 from oh_factory.scm import git
 from oh_factory.state import StateStore
 from test_delivery import delivery, submit  # noqa: F401
 from test_fallback import config
-from test_feedback import finding, publish, repair
+from test_feedback import finding, publish, repair, restart
 from test_git_drain import DRAIN, JOB, expire, helper, prepare  # noqa: F401
 from test_lease_ownership import snapshot
 from test_lease_recovery import attest
@@ -220,13 +222,15 @@ def test_timeout_replaces_its_own_marker(delivery, expire, monkeypatch, mode):
     failed = submit(delivery)
     marker = store.delivery(JOB)["git_timeout"]
     assert set(marker) == {"run_id", "operation", "at"} and marker["operation"] == "reset"
+    assert "dispatch" not in store.delivery(JOB).get("initial_repair", {})
     assert len(opened) == 2 and marker["run_id"] not in opened
     assert failed["interrupted_items"] == [{"git": True, "run_id": marker["run_id"], "operation": "reset"}]
     drain(delivery)
     finish(delivery)
 
 
-def test_proof_survives_a_fallback_that_never_started(delivery, expire, monkeypatch):
+@CUTS
+def test_proof_survives_a_fallback_that_never_started(delivery, expire, monkeypatch, cut):
     prepare_reset(delivery,"enrolled")
     store, agents, coordinator = delivery[1], delivery[3], delivery[-1]
     coordinator.skip_preflight = False
@@ -236,14 +240,18 @@ def test_proof_survives_a_fallback_that_never_started(delivery, expire, monkeypa
 
     def login_required(name, *unused):
         if name == "alternate":
-            expire("reset", stop=interrupt)  # The reset after this second candidate.
+            arm(expire, "reset", cut)  # The reset after this second candidate.
             raise StageBlocked("login required", "ACPAuthRequired")
     agents.hooks["implementer"] = quota
     monkeypatch.setattr(coordinator_module, "check_profile", login_required)
-    policy = cut_short(delivery, "interrupt")["initial_repair"]
+    policy = cut_short(delivery, cut)["initial_repair"]
     assert stage(store, JOB, "implementer").attempts == 1
     assert policy["clean_retry"] == {"proof_version": 1, "stage": "implementer", "attempt": 1}
-    assert policy["dispatch"] == {"stage": "implementer", "after_attempt": 0}
+    if cut == "interrupt":
+        assert policy["dispatch"] == {"stage": "implementer", "after_attempt": 0}
+    else:
+        assert "dispatch" not in policy
+    assert store.circuit("implementer")["reason"] == "UsageLimit"
     monkeypatch.setattr(coordinator_module, "check_profile", lambda *unused: None)
     drain(delivery)
     finish(delivery, implementers=1)
@@ -309,17 +317,118 @@ def test_entry_crash_after_blocking_the_stage_resumes(delivery, expire, monkeypa
     finish(delivery, implementers=1)
 
 
-def test_crash_after_blocking_between_attempts_stays_blocked(delivery, expire, monkeypatch):
-    """Documented limit: a drain settles the Git item, but the recovery rule is not widened."""
-    prepare_reset(delivery,"enrolled")
+@pytest.mark.parametrize("refused", [False, True], ids=["timeout", "locked-index"])
+def test_crash_after_blocking_between_attempts_resumes(delivery, expire, monkeypatch, refused):
+    prepare_reset(delivery, "enrolled")
+    fail_once(delivery, lock_index if refused else lambda workspace: expire("reset"))
+    crash_after_block(delivery, monkeypatch)
+    delivery = restart(delivery)
+    saved = delivery[1].delivery(JOB)
+    policy = saved["initial_repair"]
+    assert "dispatch" not in policy
+    assert policy["clean_retry"] == {"proof_version": 1, "stage": "implementer", "attempt": 1}
+    workspace = Path(saved["workspace"])
+    if refused:
+        assert delivery[1].interrupted_items(JOB) == []
+        (workspace / ".git" / "index.lock").unlink()
+    else:
+        assert pending(saved, "stage-baseline")
+        drain(delivery)
+        calls = list(delivery[3].calls)
+        extra = workspace / "late.txt"
+        extra.touch()
+        assert submit(delivery)["error_code"] == DRAIN and delivery[3].calls == calls
+        extra.unlink()
+    finish(delivery)
+
+
+@pytest.mark.parametrize("case", ["exact", "replacement", "markerless", "stale", "epoch", "malformed", "infinite", "stalled"])
+def test_historical_block_requires_current_baseline_and_proof(delivery, expire, monkeypatch, case):
+    prepare_reset(delivery, "enrolled")
     fail_once(delivery, lambda workspace: expire("reset"))
     crash_after_block(delivery, monkeypatch)
-    assert pending(delivery[1].delivery(JOB))
-    drain(delivery)
-    calls = list(delivery[3].calls)
-    for _ in range(2):
+    store = delivery[1]
+    saved = store.delivery(JOB)
+    policy = saved["initial_repair"]
+    policy["dispatch"] = {"stage": "implementer", "after_attempt": 0}
+    if case == "replacement":
+        saved["git_timeout"] = {"operation": "reset", "run_id": "new", "at": time.time(),
+                                "superseded": [saved["git_timeout"]]}
+    elif case == "markerless":
+        saved.pop("git_timeout")
+    elif case == "stale":
+        policy["clean_retry"]["attempt"] = 0
+    elif case in ("epoch", "malformed", "infinite", "stalled"):
+        detail = {
+            "epoch": json.dumps({"profile": "implementer", "not_before": 0, "initial_revision": 1}),
+            "malformed": "{",
+            "infinite": '{"profile": "implementer", "not_before": 1e999}',
+            "stalled": '{"profile": "implementer", "not_before": 1e100}',
+        }[case]
+        with store.db:
+            store.db.execute("UPDATE attempts SET detail=? WHERE outcome='retry'", (detail,))
+    store.save_delivery(JOB, saved)
+    delivery = restart(delivery)
+    if case != "markerless":
+        drain(delivery)
+        recovered = delivery[1].delivery(JOB)
+        assert recovered["recovery"]["git_timeout"] == saved["git_timeout"]
+        assert recovered["initial_repair"]["clean_retry"] == policy["clean_retry"]
+        if case != "exact":
+            assert recovered["initial_repair"]["dispatch"] == policy["dispatch"]
+    if case == "exact":
+        finish(delivery)
+    else:
+        calls = list(delivery[3].calls)
         assert submit(delivery)["error_code"] == DRAIN and delivery[3].calls == calls
-    assert delivery[1].interrupted_items(JOB) == []
+        assert delivery[1].delivery(JOB)["initial_repair"]["dispatch"] == policy["dispatch"]
+
+
+@pytest.mark.parametrize("case", [
+    "infinite", "stalled", "malformed", "deeply-nested", "missing-profile", "other-revision", "valid",
+])
+def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch, case):
+    prepare_reset(delivery, "enrolled")
+    cfg, store, _, agents, _ = delivery
+    cfg.profiles["implementer"].num_retries = 1
+
+    def fail(workspace):
+        if agents.calls.count("implementer") == 2:
+            expire("reset")
+        raise no_contribution("transient")
+
+    agents.hooks["implementer"] = fail
+    crash_after_block(delivery, monkeypatch)
+    saved = store.delivery(JOB)
+    policy = saved["initial_repair"]
+    assert pending(saved, "stage-baseline")
+    assert policy["clean_retry"]["attempt"] == 2
+    assert [(a["attempt"], a["outcome"]) for a in store.attempt_log(JOB, "implementer")
+            if a["outcome"] in ("retry", "fallback")] == [(1, "retry"), (2, "fallback")]
+    policy["dispatch"] = {"stage": "implementer", "after_attempt": 0}
+    store.save_delivery(JOB, saved)
+    if case != "valid":
+        depth = 10_000
+        detail = {
+            "infinite": '{"profile": "implementer", "not_before": 1e999}',
+            "stalled": '{"profile": "implementer", "not_before": 1e100}',
+            "malformed": "{",
+            "deeply-nested": '{"profile": "implementer", "not_before": ' + "[" * depth + "0" + "]" * depth + "}",
+            "missing-profile": '{"not_before": 0}',
+            "other-revision": '{"profile": "implementer", "initial_revision": 1, "not_before": 1e999}',
+        }[case]
+        with store.db:
+            store.db.execute("UPDATE attempts SET detail=? WHERE job_id=? AND stage='implementer'"
+                             " AND attempt=1 AND outcome='retry'", (detail, JOB))
+
+    delivery = restart(delivery)
+    drain(delivery)
+    recovered = delivery[1].delivery(JOB)
+    assert recovered["recovery"]["git_timeout"] == saved["git_timeout"]
+    if case in ("valid", "other-revision"):
+        assert "dispatch" not in recovered["initial_repair"]
+    else:
+        assert recovered["initial_repair"]["dispatch"] == policy["dispatch"]
 
 
 @MODES
@@ -344,7 +453,7 @@ def test_failed_opening_save_runs_no_git(delivery, monkeypatch, mode, window, co
 
     def fail_open(job, data, **kwargs):
         if pending(data, "stage-baseline"):
-            opened.append(True)
+            opened.append(data["git_timeout"]["run_id"])
             if len(opened) == window:
                 if committed:
                     save(job, data, **kwargs)
@@ -358,9 +467,20 @@ def test_failed_opening_save_runs_no_git(delivery, monkeypatch, mode, window, co
         return run(command, *args, **kwargs)
     monkeypatch.setattr(store, "save_delivery", fail_open)
     monkeypatch.setattr(subprocess, "run", observe)
-    failed = submit(delivery)
-    assert failed["error_code"] == "OSError" and refused and commands == []
-    assert "git_timeout" not in failed and "git_timeout" not in store.delivery(JOB)
+    if mode == "enrolled":
+        with pytest.raises(StateReconciliationError):
+            submit(delivery)
+        assert refused and commands == []
+        delivery = restart(delivery)
+        saved = delivery[1].delivery(JOB)
+        assert pending(saved) == committed
+        if committed:
+            assert saved["git_timeout"]["run_id"] == opened[-1]
+            drain(delivery)
+    else:
+        failed = submit(delivery)
+        assert failed["error_code"] == "OSError" and refused and commands == []
+        assert "git_timeout" not in failed and "git_timeout" not in store.delivery(JOB)
     finish(delivery)
 
 
@@ -553,3 +673,142 @@ def test_published_repair_baseline_drain_spends_no_resume_attempt(delivery, expi
     result = submit(delivery)
     assert result["status"] == "published", result
     assert delivery[3].calls.count("implementer") == calls_before + 2
+
+
+def recovery_snapshot(store):
+    # A fresh coordinator also records environment redactions.
+    return {key: rows for key, rows in snapshot(store).items()
+            if key in {"deliveries", "stages", "stage_events", "attempts", "runs", "profile_circuits"}}
+
+
+@pytest.mark.parametrize("boundary", ["log_attempt", "fallback", "block_run", "terminal"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_uncertain_write_preserves_actual_transaction(delivery, expire, monkeypatch, boundary, committed):
+    prepare_reset(delivery, "enrolled")
+    cfg, store, _, agents, coordinator = delivery
+    cfg.profiles["implementer"].retry_backoff = 60
+    resets, expected = [], []
+    monkeypatch.setattr(coordinator, "_wait", lambda *args: pytest.fail("unexpected retry wait"))
+
+    def fail(workspace):
+        expire("reset", stop=lambda: resets.append(True))
+        raise no_contribution("quota" if boundary == "fallback" else "transient")
+    agents.hooks["implementer"] = fail
+    method = "save_delivery" if boundary == "terminal" else boundary
+    original = getattr(store, method)
+
+    def uncertain(*args, **kwargs):
+        if boundary == "terminal" and args[1].get("error_code") != "GitTimeout":
+            return original(*args, **kwargs)
+        if not committed:
+            expected.append(recovery_snapshot(store))
+            # Abort after the delivery update, rolling back the earlier writes too.
+            store.db.execute("CREATE TEMP TRIGGER abort_save AFTER UPDATE ON deliveries "
+                             "BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END")
+            return original(*args, **kwargs)
+        original(*args, **kwargs)
+        expected.append(recovery_snapshot(store))
+        raise sqlite3.OperationalError("lost acknowledgement")
+
+    monkeypatch.setattr(store, method, uncertain)
+    error = sqlite3.DatabaseError if boundary == "terminal" else StateReconciliationError
+    with pytest.raises(error):
+        submit(delivery)
+    delivery = restart(delivery)
+    store = delivery[1]
+    assert expected == [recovery_snapshot(store)]
+    saved = store.delivery(JOB)
+    policy = saved["initial_repair"]
+    blocked = boundary == "terminal" or boundary == "block_run" and committed
+    assert stage(store, JOB, "implementer").status == ("blocked" if blocked else "pending")
+    assert ("dispatch" not in policy) == blocked
+    assert agents.calls.count("implementer") == 1
+    reset = boundary in ("block_run", "terminal")
+    assert len(resets) == int(reset)
+    if reset:
+        assert pending(saved, "stage-baseline") == (boundary != "terminal" or not committed)
+        if boundary == "terminal" and committed:
+            assert saved["git_timeout"]["operation"] == "reset"
+    else:
+        assert "git_timeout" not in saved
+    assert (policy.get("clean_retry", {}).get("attempt") == 1) == (reset or committed)
+    assert bool(store.circuit("implementer")) == (boundary == "fallback" and committed)
+    retries = [json.loads(a["detail"]) for a in store.attempt_log(JOB, "implementer") if a["outcome"] == "retry"]
+    assert [r["backoff"] for r in retries] == ([60] if reset or boundary == "log_attempt" and committed else [])
+
+
+@pytest.mark.parametrize("boundary", ["pre-block", "post-block", "reload"])
+def test_transient_read_failure_never_saves_stale_delivery(delivery, expire, monkeypatch, boundary):
+    prepare_reset(delivery, "enrolled")
+    store = delivery[1]
+    expected, writes = [], []
+    check, load, save, block = Lease.check, store.delivery, store.save_delivery, store.block_run
+
+    def arm_fault():
+        def fail_once(*args, **kwargs):
+            monkeypatch.setattr(target, method, original)
+            expected.append(recovery_snapshot(store))
+            raise sqlite3.OperationalError("transient read failure")
+        target, method, original = (store, "delivery", load) if boundary == "reload" else (Lease, "check", check)
+        monkeypatch.setattr(target, method, fail_once)
+
+    def after_block(*args, **kwargs):
+        block(*args, **kwargs)
+        arm_fault()
+
+    def observe(*args, **kwargs):
+        if expected:
+            writes.append(True)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_delivery", observe)
+    if boundary != "pre-block":
+        monkeypatch.setattr(store, "block_run", after_block)
+    fail_once(delivery, lambda workspace: expire("reset", stop=arm_fault if boundary == "pre-block" else lambda: None))
+    with pytest.raises(StateReconciliationError):
+        submit(delivery)
+    store = restart(delivery)[1]
+    assert not writes and expected == [recovery_snapshot(store)]
+    saved = store.delivery(JOB)
+    assert pending(saved, "stage-baseline")
+    assert ("dispatch" in saved["initial_repair"]) == (boundary == "pre-block")
+    assert saved["initial_repair"]["clean_retry"]["attempt"] == 1
+
+
+def test_block_refusal_is_authoritative(delivery, expire, monkeypatch):
+    prepare_reset(delivery, "enrolled")
+    fail_once(delivery, lambda workspace: expire("reset"))
+    store = delivery[1]
+    block = store.block_run
+
+    def missing_history(*args, **kwargs):
+        with store.db:
+            store.db.execute("DELETE FROM attempts WHERE outcome='retry'")
+        block(*args, **kwargs)
+    monkeypatch.setattr(store, "block_run", missing_history)
+    saved = cut_short(delivery, "timeout")
+    assert saved["initial_repair"]["dispatch"] == {"stage": "implementer", "after_attempt": 0}
+    drain(delivery)
+    assert submit(delivery)["error_code"] == DRAIN
+
+
+def test_reviewer_reset_keeps_completed_author_intent(delivery, expire):
+    prepare(delivery, "enrolled")
+    replaceable(delivery, "diff_reviewer", partial_work="reset")
+    agents = delivery[3]
+
+    def fail(workspace):
+        expire("reset")
+        raise no_contribution("transient")
+    agents.hooks["diff_reviewer"] = fail
+    saved = cut_short(delivery, "timeout")
+    policy = saved["initial_repair"]
+    assert "dispatch" not in policy
+    assert policy["commit_intent"]["evidence"] == stage(delivery[1], JOB, "implementer").evidence_id
+    agents.hooks.clear()
+    delivery = restart(delivery)
+    drain(delivery)
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and author_commits(result) == 1
+    assert result["initial_repair"]["commit_intent"] == policy["commit_intent"]
+    assert agents.calls.count("implementer") == 1 and agents.calls.count("diff_reviewer") == 2

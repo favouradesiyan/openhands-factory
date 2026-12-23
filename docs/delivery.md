@@ -506,6 +506,13 @@ partly restored tree. Before generating the manifest, preserve any late output o
 because a later reset can delete untracked files. An enrolled delivery also needs a clean tree at its
 owned HEAD.
 
+For an enrolled initial stage, a failed reset between attempts can now block the stage and
+settle its proven dispatch together. After a returned refusal with no drain item, correct the
+cause and run `submit`. With a Git item, stop the workers and helpers, inspect and preserve the
+tree, run `reconcile-interrupted` with the exact attestation, then run `submit` against the
+same fingerprint. A completed author keeps its evidence and the independent reviewer still runs.
+See [historical exclusions](troubleshooting.md#local-git-timeouts).
+
 A `checkout-install` item covers verification at the saved delivery path while a
 `checkout_install` receipt exists. This includes the restored original, the original before
 it moves aside and the newly installed checkout, even on first delivery. After stopping Git and
