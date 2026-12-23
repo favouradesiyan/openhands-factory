@@ -262,8 +262,10 @@ immediately before a push. The adapter then checks the branch for ambiguity, rea
 the numbered draft and updates that number. A missing, replaced, duplicate, ready,
 closed or moved draft is refused with `DraftMismatch` or `HeadMismatch`; the factory
 never creates or adopts another one. The update reply must confirm the same number,
-reviewed SHA and requested body. The provider offers no conditional metadata write,
-so a maintainer change between that last read and the write cannot be prevented.
+reviewed SHA, open draft state and requested body, and include a draft link. A GitLab
+update reply without a head SHA is refused rather than re-read. The provider offers no
+conditional metadata write, so a maintainer change between that last read and the write
+cannot be prevented.
 
 Refusals and lost replies keep the publication intent, recorded draft and repair
 history. After correcting the draft, `submit` repeats the update on it without another
@@ -371,9 +373,10 @@ namespace owner. Existing MRs can be inspected directly on GitLab or through the
 
 The numeric REST reconciliation path requires a trusted saved binding and an already
 pushed reviewed SHA; this change supplies no migration that makes legacy records
-eligible for that path. A response without an MR head SHA is re-read up to three times before returning
-`MRNotReady`. Delivery waits and retries on a later tick once GitLab has prepared
-the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
+eligible for that path. When looking up or first creating an MR, a response whose head SHA
+is absent, null or empty is re-read up to three times before returning `MRNotReady`. Any other
+non-string SHA, or another invalid field, is refused without a re-read. After `MRNotReady`,
+Delivery waits and retries on a later tick once GitLab has prepared the MR. Exact-SHA and ownership checks still apply. The reviewed SHA is saved
 before publication; older interrupted deliveries require matching passed checks
 and exact-head review evidence before a merged MR can complete a feature.
 Feature scheduling treats this preparation delay as waiting and reads the MR again

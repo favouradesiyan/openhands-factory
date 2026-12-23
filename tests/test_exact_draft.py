@@ -18,6 +18,9 @@ ISSUE = FakeSCM().issues[3]
 BRANCH = "factory/issue-3"
 BODY = f"<!-- oh-factory issue: {ISSUE.url} -->\nupdated"
 OLD_BODY = f"<!-- oh-factory issue: {ISSUE.url} -->\nold"
+ABSENT = object()
+MALFORMED_SHAS = [False, 0, [], {}, True, 7, ["reviewed"]]
+BLANK_URLS = ["", " ", "\t\n"]
 
 
 class Wire:
@@ -27,6 +30,7 @@ class Wire:
         self.provider, self.calls, self.lost = provider, [], None
         self.body, self.sha = OLD_BODY, "reviewed"
         self.listed, self.detail, self.reply = None, {}, {}
+        self.reads = []  # Overrides for the next numbered reads; later reads use detail.
         self.token = dict(TOKEN)
         if provider == "github":
             self.scm = GitHub("owner/repo", "TOKEN", env={"TOKEN": "fixture"})
@@ -55,7 +59,7 @@ class Wire:
                     "source_project_id": 99 if foreign else 42, "target_project_id": 42, "target_branch": base,
                     "source_branch": BRANCH, "sha": sha, "description": body, "draft": not ready,
                     "state": "closed" if closed else "opened"}
-        return {**data, **raw}
+        return {key: value for key, value in {**data, **raw}.items() if value is not ABSENT}
 
     def request(self, method, path, body=None):
         self.calls.append((method, path))
@@ -67,7 +71,7 @@ class Wire:
             return [self.draft()] if self.listed is None else self.listed
         if method == "GET":
             assert path == self.numbered, "followed an unverified number"
-            return self.draft(**self.detail)
+            return self.draft(**(self.reads.pop(0) if self.reads else self.detail))
         self.body = body["body" if self.provider == "github" else "description"]
         if self.lost:
             error, self.lost = self.lost, None
@@ -81,6 +85,10 @@ class Wire:
     @property
     def numbered(self):
         return self.collection + "/7"
+
+    @property
+    def link(self):
+        return "html_url" if self.provider == "github" else "web_url"
 
     @property
     def writes(self):
@@ -174,6 +182,118 @@ def test_unprepared_write_reply_cannot_redirect_the_reread(gitlab_wire, monkeypa
     gitlab_wire.reply = {"number": 8, "sha": None}
     refused(gitlab_wire)
     assert gitlab_wire.calls[-1] == gitlab_wire.update
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    waits = []
+    monkeypatch.setattr("oh_factory.gitlab.time.sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize("expected", [7, None])
+@pytest.mark.parametrize("pending", [0, 1])
+@pytest.mark.parametrize("sha", MALFORMED_SHAS)
+def test_malformed_head_read_is_not_polled_into_a_write(gitlab_wire, waits, sha, pending, expected):
+    # Every later read is valid, so only the malformed response itself can stop the write.
+    gitlab_wire.reads = [{"sha": None}] * pending + [{"sha": sha}]
+    refused(gitlab_wire, "SCMFailed", expected=expected)
+    assert gitlab_wire.calls.count(("GET", gitlab_wire.numbered)) == pending + 1
+    assert gitlab_wire.writes == [] and len(waits) == pending
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"foreign": True}, "SourceMismatch"), ({"number": 8}, "DraftMismatch"),
+    ({"state": None}, "SCMFailed"), ({"draft": None}, "SCMFailed"), ({"web_url": ""}, "SCMFailed"),
+])
+@pytest.mark.parametrize("pending", [0, 1])
+def test_each_pending_read_is_validated_before_the_next(gitlab_wire, waits, pending, change, code):
+    gitlab_wire.reads = [{"sha": None}] * pending + [{"sha": None, **change}]
+    refused(gitlab_wire, code)
+    assert gitlab_wire.calls.count(("GET", gitlab_wire.numbered)) == pending + 1
+    assert gitlab_wire.writes == [] and len(waits) == pending
+
+
+@pytest.mark.parametrize("sha", [None, "", ABSENT])
+def test_pending_head_is_still_polled_within_bounds(gitlab_wire, waits, sha):
+    gitlab_wire.reads = [{"sha": sha}] * 3
+    assert gitlab_wire.publish().body == BODY
+    assert gitlab_wire.writes == [gitlab_wire.update] and len(waits) == 3
+    gitlab_wire.detail, gitlab_wire.calls = {"sha": sha}, []
+    refused(gitlab_wire, "MRNotReady")
+    assert gitlab_wire.calls.count(("GET", gitlab_wire.numbered)) == 4 and gitlab_wire.writes == []
+
+
+@pytest.mark.parametrize("sha", [None, "", ABSENT])
+def test_pending_creation_reply_is_still_polled(gitlab_wire, waits, sha):
+    gitlab_wire.listed, gitlab_wire.reply = [], {"sha": sha}
+    assert gitlab_wire.publish(expected=None).sha == "reviewed"
+    assert gitlab_wire.calls[-2:] == [("POST", gitlab_wire.collection), ("GET", gitlab_wire.numbered)]
+
+
+@pytest.mark.parametrize("sha", MALFORMED_SHAS)
+def test_malformed_creation_reply_is_not_followed(gitlab_wire, waits, sha):
+    gitlab_wire.listed, gitlab_wire.reply = [], {"sha": sha}
+    refused(gitlab_wire, "SCMFailed", expected=None)
+    assert gitlab_wire.calls[-1] == ("POST", gitlab_wire.collection) and waits == []
+
+
+@pytest.mark.parametrize("expected", [7, None])
+@pytest.mark.parametrize("reply,code", [
+    ({"sha": None, "ready": True, "body": OLD_BODY}, "SCMFailed"),
+    ({"sha": "", "ready": True, "body": OLD_BODY}, "DraftMismatch"),
+    ({"sha": None}, "SCMFailed"), ({"sha": ABSENT}, "SCMFailed"), ({"sha": ""}, "HeadMismatch"),
+    *(({"sha": sha}, "SCMFailed") for sha in MALFORMED_SHAS),
+])
+def test_later_valid_read_cannot_mask_a_contradictory_update_reply(gitlab_wire, waits, reply, code, expected):
+    gitlab_wire.reply = reply
+    refused(gitlab_wire, code, expected=expected)
+    assert gitlab_wire.calls[-1] == gitlab_wire.update and waits == []
+
+
+@pytest.mark.parametrize("url", BLANK_URLS)
+def test_blank_draft_url_is_refused_at_every_boundary(wire, url):
+    wire.reads = [{wire.link: url}]
+    refused(wire, "SCMFailed")
+    assert wire.calls[-1] == ("GET", wire.numbered) and wire.writes == []
+    wire.reply = {wire.link: url}
+    refused(wire, "SCMFailed")
+    assert wire.writes == [wire.update]
+    wire.listed = []
+    refused(wire, "SCMFailed", expected=None)
+    assert wire.writes == [wire.update, ("POST", wire.collection)]
+
+
+@pytest.mark.parametrize("url", BLANK_URLS)
+def test_blank_update_url_keeps_the_saved_link_and_intent_until_retry(delivery, wire, url):
+    cfg, store, scm, agents, _ = delivery
+    if wire.provider == "gitlab":
+        cfg.projects["demo"].scm = "gitlab"
+        scm.canonical_repo = API + "/projects/42"
+        scm.repo_aliases = {"owner/repo", scm.canonical_repo}
+    old = publish(delivery)
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    wire.reply = {wire.link: url}
+
+    def real_publish(issue, base, branch, sha, body, **kwargs):
+        wire.sha = sha
+        return wire.scm.publish(issue, base, branch, sha, body, **kwargs)
+
+    scm.publish = real_publish
+    result = submit(delivery)
+    assert result["error_code"] == "SCMFailed", result
+    saved = store.delivery(old["job_id"])
+    assert old["draft_url"] and (saved["draft_number"], saved["draft_url"]) == (7, old["draft_url"])
+    assert saved["publication_intent"] == {"expected": old["reviewed_sha"], "sha": scm.remote}
+    assert saved["repair"] and len(saved["repairs"]) == 1
+
+    calls, wire.reply = list(agents.calls), {}
+    delivery = restart(delivery)
+    resumed = submit(delivery)
+    assert resumed["status"] == "published" and resumed["draft_url"] == wire.draft()[wire.link], resumed
+    assert "publication_intent" not in resumed and len(resumed["repairs"]) == 1
+    assert agents.calls == calls and scm.pushes == 2 and wire.writes == [wire.update] * 2
 
 
 @pytest.mark.parametrize("expected", [7, None])

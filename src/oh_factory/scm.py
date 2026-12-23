@@ -354,7 +354,8 @@ class GitHub(GitRemote):
         self._fields(data["head"], resource, required=(("ref", str), ("sha", str)), optional=(("repo", dict),))
         if data["head"].get("repo") is not None:
             self._fields(data["head"]["repo"], resource, required=(("full_name", str),))
-        if data["number"] < 1 or "body" not in data or "repo" not in data["head"]:
+        if (data["number"] < 1 or not data["html_url"].strip() or "body" not in data
+                or "repo" not in data["head"]):
             raise self._malformed(resource)
         return self._draft(data)
 

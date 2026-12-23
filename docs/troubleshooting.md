@@ -188,7 +188,8 @@ are kept. Compare `draft_number` in the delivery record with the PR/MR on the pr
   and establish ownership from historical evidence; do not copy a number from whichever
   draft currently uses the branch.
 - **Unconfirmed update reply:** run `submit`. It repeats the same update on the recorded
-  draft and checks the returned body.
+  draft and checks the returned body. A malformed reply, including a blank draft link or a
+  null or absent GitLab head SHA, is reported as `SCMFailed` and keeps the same saved link and intent.
 
 Once the exact draft is available, `submit` finishes without rerunning completed roles,
 pushing the same SHA again or charging another repair. Do not delete the intent or

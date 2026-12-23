@@ -219,7 +219,8 @@ class GitLab(GitRemote):
         if (any(type(data.get(key)) is not str for key in
                 ("web_url", "target_branch", "source_branch", "sha", "state"))
                 or type(data.get("draft", data.get("work_in_progress"))) is not bool
-                or type(data.get("description")) not in (str, type(None))):
+                or type(data.get("description")) not in (str, type(None))
+                or not data["web_url"].strip()):
             raise self._malformed_mr()
         project_id = self._project()["id"]
         return Draft(data["iid"], data["web_url"],
@@ -246,18 +247,18 @@ class GitLab(GitRemote):
 
     def _prepared_draft(self, data, expected=None):
         number = self._mr_number(data, expected)
-        self._require_owner(data, "source_project_id", "target_project_id")
         # GitLab can return a newly created MR before its head SHA is populated.
-        for _ in range(3):
-            if data.get("sha"):
-                break
-            time.sleep(0.5)
-            data = self._api(self._path(f"merge_requests/{number}"))
+        for retries in range(3, -1, -1):
             self._mr_number(data, number)
-        if not data.get("sha"):
-            raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
-                               "MRNotReady")
-        return self._draft(data)
+            if data.get("sha") not in (None, ""):
+                return self._draft(data)
+            # Only the head may be pending: validate the rest before following this response.
+            self._draft({**data, "sha": ""})
+            if retries:
+                time.sleep(0.5)
+                data = self._api(self._path(f"merge_requests/{number}"))
+        raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
+                           "MRNotReady")
 
     def find_draft(self, branch, expected_number=None):
         data = self._api(self._path("merge_requests"), params={"state": "all", "scope": "all",
@@ -291,12 +292,15 @@ class GitLab(GitRemote):
             if existing.sha != sha:
                 raise StageBlocked("draft head changed before update", "HeadMismatch")
             data = self._api(self._path(f"merge_requests/{existing.number}"), "PUT", {"description": body})
+            # The reply itself must confirm the update; a reread could mask a contradiction.
+            self._mr_number(data, existing.number)
+            draft = self._draft(data)
         else:
             data = self._api(self._path("merge_requests"), "POST", {
                 "title": ("Draft: " + issue.title)[:255], "description": body,
                 "source_branch": branch, "target_branch": base,
             })
-        draft = self._prepared_draft(data, existing.number if existing else None)
+            draft = self._prepared_draft(data)
         validate_recorded_draft(draft, existing.number if existing else draft.number,
                                 self.repo, base, branch, issue, sha)
         if existing and draft.body != body:
