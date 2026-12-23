@@ -28,7 +28,7 @@ Register the plugin in an OpenHands Automation with these plugin-spec values:
 | --- | --- |
 | `source` | `https://github.com/favouradesiyan/openhands-factory.git` |
 | `repo_path` | `plugins/oh-factory` |
-| `ref` | `91d480f36081c7f878a0593009ed2ced9190cd71` |
+| `ref` | `521e5c2eb0a87aa599aa083b41b2e5c97b683064` |
 
 The `ref` must be a reviewed, full 40-character commit SHA, and the runner below
 must be installed from the same commit. Changing the pin is itself a reviewed change.
@@ -57,7 +57,7 @@ this repository.
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=91d480f36081c7f878a0593009ed2ced9190cd71   # reviewed pin
+PLUGIN_SHA=521e5c2eb0a87aa599aa083b41b2e5c97b683064   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
