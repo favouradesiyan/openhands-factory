@@ -781,6 +781,9 @@ class StateStore:
             if policy:
                 policy["drain_required"] = False
             data.pop("interrupted_items", None)
+            if data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
+                # Clearing the code must not let publication adopt a remote without a saved intent.
+                data["auth_recovery"] = True
             data.update(status="blocked", error_code=None, error="interrupted work reconciled; resubmit to resume",
                         recovery=receipt)
             self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))

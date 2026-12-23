@@ -506,5 +506,13 @@ partly restored tree. Before generating the manifest, preserve any late output o
 because a later reset can delete untracked files. An enrolled delivery also needs a clean tree at its
 owned HEAD.
 
+A `checkout-install` item covers verification at the saved delivery path while a
+`checkout_install` receipt exists. This includes the restored original, the original before
+it moves aside and the newly installed checkout, even on first delivery. After stopping Git and
+its helpers, preserve the checkout and its siblings, reconcile and run `submit`. Installation
+checks the branch, HEAD and clean tree again. Restart preflight, the original check before the
+first clone and legacy adoption have no advance marker. An interruption of the marked check itself is gated. A helper left by an earlier unmarked check is not detected.
+See [recovery steps and refresh limits](troubleshooting.md#local-git-timeouts).
+
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

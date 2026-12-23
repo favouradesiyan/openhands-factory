@@ -89,7 +89,13 @@ For Git between the author's return and the start of checks, and for the stage-b
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
 enrolled author's saved dispatch, so an ordinary refusal can resume. A baseline has no finished
 author, so its dispatch stays. The coordinator saves a failed attempt's retry or fallback record,
-including any cooldown, before it resets the checkout. Other Git in the delivery
+including any cooldown, before it resets the checkout.
+
+With a saved `checkout_install` receipt, the coordinator also marks Git verification at the
+canonical path after restoring the original, before moving the original aside and after installing
+the replacement (including a first delivery). Each `checkout-install` marker ends before any
+rename or final receipt removal. An interruption of the marked check itself is gated. A helper left by an earlier unmarked check is not detected.
+Other Git in the delivery
 checkout has no advance marker; see the [limits](git-drain-plan.md#limits).
 A prepared checkout that is not installed yet holds no agent work, so it needs no drain. Its
 receipt is marked `unverified` before Git runs there; if Git never returns or is killed by a

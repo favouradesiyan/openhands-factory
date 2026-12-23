@@ -213,7 +213,7 @@ def test_timeout_replaces_its_own_marker(delivery, expire, monkeypatch, mode):
     store, save, opened = delivery[1], delivery[1].save_delivery, set()
 
     def observe(job, data, **kwargs):
-        if pending(data):
+        if pending(data, "stage-baseline"):
             opened.add(data["git_timeout"]["run_id"])
         return save(job, data, **kwargs)
     monkeypatch.setattr(store, "save_delivery", observe)
@@ -343,7 +343,7 @@ def test_failed_opening_save_runs_no_git(delivery, monkeypatch, mode, window, co
     opened, refused, commands = [], [], []
 
     def fail_open(job, data, **kwargs):
-        if pending(data):
+        if pending(data, "stage-baseline"):
             opened.append(True)
             if len(opened) == window:
                 if committed:
@@ -373,7 +373,7 @@ def test_failed_clearing_save_keeps_the_marker(delivery, monkeypatch, mode, wind
     store, save, opened, failures = delivery[1], delivery[1].save_delivery, [], []
 
     def fail_clear(job, data, **kwargs):
-        if pending(data):
+        if pending(data, "stage-baseline"):
             opened.append(data["git_timeout"]["run_id"])
         elif len(opened) == window and not failures:
             failures.append(True)
@@ -405,7 +405,7 @@ def test_lost_lease_never_clears_the_marker(delivery, monkeypatch, mode, window,
 
     def lose(job, data, **kwargs):
         save(job, data, **kwargs)
-        if pending(data):
+        if pending(data, "stage-baseline"):
             opened.append(True)
             if len(opened) == window and not saved:
                 if loss == "successor":

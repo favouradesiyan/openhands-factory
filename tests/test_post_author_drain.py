@@ -32,8 +32,9 @@ def interrupt():
     raise KeyboardInterrupt
 
 
-def pending(data):
-    return bool((data.get("git_timeout") or {}).get("pending"))
+def pending(data, operation=None):
+    marker = data.get("git_timeout") or {}
+    return bool(marker.get("pending")) and operation in (None, marker["operation"])
 
 
 def author_commits(result, parent=None):
@@ -58,18 +59,17 @@ def finish(delivery, failed, calls, commits=1):
     return result
 
 
-def kill_coordinator(delivery, helper):
-    """SIGKILL a forked coordinator, and only it, while its Git waits for the filter.
+def kill_fork(store, helper, run):
+    """SIGKILL a fork running ``run``, and only it, while its Git waits for the filter.
 
-    The child's fakes are copies, so callers count agent calls and pushes only in the parent.
+    ``run`` must open its own store. The child's fakes are copies, so callers count agent calls
+    and pushes only in the parent.
     """
-    cfg, store, scm, agents, _ = delivery
     store.close()  # SQLite connections must not cross a fork.
     child = os.fork()
     if child == 0:
         try:
-            result = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
-                                 skip_preflight=True).submit("demo", 3, scm)
+            result = run()
             os.write(2, f"fixture coordinator returned early: {result}\n".encode())
         except BaseException:
             os.write(2, traceback.format_exc().encode())
@@ -85,6 +85,12 @@ def kill_coordinator(delivery, helper):
     _, status = os.waitpid(child, 0)
     assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
     assert helper.alive() and helper.git_alive()
+
+
+def kill_coordinator(delivery, helper):
+    cfg, store, scm, agents, _ = delivery
+    kill_fork(store, helper, lambda: Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
+                                                 skip_preflight=True).submit("demo", 3, scm))
     return restart(delivery)
 
 
@@ -178,7 +184,7 @@ def test_failed_opening_save_runs_no_git(delivery, monkeypatch, mode, committed)
     refused, commands = [], []
 
     def fail_open(job, data, **kwargs):
-        if pending(data) and not refused:
+        if pending(data, "post-author") and not refused:
             if committed:
                 save(job, data, **kwargs)
             refused.append(True)
@@ -206,7 +212,7 @@ def test_failed_clearing_save_keeps_the_marker(delivery, monkeypatch, git_failed
     store, save, seen = delivery[1], delivery[1].save_delivery, []
 
     def fail_clear(job, data, **kwargs):
-        if pending(data):
+        if pending(data, "post-author"):
             seen.append("marked")
         elif seen and "failed" not in seen:
             seen.append("failed")
@@ -246,7 +252,7 @@ def test_lost_lease_never_clears_the_marker(delivery, monkeypatch, loss, point):
 
     def lose(job, data, **kwargs):
         intent = bool(data["initial_repair"].get("commit_intent"))
-        if pending(data) and intent == (point == "intent") and not saved:
+        if pending(data, "post-author") and intent == (point == "intent") and not saved:
             if point == "opened":
                 save(job, data, **kwargs)
             if loss == "successor":
