@@ -92,8 +92,8 @@ author, so its dispatch stays. The coordinator saves a failed attempt's retry or
 including any cooldown, before it resets the checkout. Other Git in the delivery
 checkout has no advance marker; see the [limits](git-drain-plan.md#limits).
 A prepared checkout that is not installed yet holds no agent work, so it needs no drain. Its
-receipt is marked `unverified` before Git runs there; if Git never returns, the next attempt
-abandons that directory and clones again. This isolates only writes confined to that directory.
+receipt is marked `unverified` before Git runs there; if Git never returns or is killed by a
+signal, the next attempt abandons that directory and clones again. This isolates only writes confined to that directory.
 A separate transaction checks the owning lease
 (including a parent scan lease), saves the cooldown and records a `circuit`
 attempt and event before a delivery stops for drain. Ordinary fallback

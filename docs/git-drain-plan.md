@@ -84,8 +84,10 @@ dependency, database schema, manifest format or configuration change.
   reviewed branch runs in the checkout, so a timeout there does need a drain.
 - A prepared checkout is a finished clone that is not installed yet. Before Git verifies it, the
   factory saves `unverified` in its `checkout_install` receipt, and clears it only once Git has
-  returned. After a timeout, crash, lost lease or failed save, the next attempt leaves that
-  directory alone and clones into a new one. No drain is needed, and budgets do not change.
+  returned without being killed by a signal. After a timeout, signal-killed Git, crash, lost lease or
+  failed save, the next attempt leaves that directory alone and clones into a new one. No drain is
+  needed, and budgets do not change. A signal is an ordinary `GitFailed`: once it is recorded, `tick`
+  does not resume an ordinary delivery as it does after a recorded timeout, so run `submit`.
 - If the old checkout was already parked beside the abandoned directory, it is first moved back and
   verified. If something else occupies its place, delivery stops with `CheckoutRecoveryRequired`
   and moves nothing.
@@ -120,9 +122,11 @@ dependency, database schema, manifest format or configuration change.
   enter the author's commit. Checks and review still cover that exact commit.
 - A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
 - Only a signal that kills Git itself is detected. If a filter or helper dies and Git exits with an
-  ordinary error, its surviving children are not noticed. While verifying a prepared checkout, a
-  signal-killed Git still counts as returned and clears `unverified`. Other Git without an advance
-  marker still records a signal as an ordinary `GitFailed`.
+  ordinary error, its surviving children are not noticed. If a signal kills Git
+  while it verifies the original checkout, present or restored, or the installed replacement, the
+  result is an ordinary `GitFailed` with no `git_timeout`. A retry can then park the original checkout
+  or start agents in the installed one beside a surviving helper. `unverified` does not protect either
+  checkout. Other Git without an advance marker has the same gap.
 - After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
@@ -151,7 +155,10 @@ outside this change.
 ## Test scope
 
 `tests/test_git_drain.py` uses real Git and SQLite, fake agents and no credentials. A real clean
-filter outlives its timed-out Git parent; injected timeouts cover the remaining state edges.
+filter outlives its timed-out Git parent; injected timeouts cover the remaining state edges. Another
+control kills only the real Git verifying a prepared checkout and shows that its live filter writes to
+the abandoned directory, not the installed checkout. An injected signal failure covers the recorded
+path for zero-budget and enrolled deliveries.
 `tests/test_post_author_drain.py` kills a real forked coordinator with SIGKILL while its Git and
 filter keep running, for zero-budget, published-repair and enrolled deliveries. It also kills only the
 real Git while its filter keeps running. Injected save, lease and interrupt failures cover the marker's
