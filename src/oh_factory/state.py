@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from .fallback import PROVIDER_REASONS
+from .fallback import PROVIDER_REASONS, timing
 
 
 def governing_lease(target):
@@ -497,7 +497,7 @@ class StateStore:
                 except (TypeError, ValueError):
                     return False
                 if (not isinstance(retry, dict) or not isinstance(retry.get("profile"), str) or not retry["profile"]
-                        or type(retry.get("not_before")) not in (int, float)
+                        or timing(retry.get("not_before")) is None
                         or type(retry.get("repair", 0)) is not int
                         or type(retry.get("initial_revision", 0)) is not int
                         or retry.get("repair", 0) != len(data.get("repairs", []))

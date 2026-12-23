@@ -342,7 +342,7 @@ def test_crash_after_blocking_between_attempts_resumes(delivery, expire, monkeyp
     finish(delivery)
 
 
-@pytest.mark.parametrize("case", ["exact", "replacement", "markerless", "stale", "epoch", "malformed"])
+@pytest.mark.parametrize("case", ["exact", "replacement", "markerless", "stale", "epoch", "malformed", "infinite"])
 def test_historical_block_requires_current_baseline_and_proof(delivery, expire, monkeypatch, case):
     prepare_reset(delivery, "enrolled")
     fail_once(delivery, lambda workspace: expire("reset"))
@@ -358,11 +358,14 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         saved.pop("git_timeout")
     elif case == "stale":
         policy["clean_retry"]["attempt"] = 0
-    elif case in ("epoch", "malformed"):
+    elif case in ("epoch", "malformed", "infinite"):
+        detail = {
+            "epoch": json.dumps({"profile": "implementer", "not_before": 0, "initial_revision": 1}),
+            "malformed": "{",
+            "infinite": '{"profile": "implementer", "not_before": 1e999}',
+        }[case]
         with store.db:
-            store.db.execute("UPDATE attempts SET detail=? WHERE outcome='retry'",
-                             (json.dumps({"profile": "implementer", "not_before": 0, "initial_revision": 1})
-                              if case == "epoch" else "{",))
+            store.db.execute("UPDATE attempts SET detail=? WHERE outcome='retry'", (detail,))
     store.save_delivery(JOB, saved)
     delivery = restart(delivery)
     if case != "markerless":
@@ -370,6 +373,8 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         recovered = delivery[1].delivery(JOB)
         assert recovered["recovery"]["git_timeout"] == saved["git_timeout"]
         assert recovered["initial_repair"]["clean_retry"] == policy["clean_retry"]
+        if case != "exact":
+            assert recovered["initial_repair"]["dispatch"] == policy["dispatch"]
     if case == "exact":
         finish(delivery)
     else:
