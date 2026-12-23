@@ -845,11 +845,14 @@ class Delivery:
                     self._check_requirements(issue, data)
                     if Path(data["workspace"]) != root / key:
                         raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                    # Read this first: a replacement clone's receipt drops the marker.
+                    abandoned = data["checkout_install"].get("unverified")
                     try:
                         self._install_checkout(root / key, data, lease)
-                    except StageBlocked:
-                        raise
                     except Exception as exc:
+                        # Recording a refused replacement clears the old interruption that makes tick clone again.
+                        if isinstance(exc, StageBlocked) and not abandoned:
+                            raise
                         lease.check()
                         self.store.begin_run(job_id, self.name, "issue", issue.url, lease=lease)
                         return self._record_failure(job_id, data, lease, exc)
@@ -988,12 +991,31 @@ class Delivery:
         self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
         return {"job_id": job_id, **data}
 
+    def _clear_unverified(self, data, lease):
+        install = data["checkout_install"]
+        del install["unverified"]
+        try:
+            self.store.save_delivery(lease.job_id, data, owner=lease.owner)
+        except BaseException:
+            install["unverified"] = True  # Failure recording must not clear what this save did not.
+            raise
+
     def _install_checkout(self, workspace, data, lease):
         if self.project.scm == "gitlab" and self.project.publication == "enabled":
             self.scm.require_safe_publication()
         branch = data["branch"]
         old_sha = data.get("restart_checkout_sha")
         install = data.get("checkout_install")
+        if install and install.get("unverified"):
+            # Verification did not finish durably; leave possible helpers there and clone again.
+            # The marked receipt stays saved until the new clone's receipt replaces it.
+            backup = workspace.with_name(f"{install['name']}-previous")
+            if backup.exists() or backup.is_symlink():
+                if not old_sha or workspace.exists() or workspace.is_symlink():
+                    raise StageBlocked("move the unexpected checkout aside before retrying", "CheckoutRecoveryRequired")
+                lease.check()
+                backup.rename(workspace)
+            install = None
         if not install:
             if old_sha:
                 self._check_restart_checkout(workspace, branch, old_sha)
@@ -1020,7 +1042,16 @@ class Delivery:
         backup = staged.with_name(f"{staged.name}-previous")
         sha = install["sha"]
         if staged.exists() or staged.is_symlink():
-            self._check_restart_checkout(staged, branch, sha)
+            lease.check()
+            # Saved before Git runs, so a crash, lost lease or timeout cannot leave a reusable receipt.
+            install["unverified"] = True
+            self.store.save_delivery(lease.job_id, data, owner=lease.owner)
+            try:
+                self._check_restart_checkout(staged, branch, sha)
+            except StageBlocked:
+                self._clear_unverified(data, lease)  # Git returned; only its answer was wrong.
+                raise
+            self._clear_unverified(data, lease)
             if workspace.exists() or workspace.is_symlink():
                 if not old_sha or backup.exists() or backup.is_symlink():
                     raise StageBlocked("move the unexpected checkout aside before retrying", "CheckoutRecoveryRequired")

@@ -81,9 +81,12 @@ handoff state permit it. Every delivery-governed stage, including a feedback chi
 follows one rule: proof of no contribution settles the stage as `pending`; without it the
 stage stays `running`, with an `uncertain` attempt, until operator reconciliation. The
 checkout lock excludes live coordinators only and is never evidence of worker exit.
-A local Git timeout recorded under the lease saves a `git_timeout` marker in the delivery,
-which closes the same gate until reconciliation. It settles once the resumed coordinator
+A local Git timeout in the delivery checkout, recorded under the lease, saves a `git_timeout`
+marker, which closes the same gate until reconciliation. It settles once the resumed coordinator
 verifies the fingerprint, before the factory's own commit changes the checkout.
+A prepared checkout that is not installed yet holds no agent work, so it needs no drain. Its
+receipt is marked `unverified` before Git runs there; if Git never returns, the next attempt
+abandons that directory and clones again. This isolates only writes confined to that directory.
 A separate transaction checks the owning lease
 (including a parent scan lease), saves the cooldown and records a `circuit`
 attempt and event before a delivery stops for drain. Ordinary fallback

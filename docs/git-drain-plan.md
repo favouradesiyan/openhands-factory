@@ -17,8 +17,9 @@ same gap after a commit intent was saved. Before that, they stopped with no way 
 | Factory lease, checkout lock, fingerprint, `commit_intent`, repair ledgers | Reused unchanged |
 | Factory interrupted items, recovery gate, `reconcile-interrupted`, receipts | Extended with one item kind |
 
-New code is one typed exception (`GitTimeout`), one marker in the saved delivery and one context
-manager that records timeouts escaping the normal failure path. There is no process manager,
+New code is one typed exception (`GitTimeout`), one marker in the saved delivery, one context
+manager that records timeouts escaping the normal failure path, and one field in the existing
+`checkout_install` receipt. Only the coordinator knows which directory it was about to install. There is no process manager,
 dependency, database schema or configuration change.
 
 ## Behavior
@@ -34,14 +35,27 @@ dependency, database schema or configuration change.
   fingerprint, archives the receipt in `recoveries` and continues. Completed agents are not
   replayed, and budgets do not change. A pending commit intent still needs its exact parent and tree.
 - `recoveries` now survives a fresh-evidence restart.
-- A timeout in a new clone's own directory adds no marker; a retry uses another directory. A timed-out
+- A timeout in a new clone's own directory adds no `git_timeout`; a retry uses another directory. A timed-out
   network push runs from a temporary repository and keeps using `publication_intent`. Bundling the
   reviewed branch runs in the checkout, so a timeout there does need a drain.
+- A prepared checkout is a finished clone that is not installed yet. Before Git verifies it, the
+  factory saves `unverified` in its `checkout_install` receipt, and clears it only once Git has
+  returned. After a timeout, crash, lost lease or failed save, the next attempt leaves that
+  directory alone and clones into a new one. No drain is needed, and budgets do not change.
+- If the old checkout was already parked beside the abandoned directory, it is first moved back and
+  verified. If something else occupies its place, delivery stops with `CheckoutRecoveryRequired`
+  and moves nothing.
+- If replacing an `unverified` checkout is refused, for example by `GitFailed`, `SourceMismatch` or
+  `CheckoutRecoveryRequired`, the delivery saves that code in place of the earlier error. The marker
+  stays until a new clone's receipt replaces it. For an ordinary delivery `tick` then stops retrying:
+  fix the cause and run `submit`. An Autofix delivery can still qualify for a source refresh, so
+  `tick` may keep retrying it. Refusals that start from an unmarked receipt are still raised, not saved.
+- A timeout in the old checkout or the installed replacement still saves `git_timeout` and needs a drain.
 
 ## Limits
 
 - The drain is an operator attestation. Nothing here finds or stops a helper.
-- A coordinator crash, lost lease or failed save during Git can leave no marker.
+- A coordinator crash, lost lease or failed save during Git in the delivery checkout can leave no marker.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
   `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
   marker already gates the delivery; it starts no successor agent or push.
@@ -52,7 +66,13 @@ dependency, database schema or configuration change.
 - A timeout caught outside normal failure recording saves the marker but leaves the displayed status
   unchanged until the next `submit` reaches the recovery gate.
 - Helpers left by a Git command that succeeded are not detected.
-- A prepared replacement checkout that times out during verification can be reused without a drain.
+- Abandoning a clone or prepared checkout isolates only writes that stay inside that directory. It is a sibling
+  of the delivery checkout, so a helper that writes to a sibling path, an absolute path or a shared
+  store outside it is not contained.
+- Abandoned directories are neither removed nor listed in `previous_checkouts`. Repeated timeouts
+  under `tick`, and refused clones that an Autofix delivery retries, use more disk space each time.
+- Receipts saved by older versions have no `unverified` marker, and older versions ignore it. Inspect
+  blocked installations before upgrading or downgrading.
 - Timeouts saved by older versions are not converted. Inspect those deliveries before upgrading.
 - An enrolled reset that times out after a proven no-contribution attempt can stay blocked.
 
