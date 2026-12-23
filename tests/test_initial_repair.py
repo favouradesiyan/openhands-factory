@@ -11,7 +11,7 @@ import pytest
 
 from test_delivery import delivery, submit, new_head
 from test_autofix import autofix, discover_one, ready
-from conftest import fixture_command
+from conftest import fixture_command, reconcile_delivery
 from oh_factory.config import AcpProfile
 from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import Delivery
@@ -336,6 +336,9 @@ def test_commit_crash_recognizes_exact_tree_and_parent(initial, monkeypatch, cha
     if changed_evidence:
         with continued[1].db:
             continued[1].db.execute("UPDATE stages SET evidence_id='different' WHERE stage='implementer'")
+    # The crash cannot prove that the commit's Git exited, so recovery now starts with a drain.
+    assert submit(continued)['error_code'] == 'WorkspaceDrainRequired'
+    reconcile_delivery(continued)
     result = submit(continued)
     if changed_evidence:
         assert result['error_code'] == 'HeadMismatch'

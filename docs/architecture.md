@@ -84,6 +84,9 @@ checkout lock excludes live coordinators only and is never evidence of worker ex
 A local Git timeout in the delivery checkout, recorded under the lease, saves a `git_timeout`
 marker, which closes the same gate until reconciliation. It settles once the resumed coordinator
 verifies the fingerprint, before the factory's own commit changes the checkout.
+For Git between the author's return and the start of checks, the marker is saved before Git runs and
+cleared after it returns, so a killed coordinator leaves the gate closed. Other Git in the delivery
+checkout has no advance marker; see the [limits](git-drain-plan.md#limits).
 A prepared checkout that is not installed yet holds no agent work, so it needs no drain. Its
 receipt is marked `unverified` before Git runs there; if Git never returns, the next attempt
 abandons that directory and clones again. This isolates only writes confined to that directory.

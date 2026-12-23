@@ -30,7 +30,8 @@ from test_writer_handoff import replaceable, stage
 JOB = "demo:issue-3"
 DRAIN = "WorkspaceDrainRequired"
 
-# The first run waits, then writes late; later runs act as `cat`. The deadline bounds an aborted test.
+# The first run waits, writes late, then acts as `cat` for a Git that is still alive; later runs only
+# act as `cat`. `exec` makes Git the parent process. The deadline bounds an aborted test.
 FILTER = """
 import os, sys, time
 from pathlib import Path
@@ -42,11 +43,13 @@ except FileExistsError:
     sys.stdout.buffer.write(data)
 else:
     with pid:
+        (state / "git").write_text(str(os.getppid()))
         pid.write(str(os.getpid()))
     deadline = time.monotonic() + 60
     while not (state / "release").exists() and time.monotonic() < deadline:
         time.sleep(.01)
     Path("late.txt").write_text("late write")
+    sys.stdout.buffer.write(data)
 """
 
 
@@ -67,7 +70,7 @@ def helper(delivery, tmp_path, monkeypatch):
     state, script = tmp_path / "helper", tmp_path / "filter.py"
     state.mkdir()
     script.write_text(FILTER)
-    pid_file, run = state / "pid", subprocess.run
+    pid_file, git_file, run = state / "pid", state / "git", subprocess.run
 
     def configure(workspace, content="Edit\n"):
         (workspace / "README").write_text(content)  # Same size as Base, so status must run the filter.
@@ -90,20 +93,31 @@ def helper(delivery, tmp_path, monkeypatch):
         delivery[3].hooks["implementer"] = configure
         shorten(operation)
 
+    def live(path):
+        pid = path.read_text() if path.exists() else ""
+        return bool(pid) and running(int(pid))
+
     def alive():
-        return pid_file.exists() and running(int(pid_file.read_text()))
+        return live(pid_file)
+
+    def git_alive():
+        return live(git_file)
 
     def release():
+        """Let the filter finish, then wait for both it and the Git process that started it."""
         (state / "release").touch()
         deadline = time.monotonic() + 10
-        while alive() and time.monotonic() < deadline:
+        while (alive() or git_alive()) and time.monotonic() < deadline:
             time.sleep(.01)
-        if alive():
-            os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            pytest.fail("fixture Git filter did not exit after release")
+        stuck = [path for path in (pid_file, git_file) if live(path)]
+        for path in stuck:
+            os.kill(int(path.read_text()), signal.SIGKILL)
+        if stuck:
+            pytest.fail("fixture Git or its filter did not exit after release")
 
     try:
-        yield SimpleNamespace(arm=arm, configure=configure, shorten=shorten, alive=alive, release=release)
+        yield SimpleNamespace(arm=arm, configure=configure, shorten=shorten, alive=alive,
+                              git_alive=git_alive, release=release)
     finally:
         release()
 
