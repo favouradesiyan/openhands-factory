@@ -14,7 +14,8 @@ from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
 from .environment import git_environment
 from .config import validate_gitlab_api_url
-from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
+from .scm import (Draft, GitRemote, Issue, WorkItem, git, require_draft_number, validate_draft,
+                  validate_recorded_draft)
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 
 
@@ -199,14 +200,33 @@ class GitLab(GitRemote):
                                "IneligibleIssue")
         return self._issue(data)
 
+    @staticmethod
+    def _malformed_mr():
+        return StageBlocked("GitLab returned a malformed merge request response", "SCMFailed")
+
+    def _mr_number(self, data, expected=None):
+        """Check an MR's wire identity before its number can select another resource."""
+        number = data.get("iid") if isinstance(data, dict) else None
+        if type(number) is not int or number < 1:
+            raise self._malformed_mr()
+        if expected is not None and number != expected:
+            raise StageBlocked("GitLab returned a different merge request than requested", "DraftMismatch")
+        return number
+
     def _draft(self, data):
+        self._mr_number(data)
         self._require_owner(data, "source_project_id", "target_project_id")
+        if (any(type(data.get(key)) is not str for key in
+                ("web_url", "target_branch", "source_branch", "sha", "state"))
+                or type(data.get("draft", data.get("work_in_progress"))) is not bool
+                or type(data.get("description")) not in (str, type(None))):
+            raise self._malformed_mr()
         project_id = self._project()["id"]
         return Draft(data["iid"], data["web_url"],
                      self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
                      self.repo if data["source_project_id"] == project_id else str(data["source_project_id"]),
                      data["target_branch"], data["source_branch"], data["sha"], data.get("description") or "",
-                     data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened",
+                     data.get("draft", data.get("work_in_progress")), data["state"] == "opened",
                      data["state"] == "merged")
 
     def find_issue(self, marker):
@@ -224,34 +244,48 @@ class GitLab(GitRemote):
         self._require_owner(data, "project_id")
         return self._issue(data)
 
-    def _prepared_draft(self, data):
+    def _prepared_draft(self, data, expected=None):
+        number = self._mr_number(data, expected)
         self._require_owner(data, "source_project_id", "target_project_id")
         # GitLab can return a newly created MR before its head SHA is populated.
         for _ in range(3):
             if data.get("sha"):
                 break
             time.sleep(0.5)
-            data = self._api(self._path(f"merge_requests/{data['iid']}"))
+            data = self._api(self._path(f"merge_requests/{number}"))
+            self._mr_number(data, number)
         if not data.get("sha"):
             raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
                                "MRNotReady")
         return self._draft(data)
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, expected_number=None):
         data = self._api(self._path("merge_requests"), params={"state": "all", "scope": "all",
                          "source_branch": branch}, pages=True)
         if len(data) > 1:
             raise StageBlocked("multiple MRs match the delivery branch", "DraftMismatch")
+        if not data:
+            return None
+        number = self._mr_number(data[0], expected_number)
         # Fetch the full MR to obtain its authoritative current SHA/draft state.
-        return self._prepared_draft(self._api(self._path(f"merge_requests/{data[0]['iid']}"))) if data else None
+        return self._prepared_draft(self._api(self._path(f"merge_requests/{number}")), number)
 
     def remote_head(self, branch):
         # A filtered list distinguishes an absent branch from an inaccessible project.
         data = self._api(self._path("repository/branches"), params={"search": branch}, pages=True)
         return next((b["commit"]["id"] for b in data if b["name"] == branch), None)
 
-    def publish(self, issue, base, branch, sha, body):
-        existing = self.find_draft(branch)
+    def publish(self, issue, base, branch, sha, body, *, expected_number=None):
+        if expected_number is not None:
+            require_draft_number(expected_number)
+        # An unchanged SHA skips push and its token check, so authorize metadata writes here too.
+        # The lookup then ends with the numbered MR read, the last one before an update.
+        self.require_safe_publication()
+        if expected_number is None:
+            existing = self.find_draft(branch)
+        else:
+            existing = self.find_draft(branch, expected_number)
+            validate_recorded_draft(existing, expected_number, self.repo, base, branch, issue, sha)
         if existing:
             validate_draft(existing, self.repo, base, branch, issue)
             if existing.sha != sha:
@@ -262,10 +296,11 @@ class GitLab(GitRemote):
                 "title": ("Draft: " + issue.title)[:255], "description": body,
                 "source_branch": branch, "target_branch": base,
             })
-        draft = self._prepared_draft(data)
-        validate_draft(draft, self.repo, base, branch, issue)
-        if draft.sha != sha:
-            raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")
+        draft = self._prepared_draft(data, existing.number if existing else None)
+        validate_recorded_draft(draft, existing.number if existing else draft.number,
+                                self.repo, base, branch, issue, sha)
+        if existing and draft.body != body:
+            raise StageBlocked("draft update did not confirm the requested body; retry submit", "DraftMismatch")
         return draft
 
     def pipelines(self, number):

@@ -119,7 +119,7 @@ The bundle import remains a credential-free local operation in trusted staging.
 This reuses the existing transport and Git publisher; no token provisioning, custom
 Git proxy or new publisher is introduced. The extra token checks supply the missing
 server-enforced destination capability. Broad PAT/group tokens remain usable for
-permitted numeric REST reads and already-pushed draft reconciliation, but do not
+permitted numeric REST reads (MR metadata writes now require the same proof), but do not
 pass the branch-publication gate. Project tokens can read other Internal projects
 in some configurations; this is a repository-write boundary, not a universal read
 restriction. Stock Developer tokens cannot introspect project tokens, so the

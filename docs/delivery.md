@@ -256,6 +256,21 @@ draft reconciles against that same branch and issue marker before updating it.
 Maintainers control readiness and merging; a PR marked ready for review blocks
 further publication.
 
+Once a delivery has a recorded draft, later publication can only update that draft.
+Delivery compares the saved number before publishing and again inside the guard
+immediately before a push. The adapter then checks the branch for ambiguity, reads
+the numbered draft and updates that number. A missing, replaced, duplicate, ready,
+closed or moved draft is refused with `DraftMismatch` or `HeadMismatch`; the factory
+never creates or adopts another one. The update reply must confirm the same number,
+reviewed SHA and requested body. The provider offers no conditional metadata write,
+so a maintainer change between that last read and the write cannot be prevented.
+
+Refusals and lost replies keep the publication intent, recorded draft and repair
+history. After correcting the draft, `submit` repeats the update on it without another
+push of the same SHA, role run or repair charge. If the final database save fails, the
+stored record decides what happened: an unsaved settlement stays resumable, and a
+saved one stays settled. See [recovery](troubleshooting.md#recorded-draft-refusals).
+
 Publisher-token variables from **all configured projects**, standard GitHub token
 variables, and aliases containing those token values are removed from agent and
 check environments. The SDK's ambient environment is scrubbed for each complete
@@ -325,7 +340,8 @@ and user IDs against `GET /projects/<bound-id>/access_tokens/<token-id>`. Both
 records must be active, unrevoked, unexpired and contain `api` + `write_repository`;
 the project record must have Maintainer or Owner access. Missing metadata, denied
 introspection or any mismatch blocks before checkout/agent work. This is checked
-again before every push, using the same captured secret for introspection and Git;
+again before every push and every MR creation or description update, including an
+unchanged SHA that needs no push, using the same captured secret for introspection and Git;
 a changed environment does not silently replace credentials in a running process.
 
 The numeric project API refreshes the current HTTPS clone URL before a trusted
@@ -333,9 +349,9 @@ bundle push. This does not make the URL immutable: GitLab's project-token write
 authority prevents a reused URL from granting a push to another project. Such a
 push fails rather than retrying with a broader token. Project tokens may still
 read other Internal projects; the guarantee is scoped repository **writes**.
-Personal/group tokens can still perform permitted numeric-bound REST recovery of
-an already-pushed draft, but cannot authorize a new Git push. GitHub behavior is
-unchanged. Live path-reassignment acceptance remains required before deploying
+Personal/group tokens can still perform permitted numeric-bound REST reads, but
+cannot authorize a Git push or any MR write, including recovery of an already-pushed
+draft. GitHub token behavior is unchanged. Live path-reassignment acceptance remains required before deploying
 this publication path; see [the sandbox procedure](smoke-procedure.md#6-gitlab-sandbox-with-internal-model-roles).
 
 Every delivery records its normalized instance API root and numeric project ID.

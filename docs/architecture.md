@@ -132,6 +132,8 @@ independent review and current clean HEAD. The publisher uses a trusted temporar
 Git repository and scoped credentials rather than agent-controlled Git settings.
 It reconciles a reserved branch, exact remote SHA and owned draft marker after an
 interrupted push/create. It never force-adopts an unexpected remote head or ready PR.
+After first publication, every push and metadata write is bound to the recorded draft
+number, and settlement is saved before the active intent is dropped from working state.
 GitLab additionally binds instance and numeric project identity, verified checkout
 receipts and project-token write authority.
 

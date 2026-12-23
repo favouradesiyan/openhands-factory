@@ -60,6 +60,12 @@ def gitlab():
     return adapter
 
 
+@pytest.fixture
+def authorized(gitlab, monkeypatch):
+    """Explicit token boundary; test_gitlab_project_token.py and test_exact_draft.py cover the real check."""
+    monkeypatch.setattr(gitlab, "require_safe_publication", lambda: None)
+
+
 class Response(io.BytesIO):
     def __enter__(self):
         return self
@@ -237,7 +243,7 @@ def test_tracker_marker_reconciliation_and_unlabeled_creation(gitlab, monkeypatc
 
 
 @pytest.mark.parametrize("existing", [False, True])
-def test_publish_creates_or_updates_one_linked_draft(gitlab, monkeypatch, existing):
+def test_publish_creates_or_updates_one_linked_draft(gitlab, authorized, monkeypatch, existing):
     gitlab._project_data = PROJECT
     monkeypatch.setattr(gitlab, "find_draft", lambda branch: gitlab._draft(draft_json()) if existing else None)
     def api(path, method, data):
@@ -253,7 +259,7 @@ def test_publish_creates_or_updates_one_linked_draft(gitlab, monkeypatch, existi
 
 @pytest.mark.parametrize("ready_sha,error", [("reviewed", None), ("other", "HeadMismatch"),
                                            (None, "MRNotReady")])
-def test_publish_rereads_null_creation_sha_with_bounded_retries(gitlab, monkeypatch, ready_sha, error):
+def test_publish_rereads_null_creation_sha_with_bounded_retries(gitlab, authorized, monkeypatch, ready_sha, error):
     gitlab._project_data = PROJECT
     monkeypatch.setattr(gitlab, "find_draft", lambda branch: None)
     waits, calls = [], []
@@ -287,7 +293,7 @@ def test_find_draft_rereads_unprepared_mr_for_restart_reconciliation(gitlab, mon
     assert reads == [gitlab._path("merge_requests/7")] * 2
 
 
-def test_prepared_mr_still_requires_draft_ownership(gitlab, monkeypatch):
+def test_prepared_mr_still_requires_draft_ownership(gitlab, authorized, monkeypatch):
     gitlab._project_data = PROJECT
     monkeypatch.setattr(gitlab, "find_draft", lambda branch: None)
     monkeypatch.setattr("oh_factory.gitlab.time.sleep", lambda seconds: None)
@@ -306,7 +312,7 @@ def test_gitlab_merged_state_satisfies_shared_dependency_gate(gitlab):
 
 
 @pytest.mark.parametrize("length", [247, 248, 249, 255])
-def test_publish_reserves_draft_prefix_within_title_limit(gitlab, monkeypatch, length):
+def test_publish_reserves_draft_prefix_within_title_limit(gitlab, authorized, monkeypatch, length):
     gitlab._project_data = PROJECT
     monkeypatch.setattr(gitlab, "find_draft", lambda branch: None)
     title = "é" * length
@@ -324,7 +330,7 @@ def test_publish_reserves_draft_prefix_within_title_limit(gitlab, monkeypatch, l
 @pytest.mark.parametrize("extra", [{"draft": False}, {"state": "merged"}, {"sha": "stale"},
                                    {"source_project_id": 99}, {"target_project_id": 99},
                                    {"description": "foreign"}, {"target_branch": "other"}])
-def test_publication_refuses_mismatched_existing_mr(gitlab, monkeypatch, extra):
+def test_publication_refuses_mismatched_existing_mr(gitlab, authorized, monkeypatch, extra):
     gitlab._project_data = PROJECT
     monkeypatch.setattr(gitlab, "find_draft", lambda branch: gitlab._draft(draft_json(**extra)))
     monkeypatch.setattr(gitlab, "_api", lambda *a, **kw: pytest.fail("must not write"))
@@ -707,6 +713,9 @@ def unprepared_delivery(delivery, monkeypatch):
     def api(path, method="GET", data=None, **kwargs):
         if path.endswith("/issues/3"):
             return issue_json(labels=state["labels"])
+        if path.endswith(("/personal_access_tokens/self", "/access_tokens/91")):
+            return {"id": 91, "user_id": 72, "active": True, "revoked": False, "expires_at": None,
+                    "scopes": ["api", "write_repository"], "access_level": 40}
         if kwargs.get("pages"):
             return [{"iid": 7}] if state["record"] else []
         if method in ("POST", "PUT"):

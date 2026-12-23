@@ -859,8 +859,9 @@ def test_feature_worker_reconciles_unprepared_publication_on_next_tick(feature, 
                         lambda max_workers, mp_context: ThreadPoolExecutor(max_workers=max_workers))
     original_publish = scm.publish
     first = [True]
-    def publish(issue, base, branch, sha, body):
-        draft = original_publish(issue, base, branch, sha, body)
+    def publish(*args, **kwargs):
+        draft = original_publish(*args, **kwargs)
+        branch = args[2]
         scm.drafts[branch] = draft
         if first[0]:
             first[0] = False

@@ -200,7 +200,9 @@ so a redirect cannot change the method or replay a write at another endpoint.
 Authentication failures remain `SCMAuthRequired`; rate limits, transport failures
 and invalid responses remain sanitized `SCMFailed` blocks. There is no automatic
 write retry: the next publication attempt first reconciles the branch's existing
-draft and validates its ownership and reviewed SHA.
+draft and validates its ownership and reviewed SHA. After a draft is recorded, both
+providers update only its saved number, following a final read of that numbered draft;
+see [the publication contract](delivery.md#github-issue-to-draft).
 
 Issue creation uses the same helper with a local optional expected-status check.
 Only HTTP 201 with a matching issue identity and frozen request is accepted.
