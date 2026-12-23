@@ -127,7 +127,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `InitialRepairConflict` | Saved policy, input or repair claim disagrees with current state. Preserve evidence and reconcile the exact conflicting receipt. |
 | `PromptRedactionLimit` | A role or feedback-verifier prompt exceeded the redaction bound and was not sent. Saved checks and evidence stay unchanged. `tick` does not resume it; repeating `submit` blocks again. Use the replacement recovery below. |
 | `InitialRepairHistoryTooLarge` | Complete initial-repair history or any prompt on that path (including check output, preserved recovery findings and continuation instructions) exceeds the redaction/prompt bound. Preserve evidence and use the replacement recovery below. |
-| `InitialRepairNoProgress` | An implementation repair left the commit that failed checks unchanged. Stop intake and inspect the failing check or implementation. Resubmitting may report `WorkspaceDrainRequired` while the saved dispatch remains; complete explicit worker-drain and checkout/ownership reconciliation before retrying. Preserve all receipts and the remaining budget; do not rerun flaky checks until they pass. Diff-review rejections separately permit explicit evidence-backed reversal of identical content. |
+| `InitialRepairNoProgress` | An implementation repair left the commit that failed checks unchanged. Stop intake and inspect the failing check or implementation. Resubmitting the unchanged checkout reports the same code without running an agent or the checks again. Do not edit the checkout to get past this stop. Deliveries stopped by an older version can report `WorkspaceDrainRequired` instead, with nothing to reconcile; preserve their checkout and history. Preserve all receipts and the remaining budget; do not rerun flaky checks until they pass. Diff-review rejections separately permit explicit evidence-backed reversal of identical content. |
 | `WorkspaceDrainRequired` | A prior writer, check or local Git command may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
@@ -137,7 +137,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
 | `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
-| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
+| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. If that `submit` reports `WorkspaceDrainRequired` with a `post-author` item, a signal killed Git and its helpers may still be running: follow the [Git steps](#local-git-timeouts). Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
 | `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). A timed-out new clone or prepared checkout needs no drain: retry `submit`, which clones into a new directory. Leave the abandoned `*-checkout-*` directory alone until its helpers exit. Only writes inside that directory are isolated; if a helper can write to sibling, absolute or shared paths, stop it before retrying. If the replacement is refused, `status` shows the new code: fix that cause, then run `submit`; `tick` does not resume an ordinary delivery. `tick` may keep retrying an Autofix delivery that still qualifies for a source refresh, and each new clone uses more disk space, so stop intake while you fix it. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
 | `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
@@ -208,7 +208,7 @@ result as a code defect or automatically restart all jobs.
 | `DiscoveryBudget` | Candidate, verification, interval or outstanding budget reached. Inspect the relevant scan ledger; finish outstanding work or wait rather than resetting counters. |
 | `DiscoveryDeadline` | Discovery or repaired-commit replay exceeded its overall deadline. Inspect partial evidence and narrow the scan/runtime workload. For repaired replay, retry the same issue/SHA after restoring the disposable runtime; this interruption does not consume a repair round. |
 | `IsolationUnavailable` | Docker/Agent Server or expected isolation contract is unavailable. Restore compatible disposable runtime; do not replay untrusted reproducers on the host. |
-| `PathNotAllowed` | Finding/change escapes approved relative paths. Correct the candidate or deliberately review policy scope. |
+| `PathNotAllowed` | Finding/change escapes approved relative paths. Correct the candidate or deliberately review policy scope. If it stopped finished author work, preserve and remove the out-of-scope change, then run `submit`; the author is not replayed. |
 | `InvalidFinding` | Hunter output or source-bound reproducer is invalid. Inspect its contract and evidence; no promotion until valid. |
 | `InvalidVerification` | Verifier/replay output failed validation. Inspect the recorded verifier result and runtime error. |
 | `NotReproduced` | Independent replay disagreed with claimed behavior. Keep the finding rejected; correct/reproduce it before promotion. |
@@ -302,7 +302,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
-These steps also cover a coordinator that died during post-author Git.
+These steps also cover a coordinator that died during post-author Git, and post-author Git that was
+itself killed by a signal.
 
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
    smudge filters, diff drivers and fsmonitor hooks. Killing Git does not stop them.
@@ -318,6 +319,10 @@ staging, committing or diffing the author's work, or could not save that this Gi
 itself may still be running, not only its helpers. If the coordinator was killed, `submit` does nothing
 until its lease expires. The first error shown can be the original one, such as `OSError`; the next
 `submit` reports `WorkspaceDrainRequired`. A commit that already finished is kept and reused.
+
+An enrolled delivery can still report `WorkspaceDrainRequired` after its author finished, with no item
+to reconcile. Its coordinator died before the marker was saved, or an older version stopped it. There
+is no manifest route: preserve its checkout and history, and do not edit the database to release it.
 
 If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
 those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.

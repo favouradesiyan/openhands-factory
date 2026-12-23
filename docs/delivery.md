@@ -490,7 +490,13 @@ network push keeps its existing publication-intent recovery. See the
 
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before
-that Git starts. Its manifest item has the operation `post-author`.
+that Git starts. Its manifest item has the operation `post-author`. Git killed by a signal keeps the
+marker too, although the delivery first reports `GitFailed`.
+
+If that Git instead returns an ordinary refusal, such as `GitFailed` from a stale `index.lock` or
+`PathNotAllowed`, no drain is needed. Fix the reported cause and run `submit`: it resumes the finished
+work without replaying the author or changing repair budgets. Do not make unrelated edits in the
+checkout first, because they would enter the author's commit.
 
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
