@@ -32,10 +32,11 @@ interruption lost both.
 New code is one typed exception (`GitTimeout`), one attribute on the existing `GitFailed` error that
 records whether a signal killed Git, one marker in the saved delivery, one context
 manager that records timeouts escaping the normal failure path, one that saves the marker before
-post-author or stage-baseline Git, a small wrapper that saves an enrolled stage's retry proof with the
-baseline marker, and one field in the existing `checkout_install` receipt. Only the coordinator knows
-which directory it was about to install, or that it is about to run Git. There is no process manager,
-dependency, database schema, manifest format or configuration change.
+post-author, stage-baseline or receipt-backed checkout Git, a wrapper that saves an enrolled
+stage's retry proof with the baseline marker, and one field in the existing `checkout_install`
+receipt. The canonical checkout checks reuse that marker and the existing auth recovery flag.
+Only the coordinator knows which directory it was about to install or when it will run Git.
+There is no process manager, dependency, database schema, manifest format or configuration change.
 
 ## Behavior
 
@@ -98,12 +99,56 @@ dependency, database schema, manifest format or configuration change.
   `tick` may keep retrying it. Refusals that start from an unmarked receipt are still raised, not saved.
 - A timeout in the old checkout or the installed replacement still saves `git_timeout` and needs a drain.
 
+## Canonical checkout verification
+
+The `checkout-install` operation marks three checks at the saved delivery path, only with a
+durable `checkout_install` receipt and a real directory there. No marker spans a rename.
+
+1. After restoring the original, verify it under the old `unverified` receipt. Clear the
+   marker before cloning again.
+2. After verifying the staged checkout and clearing `unverified`, verify the original under
+   a marker. Clear it before moving the original aside and installing the replacement.
+3. Verify the installed checkout under a fresh marker, including on first delivery. Clear it
+   before saving `base_sha` and dropping the receipt.
+
+An interruption of the marked check itself is gated. A helper left by an earlier unmarked check is not detected.
+A signal can raise `GitFailed` on resume without saving that error. The pending marker still
+gates the next submission. A timeout replaces the marker with the exact command and a new run ID.
+
+Before the gate can replace `SCMAuthRequired` on an unpublished delivery, submission sets
+`auth_recovery`. A blocking gate saves it. A resumed installation saves it after validating
+identity, requirements and path, before installation starts. A first installation carries it in
+the receipt save. Direct reconciliation preserves the same evidence in the transaction that
+clears the error, even when a timeout reloaded the durable record. A matching remote without
+publication intent still fails with `HeadMismatch`. Publication clears the flag. Older records
+that already lost the error cannot be repaired this way.
+
+Intake runs first. An outdated finding can fail with `StaleVerification` before the gate.
+With an open Git item the gate reads no checkout and computes no fingerprint. Planning and
+applying reconciliation both require the saved path and branch and matching fingerprints.
+On the next `submit`, the gate compares once and archives a matching receipt in `recoveries`.
+A mismatch retains the attestation until the content is restored. Installation checks the path,
+branch, HEAD and cleanliness again. The fingerprint excludes ignored files and the staged
+directory. Restore moved, symlinked or switched checkouts before retrying. Submodules or nested
+directories that cannot be fingerprinted leave no supported recovery route.
+
+Run `submit` even if intake is scheduled. After reconciliation `tick` skips ordinary blocked
+deliveries without a recorded interruption. With a saved installation receipt, discovery can
+refresh an Autofix finding after `main` advances. Zero-budget delivery installs the old receipt
+and restarts on the new base. Enrolled delivery installs the old receipt but has no supported
+route to completion. Three submissions give `InitialRepairConflict`, `StaleVerification`, then
+`InitialRepairConflict` again. Without a receipt, reconciliation can leave a blocked delivery
+with no error code and no way to refresh. This is why verification before the first clone and
+restart preflight still have no advance marker.
+
 ## Limits
 
 - The drain is an operator attestation. Nothing here finds or stops a helper.
-- Only post-author and stage-baseline Git save a marker in advance. A coordinator crash, lost lease or
-  failed save during other Git in the delivery checkout can still leave no marker. This includes checks
-  on the installed checkout, later reads and bundling for a push. Manual jobs are never marked.
+- Only post-author Git, stage-baseline Git and the three checks above save advance markers.
+  Polling, retry inspection, later checkout reads, checks, publication gates and push bundling
+  can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
+- Gate and reconciliation fingerprinting have no advance marker. The gate records timeouts,
+  reconciliation does not.
 - If the coordinator dies after a failed between-attempts reset has blocked an enrolled stage, but
   before the delivery is saved, the stage stays blocked even after a successful drain, with nothing
   left to reconcile. An ordinary refusal there, whose marker was already cleared, ends the same way.
@@ -122,11 +167,14 @@ dependency, database schema, manifest format or configuration change.
   enter the author's commit. Checks and review still cover that exact commit.
 - A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
 - Only a signal that kills Git itself is detected. If a filter or helper dies and Git exits with an
-  ordinary error, its surviving children are not noticed. If a signal kills Git
-  while it verifies the original checkout, present or restored, or the installed replacement, the
-  result is an ordinary `GitFailed` with no `git_timeout`. A retry can then park the original checkout
-  or start agents in the installed one beside a surviving helper. `unverified` does not protect either
-  checkout. Other Git without an advance marker has the same gap.
+  ordinary error, its surviving children are not noticed.
+- Restart preflight runs outside failure recording. A signal or crash records nothing. An
+  immediate `submit` or `tick` can move the original beside a live helper.
+- Before the first clone, a crash leaves no evidence and a signal records only `GitFailed`.
+  A retry can clone and move the original beside a helper. A timeout gates, but the delivery
+  can become stranded if `main` advances after reconciliation.
+- Legacy adoption can start agents beside a helper after a signal or crash. Timeouts during
+  adoption and restart preflight are recorded.
 - After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
@@ -150,7 +198,9 @@ dependency, database schema, manifest format or configuration change.
 
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) stays open and unattended
 publication stays blocked. Worker shutdown proof, Docker teardown and live handoff acceptance are
-outside this change.
+outside this change. These host Git checks preserve delivery identity, artifacts and publication
+ownership evidence. They require an operator to confirm shutdown and cover only part of the work
+that unsupported local executors can leave running.
 
 ## Test scope
 
@@ -168,4 +218,7 @@ zero-budget and enrolled deliveries, and a finished author without a marker is s
 smudge filter alive, for zero-budget and enrolled deliveries. Injected interrupts, timeouts, save
 failures and lease losses cover both baseline windows, retry and cooldown records, the retry proof, the
 feedback verifier, a manual job and the documented blocked-stage limit.
+`tests/test_checkout_install_drain.py` kills the coordinator and Git during each marked
+verification, leaving a real filter alive. Credential-free controls cover auth evidence,
+refresh, rename ordering, GitLab source receipts and failure handling.
 None of these files exercises a live provider, tracker or Docker runtime.

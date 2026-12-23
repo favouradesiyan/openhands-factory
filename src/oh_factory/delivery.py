@@ -807,6 +807,9 @@ class Delivery:
                 # Admission errors deliberately escape before failure recording can overwrite old evidence.
                 if requirements_retry is not None:
                     data = self._retry_requirements(number, issue, requirements_retry, lease)
+                if data and data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
+                    # The gate, a timeout or reconciliation can replace this code; publication still needs it.
+                    data["auth_recovery"] = True
                 if data and self._recovery_gate(job_id, data, lease):
                     return {"job_id": job_id, **data}
                 identity = {"repo": p.repo, "base": p.base_branch,
@@ -845,6 +848,9 @@ class Delivery:
                     self._check_requirements(issue, data)
                     if Path(data["workspace"]) != root / key:
                         raise StageBlocked("saved workspace path changed", "SourceMismatch")
+                    if data.get("auth_recovery"):
+                        # Durable before installation can open a marker.
+                        self.store.save_delivery(job_id, data, owner=owner)
                     # Read this first: a replacement clone's receipt drops the marker.
                     abandoned = data["checkout_install"].get("unverified")
                     try:
@@ -918,8 +924,6 @@ class Delivery:
                             data["recoveries"] = recoveries
                     if recovering:
                         data["auth_recovery"] = True
-                if data.get("error_code") == "SCMAuthRequired" and not data.get("draft_url"):
-                    data["auth_recovery"] = True
                 self.store.begin_run(job_id, self.name, "issue", issue.url, lease=lease)
                 if restart:
                     self.store.save_delivery(job_id, data, restart_owner=owner, owner=lease.owner)
@@ -1084,7 +1088,7 @@ class Delivery:
             install = None
         if not install:
             if old_sha:
-                self._check_restart_checkout(workspace, branch, old_sha)
+                self._check_canonical_checkout(workspace, data, old_sha, lease)
             elif workspace.exists() or workspace.is_symlink():
                 raise StageBlocked("move the existing checkout aside before retrying", "CheckoutRecoveryRequired")
             staged = workspace.with_name(f"{workspace.name}-checkout-{uuid.uuid4().hex}")
@@ -1123,7 +1127,7 @@ class Delivery:
             if workspace.exists() or workspace.is_symlink():
                 if not old_sha or backup.exists() or backup.is_symlink():
                     raise StageBlocked("move the unexpected checkout aside before retrying", "CheckoutRecoveryRequired")
-                self._check_restart_checkout(workspace, branch, old_sha)
+                self._check_canonical_checkout(workspace, data, old_sha, lease)
                 lease.check()
                 # Keep the entire old checkout, including local refs, ignored files and empty directories.
                 workspace.rename(backup)
@@ -1131,7 +1135,7 @@ class Delivery:
             staged.rename(workspace)
         if not workspace.exists():
             raise StageBlocked("restore the prepared checkout or its installed directory", "CheckoutRecoveryRequired")
-        self._check_restart_checkout(workspace, branch, sha)
+        self._check_canonical_checkout(workspace, data, sha, lease)
         if backup.exists():
             data.setdefault("previous_checkouts", []).append(str(backup))
         data["base_sha"] = sha
@@ -1891,6 +1895,13 @@ class Delivery:
             if self._head(workspace) != sha:
                 raise StageBlocked("owned workspace head changed", "HeadMismatch")
             self._clean(workspace)
+
+    def _check_canonical_checkout(self, workspace, data, sha, lease):
+        # Without a receipt, a drained delivery could not be refreshed after its base advances.
+        if not data.get("checkout_install") or workspace.is_symlink() or not workspace.is_dir():
+            return self._check_restart_checkout(workspace, data["branch"], sha)
+        with self._marked_git(data, lease, "checkout-install"):
+            self._check_restart_checkout(workspace, data["branch"], sha)
 
     def _clean(self, workspace):
         if self._git(workspace, "status", "--porcelain", "--untracked-files=all"):
