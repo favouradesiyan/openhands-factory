@@ -8,24 +8,39 @@ ordinary error and no drain marker, so a zero-budget or published-repair deliver
 another agent, and push, beside a helper that was still writing. Enrolled deliveries had the
 same gap after a commit intent was saved. Before that, they stopped with no way to reconcile.
 
+A coordinator killed while Git runs is worse: it never sees a timeout, and Git itself can survive as
+well as its helpers. The checkout lock is released and the lease expires, so a successor could
+commit, check, review and push beside the old Git. The second part of this change closes that gap for
+the factory's own Git between the author's return and the start of checks.
+
 ## Reuse survey
 
 | Surveyed | Decision |
 | --- | --- |
 | Extensions stations and watchdog (see the [writer handoff survey](writer-handoff-plan.md)) | They do not own this coordinator's host Git processes |
 | SDK/Agent Server archive ([probe](sdk-169-archive-lifecycle.md)) | No shutdown proof for host Git children |
+| SDK 1.73.1 at `4193e0421bc7cc2de24375888e46ff2985fbf751` (source survey by the root maintainer session for #26, not a probe run) | Host Git is still outside the archive boundary, so an upgrade would not replace the marker |
 | Factory lease, checkout lock, fingerprint, `commit_intent`, repair ledgers | Reused unchanged |
 | Factory interrupted items, recovery gate, `reconcile-interrupted`, receipts | Extended with one item kind |
 
 New code is one typed exception (`GitTimeout`), one marker in the saved delivery, one context
-manager that records timeouts escaping the normal failure path, and one field in the existing
-`checkout_install` receipt. Only the coordinator knows which directory it was about to install. There is no process manager,
-dependency, database schema or configuration change.
+manager that records timeouts escaping the normal failure path, one that saves the marker before
+post-author Git, and one field in the existing `checkout_install` receipt. Only the coordinator knows
+which directory it was about to install, or that it is about to run Git. There is no process manager,
+dependency, database schema, manifest format or configuration change.
 
 ## Behavior
 
 - A timeout in the delivery checkout saves `git_timeout` with a run ID, the Git subcommand and the
   time. Arguments and output are not saved. `submit` and `tick` then stop for a drain.
+- Post-author Git covers the diff policy, staging, commit and diff steps between the author's return
+  and the start of checks. Before any of it runs, the factory saves `git_timeout` with a new run ID,
+  the operation `post-author` and `pending: true`. If that save fails, no Git runs.
+- The pending marker is cleared once Git has returned: on success, on an ordinary Git or factory
+  refusal, and on output that is not valid UTF-8. It stays after a coordinator crash, Ctrl-C, a lost
+  lease, a failed clearing save or any other unexpected error. Recovery is the same as for a timeout.
+- A timeout inside that step replaces its own pending marker with the exact subcommand, so there is
+  one item to reconcile. A later timeout keeps an earlier crashed marker under `superseded`.
 - If an interrupted stage or check already gates the delivery, no Git item is added.
 - Another Git timeout replaces the run ID, which voids earlier manifests. The old marker is kept
   under `superseded`.
@@ -55,7 +70,16 @@ dependency, database schema or configuration change.
 ## Limits
 
 - The drain is an operator attestation. Nothing here finds or stops a helper.
-- A coordinator crash, lost lease or failed save during Git in the delivery checkout can leave no marker.
+- Only post-author Git saves its marker in advance. A coordinator crash, lost lease or failed save
+  during other Git in the delivery checkout can still leave no marker. This includes the baseline
+  reset and clean, checks on the installed checkout, later reads and bundling for a push.
+- An enrolled delivery whose coordinator dies after the author's completion is saved, but before the
+  pending marker is, stays blocked with no item to reconcile. No post-author Git has run at that point.
+- A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
+- Git killed by a signal returns an ordinary failure, `GitFailed`, which clears the marker although
+  its helpers may survive.
+- After an unexpected error in post-author Git, the saved code is that error's own. The next `submit`
+  reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
   `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
   marker already gates the delivery; it starts no successor agent or push.
@@ -83,5 +107,8 @@ outside this change.
 ## Test scope
 
 `tests/test_git_drain.py` uses real Git and SQLite, fake agents and no credentials. A real clean
-filter outlives its timed-out Git parent; injected timeouts cover the remaining state edges. It
-does not exercise a live provider, tracker or Docker runtime.
+filter outlives its timed-out Git parent; injected timeouts cover the remaining state edges.
+`tests/test_post_author_drain.py` kills a real forked coordinator with SIGKILL while its Git and
+filter keep running, for zero-budget, published-repair and enrolled deliveries. Injected save, lease
+and interrupt failures cover the marker's other transitions. Neither file exercises a live provider,
+tracker or Docker runtime.

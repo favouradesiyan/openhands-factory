@@ -488,6 +488,10 @@ matches, delivery resumes without replaying the author or changing repair budget
 network push keeps its existing publication-intent recovery. See the
 [Git timeout plan](git-drain-plan.md) for the boundary and limits.
 
+The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
+or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before
+that Git starts. Its manifest item has the operation `post-author`.
+
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

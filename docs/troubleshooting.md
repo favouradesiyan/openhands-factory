@@ -128,7 +128,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `PromptRedactionLimit` | A role or feedback-verifier prompt exceeded the redaction bound and was not sent. Saved checks and evidence stay unchanged. `tick` does not resume it; repeating `submit` blocks again. Use the replacement recovery below. |
 | `InitialRepairHistoryTooLarge` | Complete initial-repair history or any prompt on that path (including check output, preserved recovery findings and continuation instructions) exceeds the redaction/prompt bound. Preserve evidence and use the replacement recovery below. |
 | `InitialRepairNoProgress` | An implementation repair left the commit that failed checks unchanged. Stop intake and inspect the failing check or implementation. Resubmitting may report `WorkspaceDrainRequired` while the saved dispatch remains; complete explicit worker-drain and checkout/ownership reconciliation before retrying. Preserve all receipts and the remaining budget; do not rerun flaky checks until they pass. Diff-review rejections separately permit explicit evidence-backed reversal of identical content. |
-| `WorkspaceDrainRequired` | A prior writer/check may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
+| `WorkspaceDrainRequired` | A prior writer, check or local Git command may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
 | `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
@@ -302,6 +302,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
+These steps also cover a coordinator that died during post-author Git.
+
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
    smudge filters, diff drivers and fsmonitor hooks. Killing Git does not stop them.
 2. Preserve any late output outside the checkout. Remove a stale `.git/index.lock` only after all
@@ -310,6 +312,12 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 4. Generate a `reconcile-interrupted --plan`, attest the drain and apply it. Leave the item's `git`,
    `run_id` and `operation` unchanged; it takes no findings field.
 5. Run `submit`. Do not rely on `tick` to resume it. Do not edit the checkout after planning.
+
+Follow the same steps when the item's operation is `post-author`: the coordinator stopped while it was
+staging, committing or diffing the author's work, or could not save that this Git had finished. Git
+itself may still be running, not only its helpers. If the coordinator was killed, `submit` does nothing
+until its lease expires. The first error shown can be the original one, such as `OSError`; the next
+`submit` reports `WorkspaceDrainRequired`. A commit that already finished is kept and reused.
 
 If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
 those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.

@@ -1,0 +1,280 @@
+"""A coordinator that dies during post-author Git leaves a drain marker, because Git can outlive it (#26)."""
+import os
+import signal
+import subprocess
+import time
+import traceback
+from pathlib import Path
+
+import pytest
+
+from conftest import reconcile_delivery
+from oh_factory import delivery as delivery_module
+from oh_factory.coordinator import Coordinator
+from oh_factory.delivery import Delivery
+from oh_factory.errors import ConfigError, StageBlocked
+from oh_factory.lease import Lease
+from oh_factory.scm import GitTimeout, git
+from oh_factory.state import StateStore
+from test_delivery import delivery, new_head, submit  # noqa: F401
+from test_feedback import restart
+from test_git_drain import DRAIN, JOB, expire, helper, interrupt_commit, prepare  # noqa: F401
+from test_lease_ownership import snapshot
+from test_lease_recovery import attest
+
+MODES = pytest.mark.parametrize("mode", ["zero-budget", "enrolled"])
+
+
+def interrupt():
+    raise KeyboardInterrupt
+
+
+def pending(data):
+    return bool((data.get("git_timeout") or {}).get("pending"))
+
+
+def author_commits(result, parent=None):
+    return int(git(Path(result["workspace"]), "rev-list", "--count", f"{parent or result['base_sha']}..HEAD"))
+
+
+def kill_coordinator(delivery, helper):
+    """SIGKILL a forked coordinator, and only it, while its Git waits for the filter.
+
+    The child's fakes are copies, so callers count agent calls and pushes only in the parent.
+    """
+    cfg, store, scm, agents, _ = delivery
+    store.close()  # SQLite connections must not cross a fork.
+    child = os.fork()
+    if child == 0:
+        try:
+            result = Coordinator(cfg, StateStore(cfg.state_db), agents.factory,
+                                 skip_preflight=True).submit("demo", 3, scm)
+            os.write(2, f"fixture coordinator returned early: {result}\n".encode())
+        except BaseException:
+            os.write(2, traceback.format_exc().encode())
+        finally:
+            os._exit(1)  # Never run pytest or fixture cleanup in the child.
+    deadline = time.monotonic() + 30
+    while not helper.alive() and time.monotonic() < deadline:
+        exited, status = os.waitpid(child, os.WNOHANG)
+        if exited:
+            pytest.fail(f"fixture coordinator exited before Git ran the filter: {status}")
+        time.sleep(.01)
+    os.kill(child, signal.SIGKILL)
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    assert helper.alive() and helper.git_alive()
+    return restart(delivery)
+
+
+@pytest.mark.parametrize("mode", ["zero-budget", "published", "enrolled"])
+def test_killed_coordinator_leaves_a_drain_for_post_author_git(delivery, helper, tmp_path, mode):
+    """Git runs the filter from ``status``, or from ``add`` when enrolled."""
+    prepare(delivery, mode)
+    delivery[3].hooks["implementer"] = helper.configure
+    old_head = (delivery[1].delivery(JOB) or {}).get("reviewed_sha")
+    calls, pushes = list(delivery[3].calls), delivery[2].pushes
+    delivery = kill_coordinator(delivery, helper)
+    _, store, scm, agents, coordinator = delivery
+
+    saved = store.delivery(JOB)
+    marker = saved["git_timeout"]
+    assert marker["pending"] and marker["operation"] == "post-author"
+    assert "commit_intent" not in saved.get("initial_repair", {})
+    assert submit(delivery) is None  # The dead coordinator's lease has not expired.
+    with store.db:
+        store.db.execute("UPDATE leases SET expires=0")
+    assert coordinator.tick("demo", scm)["error_code"] == DRAIN
+    result = submit(delivery)
+    assert result["error_code"] == DRAIN and helper.alive() and helper.git_alive()
+    assert agents.calls == calls and scm.pushes == pushes
+    assert not any("resume_attempts" in entry for entry in result.get("repairs", []))
+    workspace = Path(saved["workspace"])
+    assert git(workspace, "rev-parse", "HEAD") == (old_head or saved["base_sha"])
+
+    helper.release()
+    assert not helper.alive() and not helper.git_alive()
+    (workspace / "late.txt").rename(tmp_path / "preserved-late.txt")
+    (workspace / ".git" / "index.lock").unlink(missing_ok=True)
+    factory = Delivery(coordinator, "demo", scm)
+    manifest = factory.reconcile_interrupted(JOB)
+    assert manifest["items"] == [{"git": True, "run_id": marker["run_id"], "operation": "post-author"}]
+    with pytest.raises(ConfigError, match="explicit evidence"):
+        factory.reconcile_interrupted(JOB, manifest)
+    factory.reconcile_interrupted(JOB, attest(manifest))
+
+    result = submit(delivery)
+    assert result["status"] == ("published" if mode == "published" else "dry-run"), result
+    assert agents.calls == calls + ["diff_reviewer"]
+    assert scm.pushes == pushes + (mode == "published")
+    assert author_commits(result, old_head) == 1 and git(workspace, "show", "HEAD:README") == "Edit"
+    assert "git_timeout" not in result and result["recoveries"][-1]["git_timeout"] == marker
+    assert len(result.get("repairs", [])) == (mode == "published")
+    assert result.get("initial_repair", {}).get("receipts", []) == []
+    store.close()
+
+
+def test_failed_opening_save_runs_no_git(delivery, monkeypatch):
+    store, save, run = delivery[1], delivery[1].save_delivery, subprocess.run
+    refused, commands = [], []
+
+    def fail_open(job, data, **kwargs):
+        if pending(data) and not refused:
+            refused.append(True)
+            raise OSError("fixture disk is full")
+        return save(job, data, **kwargs)
+
+    def observe(command, *args, **kwargs):
+        if refused:
+            commands.append(command)
+        return run(command, *args, **kwargs)
+    monkeypatch.setattr(store, "save_delivery", fail_open)
+    monkeypatch.setattr(subprocess, "run", observe)
+    failed = submit(delivery)
+    assert failed["error_code"] == "OSError" and refused and commands == []
+    assert "git_timeout" not in failed and "git_timeout" not in store.delivery(JOB)
+    assert submit(delivery)["status"] == "dry-run"
+
+
+@pytest.mark.parametrize("git_failed", [False, True])
+def test_failed_clearing_save_keeps_the_marker(delivery, monkeypatch, git_failed):
+    store, save, seen = delivery[1], delivery[1].save_delivery, []
+
+    def fail_clear(job, data, **kwargs):
+        if pending(data):
+            seen.append("marked")
+        elif seen and "failed" not in seen:
+            seen.append("failed")
+            raise OSError("fixture disk is full")
+        return save(job, data, **kwargs)
+    monkeypatch.setattr(store, "save_delivery", fail_clear)
+    if git_failed:
+        delivery[3].hooks["implementer"] = lambda workspace: (workspace / ".git" / "index.lock").touch()
+    failed = submit(delivery)
+    assert failed["error_code"] == "OSError" and "failed" in seen
+    marker = store.delivery(JOB)["git_timeout"]
+    assert marker["pending"] and author_commits(failed) == (not git_failed)
+    calls = list(delivery[3].calls)
+    assert submit(delivery)["error_code"] == DRAIN and delivery[3].calls == calls
+    (Path(failed["workspace"]) / ".git" / "index.lock").unlink(missing_ok=True)
+    reconcile_delivery(delivery)
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and author_commits(result) == 1, result
+    assert result["recoveries"][-1]["git_timeout"] == marker
+
+
+@pytest.mark.parametrize("loss", ["successor", "heartbeat"])
+def test_lost_lease_never_clears_the_marker(delivery, monkeypatch, loss):
+    prepare(delivery, "enrolled")
+    store, save, leases, saved = delivery[1], delivery[1].save_delivery, [], []
+
+    class ObservedLease(Lease):
+        def __enter__(self):
+            leases.append(self)
+            return super().__enter__()
+
+    def lose(job, data, **kwargs):
+        if pending(data) and data["initial_repair"].get("commit_intent") and not saved:
+            if loss == "successor":
+                with store.db:
+                    store.db.execute("UPDATE leases SET expires=0")
+                assert store.claim(JOB, "successor", 3600)
+            else:
+                leases[-1].lost.set()  # The heartbeat failed, although the row still looks owned.
+            saved.append(snapshot(store))
+        return save(job, data, **kwargs)
+    monkeypatch.setattr(delivery_module, "Lease", ObservedLease)
+    monkeypatch.setattr(store, "save_delivery", lose)
+    with pytest.raises(StageBlocked) as lost:
+        submit(delivery)
+    assert lost.value.code == "LeaseLost" and saved
+    assert pending(store.delivery(JOB))
+    if loss == "successor":
+        assert snapshot(store) == saved[0]
+        store.release(JOB, "successor")
+    calls = list(delivery[3].calls)
+    assert submit(delivery)["error_code"] == DRAIN and delivery[3].calls == calls
+
+
+@MODES
+def test_interrupt_after_commit_resumes_the_same_commit(delivery, expire, mode):
+    prepare(delivery, mode)
+    delivery[3].hooks["implementer"] = lambda workspace: expire("commit", after=True, stop=interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        submit(delivery)
+    saved = delivery[1].delivery(JOB)
+    head = git(Path(saved["workspace"]), "rev-parse", "HEAD")
+    assert pending(saved) and author_commits(saved) == 1
+    calls = list(delivery[3].calls)
+    assert submit(delivery)["error_code"] == DRAIN and delivery[3].calls == calls
+    reconcile_delivery(delivery)
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and result["reviewed_sha"] == head, result
+    assert delivery[3].calls == calls + ["diff_reviewer"]
+
+
+def test_returned_git_failure_needs_no_drain(delivery):
+    delivery[3].hooks["implementer"] = lambda workspace: (workspace / ".git" / "index.lock").touch()
+    failed = submit(delivery)  # A real `git add` refuses the locked index.
+    assert failed["error_code"] == "GitFailed", failed
+    assert "git_timeout" not in delivery[1].delivery(JOB) and "interrupted_items" not in failed
+    (Path(failed["workspace"]) / ".git" / "index.lock").unlink()
+    calls = list(delivery[3].calls)
+    assert submit(delivery)["status"] == "dry-run"
+    assert delivery[3].calls == calls + ["diff_reviewer"]
+
+
+def test_factory_refusal_after_git_returned_clears_the_marker(delivery):
+    prepare(delivery, "enrolled")
+    delivery[3].hooks["implementer"] = new_head
+    failed = submit(delivery)
+    assert failed["error_code"] == "HeadMismatch", failed
+    assert "git_timeout" not in delivery[1].delivery(JOB) and "interrupted_items" not in failed
+
+
+@MODES
+def test_undecodable_diff_does_not_loop_through_drains(delivery, mode):
+    prepare(delivery, mode)
+    delivery[3].hooks["implementer"] = lambda workspace: (workspace / "latin.txt").write_bytes(b"caf\xe9\n")
+    for _ in range(2):
+        failed = submit(delivery)
+        assert failed["error_code"] == "UnicodeDecodeError", failed
+        assert "git_timeout" not in delivery[1].delivery(JOB) and "interrupted_items" not in failed
+    assert delivery[3].calls == ["planner", "plan_reviewer", "implementer"]
+
+
+@MODES
+def test_timeout_replaces_only_this_windows_marker(delivery, expire, mode):
+    prepare(delivery, mode)
+    failed = interrupt_commit(delivery, expire)
+    marker = failed["git_timeout"]
+    assert set(marker) == {"run_id", "operation", "at"} and marker["operation"] == "commit"
+    assert failed["interrupted_items"] == [{"git": True, "run_id": marker["run_id"], "operation": "commit"}]
+    assert delivery[1].delivery(JOB)["git_timeout"] == marker
+
+
+def test_later_timeout_supersedes_a_crashed_windows_marker(delivery, expire, monkeypatch):
+    delivery[3].hooks["implementer"] = lambda workspace: expire("commit", stop=interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        submit(delivery)
+    first = delivery[1].delivery(JOB)["git_timeout"]
+    assert first["pending"]
+    factory = Delivery(delivery[-1], "demo", delivery[2])
+    manifest = attest(factory.reconcile_interrupted(JOB))
+
+    def leased_poll(self, issue, data):
+        # Stands in for legacy Autofix polling, which reads the checkout under the lease.
+        if self.store.db.execute("SELECT 1 FROM leases").fetchone():
+            self._head(Path(data["workspace"]))
+        return False
+    monkeypatch.setattr(Delivery, "_legacy_poll", leased_poll)
+    expire("rev-parse")
+    with pytest.raises(GitTimeout):
+        submit(delivery)
+    second = delivery[1].delivery(JOB)["git_timeout"]
+    assert second["superseded"] == [first] and second["run_id"] != first["run_id"]
+    assert "pending" not in second
+    with pytest.raises(ConfigError, match="manifest changed"):
+        factory.reconcile_interrupted(JOB, manifest)
+    reconcile_delivery(delivery)
+    assert submit(delivery)["status"] == "dry-run"

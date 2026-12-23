@@ -962,6 +962,42 @@ class Delivery:
                 self.store.save_delivery(job_id, data, owner=lease.owner)
             raise
 
+    @contextmanager
+    def _post_author_git(self, data, lease):
+        """Save the drain marker before Git runs: a killed coordinator cannot save one afterwards."""
+        if data.get("git_timeout"):
+            raise StageBlocked("interrupted Git needs an explicit drain", "WorkspaceDrainRequired")
+        marker = {"run_id": uuid.uuid4().hex, "operation": "post-author", "at": time.time(), "pending": True}
+        data["git_timeout"] = marker
+        try:
+            self.store.save_delivery(lease.job_id, data, owner=lease.owner)
+        except BaseException:
+            del data["git_timeout"]  # No Git ran.
+            raise
+
+        def clear():
+            del data["git_timeout"]
+            try:
+                lease.check()
+                self.store.save_delivery(lease.job_id, data, owner=lease.owner)
+            except BaseException:
+                data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
+                raise
+
+        try:
+            yield
+        except GitTimeout as exc:
+            if exc.workspace == Path(data["workspace"]):
+                # Failure recording saves the exact subcommand; until then the saved marker still gates.
+                del data["git_timeout"]
+            raise
+        except (StageBlocked, UnicodeDecodeError) as exc:
+            # Git returned: its output is decoded only after it exits. A lost lease proves nothing.
+            if getattr(exc, "code", None) != "LeaseLost":
+                clear()
+            raise
+        clear()
+
     def _record_failure(self, job_id, data, lease, exc):
         # Failed reconciliation has no established state outcome to persist.
         if isinstance(exc, StateReconciliationError):
@@ -1384,27 +1420,28 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
-        if finding:
-            self._autofix().check_diff(finding, workspace, data["base_sha"])
-        if data.get("initial_repair") and not data.get("draft_url"):
-            self._initial_commit(job_id, data, lease, implementation)
-        else:
-            self._commit_work(workspace, job_id, repair=bool(repair))
-        sha = self._head(workspace)
-        self._clean(workspace)
-        if repair:
-            if sha == repair["from_sha"]:
-                raise StageBlocked("repair produced no replacement commit", "EmptyRepair")
-            self._git(workspace, "merge-base", "--is-ancestor", repair["from_sha"], sha)
-            if repair.get("sha", sha) != sha:
-                raise StageBlocked("repair HEAD differs from saved replacement", "HeadMismatch")
-            repair["sha"] = sha
-            data["ci"] = {"sha": sha, "status": "pending"}
-            self.store.save_delivery(job_id, data, owner=lease.owner)
-        self._git(workspace, "merge-base", "--is-ancestor", data["base_sha"], sha)
-        diff = self._git(workspace, "diff", data["base_sha"], sha, "--")
-        if not diff:
-            raise StageBlocked("implementation has no changes", "EmptyDiff")
+        with self._post_author_git(data, lease):
+            if finding:
+                self._autofix().check_diff(finding, workspace, data["base_sha"])
+            if data.get("initial_repair") and not data.get("draft_url"):
+                self._initial_commit(job_id, data, lease, implementation)
+            else:
+                self._commit_work(workspace, job_id, repair=bool(repair))
+            sha = self._head(workspace)
+            self._clean(workspace)
+            if repair:
+                if sha == repair["from_sha"]:
+                    raise StageBlocked("repair produced no replacement commit", "EmptyRepair")
+                self._git(workspace, "merge-base", "--is-ancestor", repair["from_sha"], sha)
+                if repair.get("sha", sha) != sha:
+                    raise StageBlocked("repair HEAD differs from saved replacement", "HeadMismatch")
+                repair["sha"] = sha
+                data["ci"] = {"sha": sha, "status": "pending"}
+                self.store.save_delivery(job_id, data, owner=lease.owner)
+            self._git(workspace, "merge-base", "--is-ancestor", data["base_sha"], sha)
+            diff = self._git(workspace, "diff", data["base_sha"], sha, "--")
+            if not diff:
+                raise StageBlocked("implementation has no changes", "EmptyDiff")
         self.store.run_phase(job_id, "checks", lease=lease)
         checks = data.get("checks")
         if checks and (checks["sha"] != sha or checks["commands"] != p.checks):
