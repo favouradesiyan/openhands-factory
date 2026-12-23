@@ -356,9 +356,10 @@ have committed even though Git never started. Drain any current item as above an
 attested fingerprint unchanged through resubmission.
 
 For an older advanced blocked dispatch, only the sole current pending `stage-baseline` item and
-matching retry evidence allow reconciliation to release it. If a retry's `not_before` is missing
-or is not a finite, nonnegative number, reconciliation archives the attested Git item and keeps
-the dispatch blocked. Draining a replacement `reset`,
+matching retry evidence allow reconciliation to release it. Every retry in the current repair and
+initial revision must have a finite, nonnegative `not_before`, even if a later attempt recorded
+a fallback. If that check fails, reconciliation archives the attested Git item and keeps the
+dispatch blocked. Draining a replacement `reset`,
 `clean` or `status` item can leave `WorkspaceDrainRequired` with no further item. Archived markers,
 markerless blocks, missing retry checkpoints and a missing finished-author marker have no such
 recovery route. Preserve the checkout and history and do not edit the database to release them.

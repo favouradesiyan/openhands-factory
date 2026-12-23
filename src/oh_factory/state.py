@@ -489,21 +489,28 @@ class StateStore:
                 return False
         recorded = False
         for entry in self.attempt_log(job_id, stage):
-            if entry["attempt"] != row.attempts or entry["outcome"] not in ("retry", "fallback"):
+            latest = entry["attempt"] == row.attempts
+            if entry["outcome"] not in ("retry", "fallback"):
                 continue
             if entry["outcome"] == "retry":
+                # Resubmission parses all retries before filtering by profile and epoch.
                 try:
                     retry = json.loads(entry["detail"])
                 except (TypeError, ValueError):
                     return False
                 if (not isinstance(retry, dict) or not isinstance(retry.get("profile"), str) or not retry["profile"]
-                        or timing(retry.get("not_before")) is None
                         or type(retry.get("repair", 0)) is not int
-                        or type(retry.get("initial_revision", 0)) is not int
-                        or retry.get("repair", 0) != len(data.get("repairs", []))
-                        or retry.get("initial_revision", 0) != len(policy["receipts"])):
+                        or type(retry.get("initial_revision", 0)) is not int):
                     return False
-            recorded = True
+                if (retry.get("repair", 0) != len(data.get("repairs", []))
+                        or retry.get("initial_revision", 0) != len(policy["receipts"])):
+                    if latest:
+                        return False
+                    continue
+                if timing(retry.get("not_before")) is None:
+                    return False
+            if latest:
+                recorded = True
         return recorded
 
     def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None,

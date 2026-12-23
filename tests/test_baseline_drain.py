@@ -383,6 +383,48 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         assert delivery[1].delivery(JOB)["initial_repair"]["dispatch"] == policy["dispatch"]
 
 
+@pytest.mark.parametrize("case", ["infinite", "malformed", "missing-profile", "other-revision", "valid"])
+def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch, case):
+    prepare_reset(delivery, "enrolled")
+    cfg, store, _, agents, _ = delivery
+    cfg.profiles["implementer"].num_retries = 1
+
+    def fail(workspace):
+        if agents.calls.count("implementer") == 2:
+            expire("reset")
+        raise no_contribution("transient")
+
+    agents.hooks["implementer"] = fail
+    crash_after_block(delivery, monkeypatch)
+    saved = store.delivery(JOB)
+    policy = saved["initial_repair"]
+    assert pending(saved, "stage-baseline")
+    assert policy["clean_retry"]["attempt"] == 2
+    assert [(a["attempt"], a["outcome"]) for a in store.attempt_log(JOB, "implementer")
+            if a["outcome"] in ("retry", "fallback")] == [(1, "retry"), (2, "fallback")]
+    policy["dispatch"] = {"stage": "implementer", "after_attempt": 0}
+    store.save_delivery(JOB, saved)
+    if case != "valid":
+        detail = {
+            "infinite": '{"profile": "implementer", "not_before": 1e999}',
+            "malformed": "{",
+            "missing-profile": '{"not_before": 0}',
+            "other-revision": '{"profile": "implementer", "initial_revision": 1, "not_before": 1e999}',
+        }[case]
+        with store.db:
+            store.db.execute("UPDATE attempts SET detail=? WHERE job_id=? AND stage='implementer'"
+                             " AND attempt=1 AND outcome='retry'", (detail, JOB))
+
+    delivery = restart(delivery)
+    drain(delivery)
+    recovered = delivery[1].delivery(JOB)
+    assert recovered["recovery"]["git_timeout"] == saved["git_timeout"]
+    if case in ("valid", "other-revision"):
+        assert "dispatch" not in recovered["initial_repair"]
+    else:
+        assert recovered["initial_repair"]["dispatch"] == policy["dispatch"]
+
+
 @MODES
 def test_crash_before_failure_recording_keeps_the_pending_marker(delivery, expire, monkeypatch, mode):
     prepare_reset(delivery,mode)
