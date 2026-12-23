@@ -498,6 +498,13 @@ If that Git instead returns an ordinary refusal, such as `GitFailed` from a stal
 work without replaying the author or changing repair budgets. Do not make unrelated edits in the
 checkout first, because they would enter the author's commit.
 
+With `partial_work = "reset"`, the Git that captures or restores the stage baseline is covered in the
+same way. Its manifest item has the operation `stage-baseline`; a feedback verifier's item belongs to
+the parent delivery. The failed attempt's retry or cooldown is saved before the reset, so recovery does
+not repeat a used retry or call a profile that is still cooling down. An interrupted reset can leave a
+partly restored tree. Before generating the manifest, preserve any late output outside the checkout,
+because a later reset can delete untracked files. An enrolled delivery also needs a clean tree at its
+owned HEAD.
 
 The GitHub JSON transport change has credential-free verification only; live GitHub
 acceptance is a later maintainer step.

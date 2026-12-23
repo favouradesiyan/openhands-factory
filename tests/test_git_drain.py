@@ -66,18 +66,18 @@ def running(pid):
 
 @pytest.fixture
 def helper(delivery, tmp_path, monkeypatch):
-    """The implementer configures a real clean filter that outlives its timed-out Git parent."""
+    """The implementer configures a real clean or smudge filter that outlives its Git parent."""
     state, script = tmp_path / "helper", tmp_path / "filter.py"
     state.mkdir()
     script.write_text(FILTER)
     pid_file, git_file, run = state / "pid", state / "git", subprocess.run
 
-    def configure(workspace, content="Edit\n"):
+    def configure(workspace, content="Edit\n", kind="clean"):
         (workspace / "README").write_text(content)  # Same size as Base, so status must run the filter.
         os.utime(workspace / "README", (1, 1))
         # Closing stderr releases the pipe subprocess.run reads; stdout is Git's private pipe.
         command = shlex.join([sys.executable, "-I", "-S", str(script), str(state)])
-        git(workspace, "config", "filter.slow.clean", f"exec {command} 2>/dev/null")
+        git(workspace, "config", f"filter.slow.{kind}", f"exec {command} 2>/dev/null")
         attributes = workspace / ".git" / "info" / "attributes"
         attributes.parent.mkdir(exist_ok=True)
         attributes.write_text("README filter=slow\n")

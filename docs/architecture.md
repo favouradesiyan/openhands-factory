@@ -84,9 +84,12 @@ checkout lock excludes live coordinators only and is never evidence of worker ex
 A local Git timeout in the delivery checkout, recorded under the lease, saves a `git_timeout`
 marker, which closes the same gate until reconciliation. It settles once the resumed coordinator
 verifies the fingerprint, before the factory's own commit changes the checkout.
-For Git between the author's return and the start of checks, the marker is saved before Git runs and
-cleared after it returns, so a killed coordinator leaves the gate closed. Clearing it also settles an
-enrolled author's saved dispatch, so an ordinary refusal can resume. Other Git in the delivery
+For Git between the author's return and the start of checks, and for the stage-baseline Git that
+`partial_work = "reset"` runs, the marker is saved before Git runs and cleared after it returns, so a
+killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
+enrolled author's saved dispatch, so an ordinary refusal can resume. A baseline has no finished
+author, so its dispatch stays. The coordinator saves a failed attempt's retry or fallback record,
+including any cooldown, before it resets the checkout. Other Git in the delivery
 checkout has no advance marker; see the [limits](git-drain-plan.md#limits).
 A prepared checkout that is not installed yet holds no agent work, so it needs no drain. Its
 receipt is marked `unverified` before Git runs there; if Git never returns, the next attempt

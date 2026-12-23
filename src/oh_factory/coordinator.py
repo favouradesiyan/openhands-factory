@@ -7,6 +7,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from pathlib import Path
 
 from .auth import check_profile
@@ -205,7 +206,8 @@ class Coordinator:
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None,
                       executor_factory=None, require_effective_model=False, discovery_retry=False,
-                      independent_conversation=None, discovery_metadata=None, code_review=False):
+                      independent_conversation=None, discovery_metadata=None, code_review=False,
+                      baseline_guard=nullcontext):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
         self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
@@ -213,7 +215,8 @@ class Coordinator:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease,
                                        executor_factory, require_effective_model, discovery_retry,
-                                       independent_conversation, discovery_metadata, code_review)
+                                       independent_conversation, discovery_metadata, code_review,
+                                       baseline_guard=baseline_guard)
         except Exception as exc:
             code = getattr(exc, "code", type(exc).__name__)
             if code == "LeaseLost":
@@ -228,7 +231,8 @@ class Coordinator:
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
                        independent_from=None, require_independent=False, lease=None,
                        executor_factory=None, require_effective_model=False, discovery_retry=False,
-                       independent_conversation=None, discovery_metadata=None, code_review=False):
+                       independent_conversation=None, discovery_metadata=None, code_review=False,
+                       baseline_guard=nullcontext):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -299,7 +303,8 @@ class Coordinator:
                             and require_effective_model and independent_conversation)
         if lease:
             lease.check()
-        no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts), lease=lease) if reset else False
+        no_retained_work = self._baseline(job_id, stage, workspace, restore=bool(row.attempts), lease=lease,
+                                          baseline_guard=baseline_guard) if reset else False
         repair_epoch = len(delivery.get("repairs", []))
         initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
@@ -462,26 +467,33 @@ class Coordinator:
                         raise drain from cause
                     if lease:
                         lease.check()
-                    if reset:
-                        self._baseline(job_id, stage, workspace, restore=True, lease=lease)
-                        no_retained_work = exc.no_retained_work = True
                     clean_retry = None
                     if initial and dispatch_no_contribution and attempt is not None:
                         clean_retry = (row.attempts, attempt)
+                    # Record before resetting or waiting; a restart does not erase a failed attempt or cooldown.
                     if retryable:
                         delay = max(profile.retry_backoff * 2 ** retry, exc.retry_after or 0)
-                        # Record before waiting; a restart does not erase a failed attempt.
                         self.store.log_attempt(job_id, stage, "retry", json.dumps(
                             {"profile": name, "reason": exc.code, "backoff": delay, "repair": repair_epoch,
                              "initial_revision": initial_epoch,
                              "not_before": time.time() + delay}), lease=ownership, clean_retry=clean_retry)
-                        if lease:
-                            lease.check()
-                        self._wait(delay, lease)
-                        continue
-                    self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
-                                        code=exc.code, lease=ownership, clean_retry=clean_retry)
-                    break
+                    else:
+                        self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
+                                            code=exc.code, lease=ownership, clean_retry=clean_retry)
+                    if reset:
+                        try:
+                            self._baseline(job_id, stage, workspace, restore=True, lease=lease,
+                                           baseline_guard=baseline_guard)
+                        except Exception as failure:
+                            # A failed reset does not change what the attempts proved.
+                            failure.dispatch_no_contribution = dispatch_no_contribution
+                            raise
+                        no_retained_work = exc.no_retained_work = True
+                    if not retryable:
+                        break
+                    if lease:
+                        lease.check()
+                    self._wait(delay, lease)
         error = last_error or StageBlocked("no usable independent profile in role chain", "NoUsableProfile")
         error.no_retained_work = no_retained_work
         error.dispatch_no_contribution = dispatch_no_contribution
@@ -502,22 +514,27 @@ class Coordinator:
             time.sleep(interval)
             delay -= interval
 
-    def _baseline(self, job_id, stage, workspace, *, restore, lease=None):
+    def _baseline(self, job_id, stage, workspace, *, restore, lease=None, baseline_guard=nullcontext):
+        """Capture or restore the stage baseline; ``baseline_guard`` surrounds every Git call."""
         from .scm import git
         env = self.project_environment(self.store.job(job_id)["project"])
         row = self.store.db.execute("SELECT sha, models, captured_attempt FROM stage_baselines WHERE job_id=? AND stage=?",
                                     (job_id, stage)).fetchone()
-        if row is None:
-            if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
-                raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
-            sha = git(workspace, "rev-parse", "HEAD", env=env)
-            self._reset_hazard(workspace, sha, env=env)
-            self.store.capture_baseline(job_id, stage, sha, lease=lease)
-        elif restore:
+        if row is not None:
+            if not restore:
+                return False
             if (row["captured_attempt"] is None
                     and None in self.store.contributing_models(job_id, stage)):
                 raise StageBlocked("legacy baseline cannot prove unknown contributions were discarded",
                                    "ModelIdentityMissing")
+        with baseline_guard():
+            if row is None:
+                if git(workspace, "status", "--porcelain", "--untracked-files=normal", "--ignored=matching", env=env):
+                    raise StageBlocked("reset policy requires a clean stage baseline", "DirtyWorkspace")
+                sha = git(workspace, "rev-parse", "HEAD", env=env)
+                self._reset_hazard(workspace, sha, env=env)
+                self.store.capture_baseline(job_id, stage, sha, lease=lease)
+                return False
             self._reset_hazard(workspace, row[0], env=env)
             git(workspace, "reset", "--hard", row[0], env=env)
             git(workspace, "clean", "-fd", env=env)
@@ -525,8 +542,7 @@ class Coordinator:
                 raise StageBlocked("reset left work outside the saved baseline; contributors retained",
                                    "DirtyWorkspace")
             self.store.restore_baseline_models(job_id, stage, row[1], lease=lease)
-            return True
-        return False
+        return True
 
     def _reset_hazard(self, workspace, sha, *, env=None):
         """Block before a hard reset could delete work that it cannot verify.
