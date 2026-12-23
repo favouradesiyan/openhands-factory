@@ -1002,7 +1002,12 @@ class Delivery:
 
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
-        except BaseException:
+        except BaseException as exc:
+            if (operation == "stage-baseline" and policy.get("version") == 2
+                    and not data.get("repair") and isinstance(exc, Exception)):
+                if getattr(exc, "code", None) == "LeaseLost":
+                    raise
+                raise StateReconciliationError("cannot confirm baseline marker") from exc
             settle()  # No Git ran.
             raise
 
@@ -1412,15 +1417,35 @@ class Delivery:
             if policy and row.status != "completed":
                 policy["dispatch"] = {"stage": stage, "after_attempt": row.attempts}
                 self.store.save_delivery(job_id, data, owner=lease.owner)
+            baseline_failure = [] if policy and not data.get("repair") else None
             try:
                 result = self.c.execute_stage(
                     self.name, job_id, stage, prompt, workspace,
                     independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
                     code_review=stage == "diff_reviewer",
                     baseline_guard=lambda: self._baseline_git(data, lease, stage),
+                    _baseline_failure=baseline_failure,
                 )
             except Exception as exc:
-                if isinstance(exc, StateReconciliationError):
+                if isinstance(exc, StateReconciliationError) or getattr(exc, "code", None) == "LeaseLost":
+                    raise
+                if baseline_failure:
+                    # Only block_run decides whether the dispatch was safe to settle.
+                    try:
+                        lease.check()
+                        saved = self.store.delivery(job_id)
+                        policy = saved["initial_repair"]
+                        if (policy.get("version") != 2 or saved.get("draft_url") or saved.get("repair")
+                                or saved["workspace"] != data["workspace"]):
+                            raise ValueError("unexpected baseline delivery")
+                    except Exception as failure:
+                        if getattr(failure, "code", None) == "LeaseLost":
+                            raise
+                        raise StateReconciliationError("cannot reload baseline block") from failure
+                    if data.get("git_timeout", {}).get("pending"):
+                        saved.setdefault("git_timeout", data["git_timeout"])
+                    data.clear()
+                    data.update(saved)
                     raise
                 if policy:
                     current = next(r for r in self.store.stages(job_id) if r.stage == stage)

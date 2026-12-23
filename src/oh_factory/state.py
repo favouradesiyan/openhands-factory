@@ -458,7 +458,56 @@ class StateStore:
             (status, now, now, error_code, error, job_id, status, error_code, error),
         )
 
-    def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None):
+    def _can_settle_baseline_dispatch(self, job_id, data, stage, after_attempt, *, expected_status):
+        """The caller establishes ownership and baseline provenance in this transaction."""
+        policy = (data or {}).get("initial_repair")
+        if (not isinstance(policy, dict) or policy.get("version") != 2
+                or data.get("draft_url") or data.get("repair")
+                or stage not in ("planner", "plan_reviewer", "implementer", "diff_reviewer")
+                or type(after_attempt) is not int or after_attempt < 0
+                or policy.get("dispatch") != {"stage": stage, "after_attempt": after_attempt}
+                or type(policy["dispatch"]["after_attempt"]) is not int
+                or not isinstance(policy.get("receipts"), list) or not isinstance(data.get("repairs", []), list)):
+            return False
+        rows = {r.stage: r for r in self.stages(job_id)}
+        row = rows.get(stage)
+        proof = policy.get("clean_retry")
+        if (not row or row.status != expected_status or row.attempts <= after_attempt
+                or row.output is not None or row.evidence_id is not None
+                or proof != {"proof_version": 1, "stage": stage, "attempt": row.attempts}
+                or type(proof["proof_version"]) is not int or type(proof["attempt"]) is not int
+                or any(not item.get("git") for item in self.interrupted_items(job_id, data))):
+            return False
+        if "commit_intent" in policy:
+            intent, author = policy["commit_intent"], rows.get("implementer")
+            if (stage != "diff_reviewer" or not isinstance(intent, dict)
+                    or not author or author.status != "completed" or not author.evidence_id
+                    or intent.get("evidence") != author.evidence_id
+                    or not isinstance(intent.get("parent"), str) or not intent["parent"]
+                    or not isinstance(policy.get("owned_head"), str) or not policy["owned_head"]
+                    or policy["owned_head"] == intent["parent"]):
+                return False
+        recorded = False
+        for entry in self.attempt_log(job_id, stage):
+            if entry["attempt"] != row.attempts or entry["outcome"] not in ("retry", "fallback"):
+                continue
+            if entry["outcome"] == "retry":
+                try:
+                    retry = json.loads(entry["detail"])
+                except (TypeError, ValueError):
+                    return False
+                if (not isinstance(retry, dict) or not isinstance(retry.get("profile"), str) or not retry["profile"]
+                        or type(retry.get("not_before")) not in (int, float)
+                        or type(retry.get("repair", 0)) is not int
+                        or type(retry.get("initial_revision", 0)) is not int
+                        or retry.get("repair", 0) != len(data.get("repairs", []))
+                        or retry.get("initial_revision", 0) != len(policy["receipts"])):
+                    return False
+            recorded = True
+        return recorded
+
+    def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None,
+                  baseline_after_attempt=None):
         """Block a stage and its run together, owned by ``lease`` when given.
 
         A proven no-contribution failure has already settled its stage as pending. A delivery
@@ -467,6 +516,11 @@ class StateStore:
         """
         with self.db:
             self._owned(lease, job_id)
+            settle = False
+            if baseline_after_attempt is not None and lease and _reservation(lease)[0] == job_id:
+                data = self.delivery(job_id)
+                settle = self._can_settle_baseline_dispatch(
+                    job_id, data, stage, baseline_after_attempt, expected_status="pending")
             row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
             if row and row["status"] == "running" and self.governing_delivery(job_id) is not None:
@@ -477,6 +531,9 @@ class StateStore:
             else:
                 self._block(job_id, stage, code, error, no_retained_work)
             self._finish_run(job_id, "blocked", code, error)
+            if settle:
+                del data["initial_repair"]["dispatch"]
+                self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
     def retire_run(self, job_id, code, error, *, lease):
         """Close an abandoned child run; a completed stage keeps its evidence and result."""
@@ -745,8 +802,16 @@ class StateStore:
                 data.setdefault("recoveries", []).append(data.pop("recovery"))
             for item in manifest["items"]:
                 if item.get("git"):
-                    receipt["git_timeout"] = data.pop("git_timeout")
+                    marker = data["git_timeout"]
                     dispatch = (policy or {}).get("dispatch")
+                    if (len(actual) == 1 and isinstance(dispatch, dict) and marker.get("pending") is True
+                            and marker["operation"] == item["operation"] == "stage-baseline"
+                            and marker["run_id"] == item["run_id"]
+                            and self._can_settle_baseline_dispatch(
+                                job_id, data, dispatch.get("stage"), dispatch.get("after_attempt"),
+                                expected_status="blocked")):
+                        policy.pop("dispatch")
+                    receipt["git_timeout"] = data.pop("git_timeout")
                     if dispatch and dispatch["stage"] == "implementer" and not policy.get("commit_intent"):
                         row = next(r for r in self.stages(job_id) if r.stage == "implementer")
                         if row.status == "completed" and row.attempts > dispatch["after_attempt"]:

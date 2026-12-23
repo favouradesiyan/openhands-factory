@@ -87,9 +87,14 @@ verifies the fingerprint, before the factory's own commit changes the checkout.
 For Git between the author's return and the start of checks, and for the stage-baseline Git that
 `partial_work = "reset"` runs, the marker is saved before Git runs and cleared after it returns, so a
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
-enrolled author's saved dispatch, so an ordinary refusal can resume. A baseline has no finished
-author, so its dispatch stays. The coordinator saves a failed attempt's retry or fallback record,
-including any cooldown, before it resets the checkout.
+enrolled author's saved dispatch, so an ordinary refusal can resume.
+
+Before a reset, the coordinator saves retry or fallback history, any cooldown and the enrolled
+attempt's no-contribution proof together. If the reset fails between attempts, the lease owner
+can remove the matching initial dispatch in the transaction that blocks the stage and run.
+Delivery reloads the result before recording the Git error.
+An uncertain checkpoint, marker opening, block or reload stops further failure writes.
+[Historical recovery](git-drain-plan.md#limits) requires the current pending baseline marker.
 
 With a saved `checkout_install` receipt, the coordinator also marks Git verification at the
 canonical path after restoring the original, before moving the original aside and after installing
