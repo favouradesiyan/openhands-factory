@@ -27,7 +27,7 @@ reviewed commit:
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=91d480f36081c7f878a0593009ed2ced9190cd71   # reviewed pin
+PLUGIN_SHA=521e5c2eb0a87aa599aa083b41b2e5c97b683064   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
@@ -44,7 +44,8 @@ clean-Mac acceptance run has been performed.
 
 The pinned install above includes the Claude 5.6 self-development template,
 `retry`, `reconcile-interrupted`, `reconcile-review`, and Autofix watchdog evidence
-handoff. Installing an older pin while following this guide can leave those
+handoff. It also includes manual workspace admission, drain reconciliation and
+retirement. Installing an older pin while following this guide can leave those
 commands or behaviors unavailable.
 
 Pause scheduled intake and confirm all coordinators **and their executor children**
