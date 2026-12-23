@@ -969,19 +969,28 @@ class Delivery:
             raise StageBlocked("interrupted Git needs an explicit drain", "WorkspaceDrainRequired")
         marker = {"run_id": uuid.uuid4().hex, "operation": "post-author", "at": time.time(), "pending": True}
         data["git_timeout"] = marker
+        policy = (data.get("initial_repair") if not data.get("draft_url") else None) or {}
+
+        def settle():
+            """The author finished and no Git is outstanding. A commit intent keeps its own dispatch."""
+            del data["git_timeout"]
+            return None if policy.get("commit_intent") else policy.pop("dispatch", None)
+
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
         except BaseException:
-            del data["git_timeout"]  # No Git ran.
+            settle()  # No Git ran.
             raise
 
         def clear():
-            del data["git_timeout"]
+            dispatch = settle()
             try:
                 lease.check()
                 self.store.save_delivery(lease.job_id, data, owner=lease.owner)
             except BaseException:
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
+                if dispatch:
+                    policy["dispatch"] = dispatch
                 raise
 
         try:
@@ -992,8 +1001,9 @@ class Delivery:
                 del data["git_timeout"]
             raise
         except (StageBlocked, UnicodeDecodeError) as exc:
-            # Git returned: its output is decoded only after it exits. A lost lease proves nothing.
-            if getattr(exc, "code", None) != "LeaseLost":
+            # Git returned: its output is decoded only after it exits. A lost lease proves nothing,
+            # and Git killed by a signal may have left helpers behind.
+            if getattr(exc, "code", None) != "LeaseLost" and not getattr(exc, "signaled", False):
                 clear()
             raise
         clear()

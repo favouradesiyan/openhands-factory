@@ -252,6 +252,11 @@ def test_unchanged_failed_check_cannot_reroll_or_consume_all_reservations(initia
     assert len(result['initial_repair']['receipts']) == 1
     assert result['initial_repair']['receipts'][0]['stage'] == 'checks'
     assert not result.get('reviewed_sha')
+    calls = list(agents.calls)
+    again = submit(delivery)
+    assert again['error_code'] == 'InitialRepairNoProgress' and agents.calls == calls
+    assert marker.read_text() == '1'
+    assert again['initial_repair']['receipts'] == result['initial_repair']['receipts']
 
 
 @pytest.mark.parametrize('tamper', ['disposition', 'content_identity'])

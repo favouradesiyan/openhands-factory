@@ -23,7 +23,8 @@ the factory's own Git between the author's return and the start of checks.
 | Factory lease, checkout lock, fingerprint, `commit_intent`, repair ledgers | Reused unchanged |
 | Factory interrupted items, recovery gate, `reconcile-interrupted`, receipts | Extended with one item kind |
 
-New code is one typed exception (`GitTimeout`), one marker in the saved delivery, one context
+New code is one typed exception (`GitTimeout`), one attribute on the existing `GitFailed` error that
+records whether a signal killed Git, one marker in the saved delivery, one context
 manager that records timeouts escaping the normal failure path, one that saves the marker before
 post-author Git, and one field in the existing `checkout_install` receipt. Only the coordinator knows
 which directory it was about to install, or that it is about to run Git. There is no process manager,
@@ -38,7 +39,16 @@ dependency, database schema, manifest format or configuration change.
   the operation `post-author` and `pending: true`. If that save fails, no Git runs.
 - The pending marker is cleared once Git has returned: on success, on an ordinary Git or factory
   refusal, and on output that is not valid UTF-8. It stays after a coordinator crash, Ctrl-C, a lost
-  lease, a failed clearing save or any other unexpected error. Recovery is the same as for a timeout.
+  lease, a failed clearing save, Git killed by a signal or any other unexpected error. Recovery is the
+  same as for a timeout. A signal still reports `GitFailed`, because its helpers may survive.
+- For an enrolled delivery without a commit intent, the save that clears the marker also settles the
+  author's saved `dispatch`: the author finished and no Git is outstanding. A failed opening save
+  settles it too, because no Git ran. After the reported refusal is fixed, `submit` resumes the
+  finished work without replaying the author, adding a repair receipt or changing the limit. The usual
+  requirements, branch, HEAD and path checks still apply. `tick` does not resume such a refusal.
+- If the clearing save fails, both the marker and the dispatch are kept, so a drain is needed.
+- With the dispatch settled, `retry` can re-plan changed requirements. It still needs a clean checkout
+  at the owned HEAD and consumes a repair round.
 - A timeout inside that step replaces its own pending marker with the exact subcommand, so there is
   one item to reconcile. A later timeout keeps an earlier crashed marker under `superseded`.
 - If an interrupted stage or check already gates the delivery, no Git item is added.
@@ -73,12 +83,18 @@ dependency, database schema, manifest format or configuration change.
 - Only post-author Git saves its marker in advance. A coordinator crash, lost lease or failed save
   during other Git in the delivery checkout can still leave no marker. This includes the baseline
   reset and clean, checks on the installed checkout, later reads and bundling for a push.
-- An enrolled delivery that fails or dies after the author's completion is saved, but before a commit
-  intent is saved, can stay blocked with no item to reconcile unless a pending marker survived. This
-  includes a failed opening save and returned refusals such as `GitFailed` or `PathNotAllowed`.
+- An enrolled delivery whose coordinator dies after the author's completion is saved, but before the
+  pending marker is saved, stays blocked with no item to reconcile. The same happens if both the
+  opening save and the save that records its failure fail before either is stored.
+- Enrolled deliveries that older versions left with a finished author, a saved dispatch and no marker
+  also stay blocked. Their Git may have run unmarked, so nothing is converted.
+- Edits made to the checkout while a returned refusal is blocked are not fingerprinted, so they can
+  enter the author's commit. Checks and review still cover that exact commit.
 - A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
-- Git killed by a signal returns an ordinary failure, `GitFailed`, which clears the marker although
-  its helpers may survive.
+- Only a signal that kills Git itself is detected. If a filter or helper dies and Git exits with an
+  ordinary error, its surviving children are not noticed. While verifying a prepared checkout, a
+  signal-killed Git still counts as returned and clears `unverified`. Other Git without an advance
+  marker still records a signal as an ordinary `GitFailed`.
 - After an unexpected error in post-author Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
@@ -110,8 +126,8 @@ outside this change.
 `tests/test_git_drain.py` uses real Git and SQLite, fake agents and no credentials. A real clean
 filter outlives its timed-out Git parent; injected timeouts cover the remaining state edges.
 `tests/test_post_author_drain.py` kills a real forked coordinator with SIGKILL while its Git and
-filter keep running, for zero-budget, published-repair and enrolled deliveries. Injected save, lease
-and interrupt failures cover the marker's other transitions. Neither file exercises a live provider,
-tracker or Docker runtime.
-The successful retries in the failed-opening-save and returned-Git-failure tests cover zero-budget
-deliveries; enrolled deliveries retain the pre-intent limitation above.
+filter keep running, for zero-budget, published-repair and enrolled deliveries. It also kills only the
+real Git while its filter keeps running. Injected save, lease and interrupt failures cover the marker's
+other transitions. Resumes after a failed opening save and after a returned Git failure are covered for
+zero-budget and enrolled deliveries, and a finished author without a marker is shown to stay blocked.
+Neither file exercises a live provider, tracker or Docker runtime.

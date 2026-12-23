@@ -119,7 +119,9 @@ def git(workspace: Path, *args: str, env=None, raw=False) -> str | bytes:
         raise GitTimeout(workspace, args[0], exc.timeout) from None
     if result.returncode:
         # Git errors can include server-provided secrets; keep them out of prompts/state.
-        raise StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
+        failure = StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
+        failure.signaled = result.returncode < 0  # A killed Git may leave filters or other helpers writing.
+        raise failure
     return result.stdout if raw or "-z" in args else result.stdout.strip()
 
 
