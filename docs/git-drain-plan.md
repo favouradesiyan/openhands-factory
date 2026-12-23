@@ -73,8 +73,9 @@ dependency, database schema, manifest format or configuration change.
 - Only post-author Git saves its marker in advance. A coordinator crash, lost lease or failed save
   during other Git in the delivery checkout can still leave no marker. This includes the baseline
   reset and clean, checks on the installed checkout, later reads and bundling for a push.
-- An enrolled delivery whose coordinator dies after the author's completion is saved, but before the
-  pending marker is, stays blocked with no item to reconcile. No post-author Git has run at that point.
+- An enrolled delivery that fails or dies after the author's completion is saved, but before a commit
+  intent is saved, can stay blocked with no item to reconcile unless a pending marker survived. This
+  includes a failed opening save and returned refusals such as `GitFailed` or `PathNotAllowed`.
 - A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
 - Git killed by a signal returns an ordinary failure, `GitFailed`, which clears the marker although
   its helpers may survive.
@@ -112,3 +113,5 @@ filter outlives its timed-out Git parent; injected timeouts cover the remaining 
 filter keep running, for zero-budget, published-repair and enrolled deliveries. Injected save, lease
 and interrupt failures cover the marker's other transitions. Neither file exercises a live provider,
 tracker or Docker runtime.
+The successful retries in the failed-opening-save and returned-Git-failure tests cover zero-budget
+deliveries; enrolled deliveries retain the pre-intent limitation above.
