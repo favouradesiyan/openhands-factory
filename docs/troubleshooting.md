@@ -358,7 +358,8 @@ attested fingerprint unchanged through resubmission.
 For an older advanced blocked dispatch, only the sole current pending `stage-baseline` item and
 matching retry evidence allow reconciliation to release it. Every retry in the current repair and
 initial revision must have a finite, nonnegative `not_before`, even if a later attempt recorded
-a fallback. If that check fails, reconciliation archives the attested Git item and keeps the
+a fallback. Subtracting 30 seconds must reduce any remaining delay. If either check fails,
+reconciliation archives the attested Git item and keeps the
 dispatch blocked. Draining a replacement `reset`,
 `clean` or `status` item can leave `WorkspaceDrainRequired` with no further item. Archived markers,
 markerless blocks, missing retry checkpoints and a missing finished-author marker have no such

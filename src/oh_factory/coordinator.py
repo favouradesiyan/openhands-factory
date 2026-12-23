@@ -14,7 +14,7 @@ from .auth import check_profile
 from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .executors import AcpExecutor, ApiExecutor, Executor
-from .state import StateStore, StageRow
+from .state import MAX_WAIT_INTERVAL, StateStore, StageRow
 from .environment import agent_environment, check_environment, git_environment
 from .redaction import is_secret_key, outbound_redactor
 from .fallback import ProviderFailure, FALLBACK_CODES, PROVIDER_REASONS, conflicts, safe_failure
@@ -533,7 +533,7 @@ class Coordinator:
         while delay > 0:
             if lease:
                 lease.check()
-            interval = min(delay, 30)
+            interval = min(delay, MAX_WAIT_INTERVAL)
             time.sleep(interval)
             delay -= interval
 

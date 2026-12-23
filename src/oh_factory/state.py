@@ -17,6 +17,8 @@ from pathlib import Path
 
 from .fallback import PROVIDER_REASONS, timing
 
+MAX_WAIT_INTERVAL = 30
+
 
 def governing_lease(target):
     """Map delivery children and scan stages to their coordinator's lease."""
@@ -507,7 +509,12 @@ class StateStore:
                     if latest:
                         return False
                     continue
-                if timing(retry.get("not_before")) is None:
+                not_before = timing(retry.get("not_before"))
+                if not_before is None:
+                    return False
+                # A finite float can be too large for Coordinator._wait to make progress.
+                delay = not_before - time.time()
+                if delay - MAX_WAIT_INTERVAL == delay:
                     return False
             if latest:
                 recorded = True

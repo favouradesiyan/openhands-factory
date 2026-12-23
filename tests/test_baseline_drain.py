@@ -342,7 +342,7 @@ def test_crash_after_blocking_between_attempts_resumes(delivery, expire, monkeyp
     finish(delivery)
 
 
-@pytest.mark.parametrize("case", ["exact", "replacement", "markerless", "stale", "epoch", "malformed", "infinite"])
+@pytest.mark.parametrize("case", ["exact", "replacement", "markerless", "stale", "epoch", "malformed", "infinite", "stalled"])
 def test_historical_block_requires_current_baseline_and_proof(delivery, expire, monkeypatch, case):
     prepare_reset(delivery, "enrolled")
     fail_once(delivery, lambda workspace: expire("reset"))
@@ -358,11 +358,12 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         saved.pop("git_timeout")
     elif case == "stale":
         policy["clean_retry"]["attempt"] = 0
-    elif case in ("epoch", "malformed", "infinite"):
+    elif case in ("epoch", "malformed", "infinite", "stalled"):
         detail = {
             "epoch": json.dumps({"profile": "implementer", "not_before": 0, "initial_revision": 1}),
             "malformed": "{",
             "infinite": '{"profile": "implementer", "not_before": 1e999}',
+            "stalled": '{"profile": "implementer", "not_before": 1e100}',
         }[case]
         with store.db:
             store.db.execute("UPDATE attempts SET detail=? WHERE outcome='retry'", (detail,))
@@ -383,7 +384,7 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         assert delivery[1].delivery(JOB)["initial_repair"]["dispatch"] == policy["dispatch"]
 
 
-@pytest.mark.parametrize("case", ["infinite", "malformed", "missing-profile", "other-revision", "valid"])
+@pytest.mark.parametrize("case", ["infinite", "stalled", "malformed", "missing-profile", "other-revision", "valid"])
 def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch, case):
     prepare_reset(delivery, "enrolled")
     cfg, store, _, agents, _ = delivery
@@ -407,6 +408,7 @@ def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch,
     if case != "valid":
         detail = {
             "infinite": '{"profile": "implementer", "not_before": 1e999}',
+            "stalled": '{"profile": "implementer", "not_before": 1e100}',
             "malformed": "{",
             "missing-profile": '{"not_before": 0}',
             "other-revision": '{"profile": "implementer", "initial_revision": 1, "not_before": 1e999}',
