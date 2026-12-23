@@ -13,7 +13,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 from openhands.sdk.settings.acp_providers import ACP_PROVIDERS
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, ValidationError, model_validator
 
 from .errors import ConfigError
 
@@ -308,6 +308,7 @@ class JiraSite(_Model):
 
 
 class FactoryConfig(_Model):
+    _config_path: Path | None = PrivateAttr(default=None)
     state_db: str = ".oh-factory/state.db"
     max_active: int = Field(default=4, ge=1)
     profiles: dict[str, Profile]
@@ -408,7 +409,9 @@ def load_config(path: str | Path) -> FactoryConfig:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path}: invalid TOML: {exc}") from exc
     try:
-        return FactoryConfig.model_validate(raw)
+        config = FactoryConfig.model_validate(raw)
+        config._config_path = path.resolve()
+        return config
     except ValidationError as exc:
         lines = [
             f"  {'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()

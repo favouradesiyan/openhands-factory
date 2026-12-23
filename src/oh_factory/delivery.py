@@ -261,7 +261,7 @@ class Delivery:
                 else:
                     result = self.submit(issue.number)
             except StageBlocked as exc:
-                if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS:
+                if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS | {"JobOwnershipConflict"}:
                     failure = issue.number, exc
                 continue
             finally:
@@ -414,6 +414,11 @@ class Delivery:
                                 feature_id=feature["feature_id"] if feature else None,
                                 feature_limit=feature_project.feature.max_active if feature else None):
             return None
+        try:
+            self.store.check_delivery_id(job_id)
+        except StageBlocked:
+            self.store.release(job_id, owner)
+            raise
         return job_id, owner
 
     def _checkout_lock(self, job_id):
@@ -786,6 +791,7 @@ class Delivery:
             raise StageBlocked("delivery reservation expired or changed", "LeaseLost")
         p = self.project
         with Lease(self.store, job_id, owner, p.lease_seconds) as lease, self._git_timeouts(job_id, lease):
+            self.store.check_delivery_id(job_id)
             root = Path(p.workspace).expanduser().resolve() / ".oh-factory-workspaces"
             root.mkdir(parents=True, exist_ok=True)
             key = hashlib.sha256(job_id.encode()).hexdigest()[:24]

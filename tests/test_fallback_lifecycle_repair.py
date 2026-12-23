@@ -4,6 +4,7 @@ import json
 import pytest
 from litellm.exceptions import AuthenticationError
 
+from conftest import reconcile_manual
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
 from oh_factory.executors import StageResult
@@ -34,13 +35,15 @@ def test_unknown_failed_executor_is_preserved_across_successful_fallback(tmp_pat
         return Executor()
 
     coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    assert coordinator.run_job("demo", "j", "task")[0].error_code == "UsageLimit"
+    reconcile_manual(cfg, store)
     assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
     assert store.contributing_models("j", "implement") == [None, "fallback-model"]
     seed(store, "review")
     with pytest.raises(StageBlocked, match="author has missing"):
         coordinator.execute_stage("demo", "j", "review", "review", tmp_path,
             independent_from=store.contributing_models("j", "implement"), require_independent=True)
-    assert (tmp_path / "partial.txt").read_text() == "unknown author"
+    assert (tmp_path / "manual" / "partial.txt").read_text() == "unknown author"
 
 
 @pytest.mark.parametrize("discarded", [False, True])
@@ -123,23 +126,16 @@ def test_reset_rejects_submodule_before_clearing_contributors(reset_workspace):
     assert store.contributing_models("j", "implement") == [None]
 
 
-def test_no_turn_failure_is_atomic_before_fallback_preflight_interrupt(tmp_path, monkeypatch, acp_log):
+def test_no_turn_failure_waits_for_drain_before_fallback(tmp_path, acp_log):
     cfg = config(tmp_path, "--auth-required")
     store = StateStore(cfg.state_db)
-
-    def preflight(name, *unused):
-        if name == "fallback":
-            # Reopen exactly after metadata settlement but before the next attempt.
-            other = StateStore(cfg.state_db)
-            assert other.stages("j")[0].status == "pending"
-            assert other.contributing_models("j", "implement") == []
-            other.close()
-            raise KeyboardInterrupt
-    monkeypatch.setattr("oh_factory.coordinator.check_profile", preflight)
-    with pytest.raises(KeyboardInterrupt):
-        Coordinator(cfg, store).run_job("demo", "j", "task")
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.error_code == "ACPAuthRequired" and row.attempts == 1
     store.close()
     store = StateStore(cfg.state_db)
+    assert store.contributing_models("j", "implement") == []
+    reconcile_manual(cfg, store)
+    cfg.projects["demo"].roles["implement"].profile = "fallback"
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed"
     assert store.contributing_models("j", "implement") == ["fallback-model"]
@@ -177,6 +173,7 @@ def test_api_setup_auth_and_cleanup_keep_established_contribution(tmp_path, monk
     assert row.status == "blocked"
     expected = ["first"] if failure == "exit-after-success" else []
     assert store.contributing_models("j", "implement") == expected
+    reconcile_manual(cfg, store)
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", lambda **kw: response("first"))
     assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
     assert store.contributing_models("j", "implement") == ["first"]

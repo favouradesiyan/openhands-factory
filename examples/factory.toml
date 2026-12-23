@@ -23,7 +23,8 @@ auth = "native"
 model = "gpt-6-astra"
 
 [projects.self]
-workspace = "."
+# Create this dedicated directory first, or point to an existing isolated checkout.
+workspace = "./manual-work"
 
 [projects.self.roles]
 planner = "claude-opus"

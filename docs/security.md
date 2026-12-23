@@ -1,5 +1,23 @@
 # Security and trust boundary
 
+Manual execution is supervised. A nonblocking lock next to the canonical SQLite
+file serializes cooperating manual coordinators. Use one protected state location
+and keep its lock, config, receipts and conversations away from agents. Separate
+databases, external writers, alternate mounts and writes through symlinks are
+outside this protection. In-memory stores are for tests only. Neither SDK retries
+nor a successful close prove descendant exit. Keep unattended operation paused.
+
+[Manual recovery](usage.md#recover-a-manual-smoke-job) trusts the operator's
+independent drain evidence. Inspection reads ordinary directories, including
+contained `.git`, ignored and untracked files, with no Git commands. SHA-256 binds
+relative path bytes, type and mode, empty directories, file contents and symlink
+target text. Links are never followed. Targets are outside the evidence. The walk
+allows 100,000 entries including the root and 1 GiB of regular-file bytes. It
+refuses external-device mounts, special files, changing or unreadable entries
+and external `.git` pointers. Preserve unsupported trees and use drained retirement.
+Protect manifests and history like source code. Treat findings as untrusted input.
+
+
 Explicit `retry --manifest` authorizes a new requirements snapshot for a narrow
 unpublished standalone delivery. The trusted operator must inspect that issue;
 hashes bind the choice but do not make issue content trusted. Admission retains

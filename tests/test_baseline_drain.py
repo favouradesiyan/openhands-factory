@@ -590,34 +590,15 @@ def test_feedback_verifier_marks_its_parent_delivery(delivery, expire, argument)
     assert scm.pushes == pushes + 1
 
 
-@pytest.mark.parametrize("kind", ["transient", "quota"])
-def test_manual_job_records_the_attempt_before_a_failed_reset(tmp_path, expire, kind):
-    workspace = tmp_path / "manual"
-    workspace.mkdir()
-    git(workspace, "init")
-    git(workspace, "config", "user.name", "Fixture")
-    git(workspace, "config", "user.email", "fixture@example.invalid")
-    (workspace / "README").write_text("Base\n")
-    git(workspace, "add", ".")
-    git(workspace, "commit", "-m", "Base")
+def test_manual_reset_refused_before_git_or_attempt(tmp_path, monkeypatch):
+    from oh_factory.errors import ConfigError
     cfg = config(tmp_path)
-    cfg.projects["demo"].workspace = str(workspace)
     cfg.profiles["primary"].partial_work = "reset"
-    calls = []
-
-    def factory(name, *unused):
-        def run_stage(*args):
-            calls.append(name)
-            expire("reset")
-            raise FAILURES[kind]()
-        return SimpleNamespace(run_stage=run_stage)
     store = StateStore(cfg.state_db)
-    row, = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "manual", "task")
-    assert row.status == "blocked" and row.error_code == "GitTimeout" and calls == ["primary"]
-    outcomes = [a["outcome"] for a in store.attempt_log("manual", "implement")]
-    assert ("retry" if kind == "transient" else "fallback") in outcomes
-    assert bool(store.circuit("primary")) == (kind == "quota")
-    assert store.db.execute("SELECT count(*) FROM deliveries").fetchone()[0] == 0
+    monkeypatch.setattr("oh_factory.scm.git", lambda *a, **kw: pytest.fail("manual Git"))
+    with pytest.raises(ConfigError, match="preserve"):
+        Coordinator(cfg, store, skip_preflight=True).run_job("demo", "manual", "task")
+    assert store.job("manual") is None
     store.close()
 
 

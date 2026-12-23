@@ -21,7 +21,8 @@ base_url = "https://llm.internal.example/v1"
 api_key_env = "INTERNAL_LLM_API_KEY"
 
 [projects.demo]
-workspace = "."
+# Create this dedicated directory first, or point to an existing isolated checkout.
+workspace = "./manual-work"
 
 [projects.demo.roles]
 implement = "codex"

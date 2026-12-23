@@ -187,3 +187,15 @@ def block_external_network(request, monkeypatch):
 def github_router(monkeypatch):
     from github_router import GitHubRouter
     return GitHubRouter(monkeypatch)
+
+
+def reconcile_manual(cfg, store, job="j", **edits):
+    """Synchronous fake executor has returned and no children remain."""
+    from oh_factory.manual import reconcile
+    plan = reconcile(cfg, store, "demo", job)
+    plan.update(reason="resume retained fixture", worker_drain={
+        "confirmed": True, "stopped_by": "pytest", "evidence": "fixture and descendants stopped"})
+    if plan["action"] == "bind":
+        plan["historical_workspace"] = True
+    plan.update(edits)
+    return reconcile(cfg, store, "demo", job, plan)

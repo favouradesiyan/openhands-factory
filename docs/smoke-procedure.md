@@ -32,6 +32,9 @@ Set the `api_key_env` variable named in the profile (for example `INTERNAL_LLM_A
 
 ## 4. Mixed handoff
 
+Populate `./manual-work` with an isolated test project or configure an existing
+dedicated directory. Keep the state file and configuration outside it.
+
 ```bash
 oh-factory validate -c examples/mixed.toml
 oh-factory smoke -c examples/mixed.toml --project demo --job-id smoke-1 \
@@ -45,7 +48,8 @@ Each stage shows its own conversation ID.
 To exercise Claude Code, swap the roles in the config and use a **new job ID** (for example
 `smoke-2`); rerunning `smoke-1` would skip its completed stages without starting Claude.
 Use `smoke-1` only for the supervised resume check. After interruption, first confirm
-the old agent and its child commands have stopped and preserve the workspace. Rerun
+the old agent and its child commands have stopped and preserve the workspace.
+Complete [manual recovery](usage.md#recover-a-manual-smoke-job). Rerun
 the same command and check that completed stages are not repeated and interrupted
 attempt history is retained. Do not infer process termination from Ctrl-C alone;
 initial SCM deliveries may require explicit drain reconciliation under #26.

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import fixture_command
+from conftest import fixture_command, reconcile_manual
 from oh_factory.config import AcpProfile, ApiProfile, RoleAssignment, Stage
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
@@ -91,6 +91,9 @@ def test_verified_primary_identity_survives_fallback_preflight_failure(tmp_path,
     monkeypatch.setattr("oh_factory.coordinator.check_profile", preflight)
     store = StateStore(cfg.state_db)
     rows = Coordinator(cfg, store).run_job("demo", "j", "task")
+    assert rows[0].error_code == "UsageLimit"
+    reconcile_manual(cfg, store)
+    rows = Coordinator(cfg, store).run_job("demo", "j", "task")
     assert rows[0].error_code == "ACPAuthRequired"
     assert (rows[0].profile, rows[0].model) == ("primary", "primary-model")
     assert store.contributing_models("j", "implement") == ["primary-model"]
@@ -150,6 +153,7 @@ def test_api_setup_failure_does_not_contribute_unknown_work(tmp_path, monkeypatc
     assert not calls
     store.close()
     store = StateStore(cfg.state_db)
+    reconcile_manual(cfg, store)
     cfg.profiles["third"].model = "openai/third"
     def factory(name, profile, env):
         return ApiExecutor(name, profile, ApiConversation, env)

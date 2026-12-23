@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from conftest import reconcile_manual
 from oh_factory.config import FactoryConfig
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked, StateReconciliationError
@@ -41,8 +42,13 @@ def test_old_completed_acp_cannot_be_cached_even_after_profile_redefinition(tmp_
     history = store.attempt_log("j", "implement")
     def no_agent(*args):
         pytest.fail("An old cached stage must not start another agent automatically")
-    row = Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")[0]
-    assert row.error_code == "ModelIdentityMissing" and row.status == "blocked"
+    before = store.manual_snapshot("j")
+    with pytest.raises(StageBlocked) as error:
+        Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")
+    assert error.value.code == "ModelIdentityMissing"
+    assert store.manual_snapshot("j") == before
+    store.reconcile_model_identity("j")
+    row = store.stages("j")[0]
     assert row.output == "saved output" and row.attempts == 1
     assert store.contributing_models("j", "implement") == ["old-alias", None]
     assert store.attempt_log("j", "implement")[:len(history)] == history
@@ -53,8 +59,9 @@ def test_raw_retry_cannot_bless_legacy_partial_author(tmp_path, acp_log):
     store = StateStore(cfg.state_db)
     seed(store)
     legacy_attempt(store, status="blocked")
-    partial = tmp_path / "retained.txt"
+    partial = tmp_path / "manual" / "retained.txt"
     partial.write_text("old author work")
+    reconcile_manual(cfg, store)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed" and row.attempts == 2
     assert store.contributing_models("j", "implement") == ["old-alias", None, "primary-model"]
@@ -201,6 +208,7 @@ def test_proven_api_auth_rejection_does_not_add_unknown_author(tmp_path, monkeyp
         patch.setattr(ApiConversation, "run", reject)
         first = coordinator.run_job("demo", "j", "task")[0]
     assert first.error_code == "ApiAuthRequired" and json.loads(first.models) == []
+    reconcile_manual(cfg, store)
     assert coordinator.run_job("demo", "j", "task")[0].status == "completed"
     with store.db:
         store.db.execute("UPDATE stages SET identity_version=0")
@@ -281,6 +289,7 @@ def test_parent_acp_pre_prompt_receipt_keeps_empty_contribution(tmp_path, code, 
     store.reconcile_model_identity("j")
     assert store.contributing_models("j", "implement") == []
     assert store.attempt_log("j", "implement") == history
+    reconcile_manual(cfg, store)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed" and json.loads(row.models) == ["primary-model"]
 
@@ -318,8 +327,10 @@ def test_run_job_propagates_reconciliation_failure_without_terminal_writes(tmp_p
         if len(calls) == 1:
             return reconcile(job, **kwargs)
         other = StateStore(cfg.state_db)
+        other.release("j", kwargs["lease"].owner)
         assert other.claim("j", "owner", 60)
-        other.start_attempt("j", "implement", lease=("j", "owner"))
+        with other.db:
+            other.db.execute("UPDATE stages SET status='running', attempts=1 WHERE job_id='j'")
         snapshots.append({t: list(map(tuple, other.db.execute(f"SELECT * FROM {t}"))) for t in tables})
         try:
             with other.db:

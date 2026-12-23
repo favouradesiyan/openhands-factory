@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
 from .auth import check_profile
 from .config import AcpProfile, load_config
 from .coordinator import Coordinator
-from .errors import ConfigError, FactoryError, StageBlocked
+from .errors import ConfigError, FactoryError, StageBlocked, StateReconciliationError
 from .state import StateStore
 
 
@@ -65,16 +66,26 @@ def _cmd_smoke(args) -> int:
     store = StateStore(args.state_db or cfg.state_db)
     try:
         rows = Coordinator(cfg, store).run_job(args.project, args.job_id, args.task)
+        for r in rows:
+            print(f"{r.stage:<12} {r.status:<10} profile={r.profile} conversation={r.conversation_id}")
+            if r.error_code:
+                print(f"  [{r.error_code}] {r.error}")
+        state = store.manual(args.job_id)
+        if state and state["operation"]:
+            raise StageBlocked("unsettled manual writer", "WorkspaceDrainRequired")
+        return 0 if rows and all(r.status == "completed" for r in rows) else 2
+    except (StageBlocked, StateReconciliationError) as exc:
+        state = store.manual(args.job_id)
+        if getattr(exc, "code", None) != "WorkspaceDrainRequired" and not (state and state["operation"]):
+            raise
+        job = getattr(exc, "manual_job", args.job_id)
+        project = store.job(job)["project"]
+        command = ["oh-factory", "reconcile-interrupted", "-c", args.config, "--project", project,
+                   "--job-id", job, "--state-db", store.path, "--plan"]
+        print(f"[WorkspaceDrainRequired] {exc}. After drain run {shlex.join(command)}", file=sys.stderr)
+        return 2
     finally:
-        pass
-    code = 0
-    for r in rows:
-        print(f"{r.stage:<12} {r.status:<10} profile={r.profile} conversation={r.conversation_id}")
-        if r.status == "blocked":
-            code = 2
-            print(f"  [{r.error_code}] {r.error}")
-    store.close()
-    return code
+        store.close()
 
 
 def _cmd_reconcile(args):
@@ -86,7 +97,16 @@ def _cmd_reconcile(args):
             manifest = json.loads(Path(args.manifest).read_text()) if args.manifest else None
         except (OSError, ValueError) as exc:
             raise ConfigError(f"cannot read reconciliation manifest: {exc}") from exc
-        result = Delivery(Coordinator(cfg, store), args.project).reconcile_interrupted(args.job_id, manifest)
+        if args.manifest and not isinstance(manifest, dict):
+            raise ConfigError("reconciliation manifest must be an object")
+        if store.job(args.job_id) and store.is_manual(args.job_id):
+            from .manual import reconcile
+            result = reconcile(cfg, store, args.project, args.job_id, manifest, retire=args.retire,
+                               manifest_path=args.manifest)
+        else:
+            if args.retire:
+                raise ConfigError("--retire is only available for a manual --plan")
+            result = Delivery(Coordinator(cfg, store), args.project).reconcile_interrupted(args.job_id, manifest)
         print(json.dumps(result, indent=2))
     finally:
         store.close()
@@ -137,6 +157,14 @@ def _cmd_status(args) -> int:
     store = StateStore(args.state_db or cfg.state_db)
     rows = store.stages(args.job_id)
     delivery = store.delivery(args.job_id)
+    manual = store.manual(args.job_id)
+    if manual:
+        if manual["retired"]:
+            print("manual job permanently retired")
+        elif manual["operation"]:
+            print("[WorkspaceDrainRequired] unresolved manual attempt")
+        elif manual["receipt"]:
+            print(f"manual resume receipt {manual['receipt']['id']} awaiting next attempt")
     if delivery:
         print(f"delivery {delivery['status']} branch={delivery['branch']}"
               f" reviewed_sha={delivery.get('reviewed_sha')} draft={delivery.get('draft_url')}")
@@ -324,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--stale-after", type=float, default=900, metavar="SECONDS")
     sp.add_argument("--no-notifications", action="store_true")
 
-    sp = add("reconcile-interrupted", _cmd_reconcile, "reconcile explicitly drained delivery work")
+    sp = add("reconcile-interrupted", _cmd_reconcile, "reconcile explicitly drained delivery or manual work")
+    sp.add_argument("--retire", action="store_true", help="plan permanent manual retirement after drain")
     sp.add_argument("--state-db")
     sp.add_argument("--project", required=True)
     sp.add_argument("--job-id", required=True)

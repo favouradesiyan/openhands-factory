@@ -2,6 +2,7 @@
 
 import pytest
 
+from conftest import reconcile_manual
 from oh_factory.config import load_config
 from oh_factory.coordinator import Coordinator
 from oh_factory.executors import StageResult
@@ -54,13 +55,17 @@ def test_restart_after_interrupted_turn_skips_completed_stages(mixed_config, fak
 
     # New process: reopen the same database and run again.
     store2 = StateStore(cfg.state_db)
+    with pytest.raises(StageBlocked) as refusal:
+        Coordinator(cfg, store2, script.factory, env=fake_env).run_job("demo", "j", "t")
+    assert refusal.value.code == "WorkspaceDrainRequired"
+    reconcile_manual(cfg, store2)
     rows = Coordinator(cfg, store2, script.factory, env=fake_env).run_job("demo", "j", "t")
 
     assert calls == ["codex", "claude", "claude", "internal"]  # codex not repeated
     assert [r.status for r in rows] == ["completed"] * 3
     assert rows[1].attempts == 2
     outcomes = [a["outcome"] for a in store2.attempt_log("j", "review")]
-    assert outcomes == ["interrupted", "completed"]
+    assert outcomes == ["uncertain", "blocked", "reconciled", "completed"]
     assert len({r.conversation_id for r in rows}) == 3
 
 
@@ -83,7 +88,7 @@ def test_restart_after_final_stage_repairs_run_completion(mixed_config, fake_env
     calls = []
     script = Scripted(calls, {})
 
-    def crash_before_finish(*args):
+    def crash_before_finish(*args, **kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(store, 'finish_run', crash_before_finish)
@@ -127,6 +132,7 @@ def test_blocked_stage_persists_error_and_stops(mixed_config, fake_env):
     assert rows[1].error_code == "ACPAuthRequired" and "sign in" in rows[1].error
     assert "internal" not in calls
     assert store.contributing_models("j", "review") == []
+    reconcile_manual(cfg, store)
 
     rows = Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert [r.status for r in rows] == ["completed"] * 3
@@ -158,6 +164,7 @@ def test_unblocking_by_changing_the_role_profile_takes_effect(mixed_config, fake
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert store.stages("j")[1].status == "blocked"
 
+    reconcile_manual(cfg, store)
     cfg.projects["demo"].roles["review"].profile = "internal"
     cfg.projects["demo"].roles["review"].model = "m2"
     calls: list[str] = []
@@ -202,6 +209,7 @@ def test_reassigning_preserves_last_attempt_until_a_new_one_starts(mixed_config,
     Coordinator(cfg, store, s.factory, env=fake_env).run_job("demo", "j", "t")
     assert store.stages("j")[1].conversation_id is not None
 
+    reconcile_manual(cfg, store)
     cfg.projects["demo"].roles["review"].profile = "internal"
     # The API key is missing, so preflight blocks before any new conversation starts.
     env = {k: v for k, v in fake_env.items() if k != "INTERNAL_LLM_API_KEY"}

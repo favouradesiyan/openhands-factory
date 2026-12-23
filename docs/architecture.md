@@ -110,6 +110,21 @@ A separate transaction checks the owning lease
 attempt and event before a delivery stops for drain. Ordinary fallback
 records its reason and circuit together. Neither path grants a repair round.
 
+## Supervised manual execution
+
+Manual admission holds the database's file lock, then the job lease. Short owned
+SQLite transactions open a workspace-bound operation with each attempt and settle
+it with durable completion. A failed turn can retain its original blocked diagnostic
+while the operation still prevents dispatch. Contribution evidence governs author
+identity only. A drained [manual recovery](usage.md#recover-a-manual-smoke-job)
+archives the inspected checkpoint and reserves its fingerprint. The replacement
+attempt consumes that receipt atomically. Receipts are exclusive, except between jobs
+with persisted legacy-bind provenance on the exact same directory identity. Each still
+checks its own fingerprint, and an open operation blocks them all. A job ID has one durable
+owner: new manual jobs cannot use delivery's `PROJECT:issue-N` IDs, and delivery, holding the
+job lease, refuses an ID with an existing manual job before touching runs or checkouts. Successful returns still permit supervised
+progress without confirming runtime shutdown.
+
 ## Publication and restart reconciliation
 
 The gate binds admission/requirements, checkout source, checked SHA, check commands,

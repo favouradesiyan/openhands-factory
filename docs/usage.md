@@ -267,8 +267,8 @@ reset, `submit`, `tick` and restarts all wait until an operator attests the drai
 For `WorkspaceDrainRequired`, stop intake,
 identify and drain the old writer, preserve the checkout/evidence and follow the
 [recovery guidance](troubleshooting.md). Current code does not prove that an
-abandoned process has stopped. Manual `smoke` jobs do not have this gate: they can retry
-or fall back over uncertain work, so do not use them to hand a checkout between writers.
+abandoned process has stopped. Manual `smoke` also stops after any failed dispatch, even if
+the executor reports no contribution. See [manual recovery](#recover-a-manual-smoke-job).
 Historical failures remain history even when a replacement PR has merged. Use the [archive annotation](troubleshooting.md#dashboard-and-historical-runs)
 to hide resolved historical cards while keeping their original evidence; do not
 relabel rejected work as a successful review.
@@ -371,7 +371,74 @@ PR repairs as well as enrolled initial deliveries.
 Fresh discovery restarts wait until recovered work advances. A fingerprint mismatch can be
 resolved by restoring the recorded checkout; do not discard its recovery history.
 `smoke` only accepts manual jobs; it cannot bypass reconciliation for delivery, feedback,
-feature-scheduled or autofix jobs. Manual-job interruptions retain their existing behavior.
+feature-scheduled or autofix jobs.
+
+### Recover a manual smoke job
+
+Use one persistent local database and a dedicated existing directory per independent
+workspace. Keep the config, database, adjacent lock and recovery JSON outside that
+tree. Keep manual work separate from delivery checkouts and Autofix scans. Use
+`partial_work = "preserve"` on every primary role. Manual jobs never run baseline
+Git, reset or clean. Preflight can select another eligible profile before launch.
+Once an attempt starts, even a constructor or sign-in failure requires inspection.
+
+1. Stop intake. Identify and drain the original coordinator, adapters, tools and
+   detached descendants across all historical paths. Preserve the directory,
+   conversation logs and findings. Verify exit independently **before planning**.
+   Wait out an active lease. Neither waiting nor this command stops a worker.
+2. From the original working directory, generate a private plan outside the workspace.
+   Use the same `--state-db` override on every command if you used one at launch.
+
+```bash
+oh-factory reconcile-interrupted -c examples/mixed.toml --project demo --job-id smoke-1 --plan > recovery.json
+```
+
+3. Inspect the saved operation, attempt, conversation (possibly null), workspace
+   and checkpoint. Inspect retained files and logs. Fill in `reason`, set
+   `worker_drain.confirmed` to true and supply nonempty `stopped_by` and `evidence`
+   inside `worker_drain`. Include how you verified the coordinator and descendants
+   stopped on all historical paths. Put useful retained observations in `findings`
+   as plain text without credentials. Leave generated identities unchanged.
+4. Apply once, then rerun the original `smoke` command with the same ID, task and
+   stages. A new conversation continues the preserved files and findings. Completed
+   stages, unknown authors, prior attempts, cooldowns and retry usage remain.
+
+```bash
+oh-factory reconcile-interrupted -c examples/mixed.toml --project demo --job-id smoke-1 --manifest recovery.json
+```
+
+A receipt reserves the directory and its ancestors and descendants until the next
+attempt starts, except between historical jobs sharing one directory (see upgrade cutover).
+Failed preflight leaves it available. If files changed, repeat the
+drain and inspection to replace the receipt. If application lost its acknowledgement,
+inspect `status` and the retained manual history before acting. Old plans cannot replay.
+
+**Reserved IDs.** IDs ending in `:issue-N` belong to delivery, so `smoke` refuses to create
+them. A manual job that already has such an ID keeps it: recover, resume or retire it with the
+commands above. `submit`, `tick` and feature workers refuse that issue with `JobOwnershipConflict`,
+even after the manual job completes or retires. Deliver the task from a new issue.
+
+**Upgrade cutover.** Any incomplete, unbound historical manual or brief job with a
+prior attempt blocks manual dispatch across the database, including new IDs. Repeat
+the procedure for each reported job. For `action=bind`, verify the configured directory
+is the original one, then set `historical_workspace` to true. Never infer this from
+today's config. Undispatched jobs can bind normally. Completed legacy jobs stay read-only.
+
+Several historical jobs can share one directory. Bind each with its own plan, historical
+confirmation and drain evidence, then resume them one at a time. Their receipts can coexist
+only when each job was bound through this cutover and the canonical path, device and inode
+match exactly. An unsettled attempt still blocks the others, as do parent, child, moved or
+replaced directories. New job IDs wait until every reservation on the directory clears. If
+one job changes files, the next stops with `WorkspaceDrainRequired`: drain, inspect and
+apply a fresh plan for that job, then rerun it. Retirement is not required.
+
+**Permanent retirement.** If the original location cannot be established, restored or
+fingerprinted, preserve the files. After draining all historical writers, generate a
+fresh plan with `--plan --retire`. Verify `action=retire`, document why binding or
+resumption is unsafe in `reason`, and attest the full drain as above. Apply with
+`--manifest` alone. Retirement uses saved evidence without inspecting the old tree,
+releases this reservation and permanently disables the ID. It leaves stages, files,
+attempts and budgets intact. Other unresolved jobs still gate admission.
 
 ### Recover a retained unusable review
 

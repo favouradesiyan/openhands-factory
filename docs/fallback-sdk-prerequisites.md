@@ -108,8 +108,9 @@ The SDK may retry a usage-limit `-32603` before returning it to the coordinator.
 
 On deliveries, coordinator retry, fallback and reset require proof that the failed attempt
 contributed nothing; otherwise the stage waits for an
-[operator-attested drain](writer-handoff-plan.md). The rest of this section describes proven
-handoffs and manual jobs, which do not have that gate.
+[operator-attested drain](writer-handoff-plan.md). Manual jobs allow eligible preflight fallback only
+before dispatch. SDK-internal retries and per-call fallback stay inside one operation.
+After a failed launch or turn, follow [manual recovery](usage.md#recover-a-manual-smoke-job).
 
 A fallback always starts a fresh conversation. By default the working tree is
 preserved and the new agent receives a handoff note. Every possibly contributing
@@ -122,7 +123,7 @@ repositories. Reset requires a clean tracked baseline without ignored/untracked
 residue; if residue survives cleanup, it blocks and retains the contributor ledger.
 Reset rejects submodules and checks for directories a baseline file would overwrite
 before running Git, so ignored work or nested repositories cannot be removed first.
-Use `preserve` for manual roots containing ignored `.venv` or `.oh-factory` state.
+Manual jobs require `preserve` and a separate state location.
 Only a verified complete reset discards failed attempts' identities while retaining
 the baseline's authors.
 New baselines record whether capture preceded the first attempt. A legacy baseline

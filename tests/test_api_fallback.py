@@ -25,12 +25,13 @@ class ApiConversation(StubConversation):
 
 def setup(tmp_path, monkeypatch, transport):
     monkeypatch.setattr("openhands.sdk.llm.llm.litellm_completion", transport)
+    (tmp_path / "manual").mkdir(exist_ok=True)
     cfg = FactoryConfig.model_validate({
         "state_db": str(tmp_path / "state.db"),
         "profiles": {name: {"kind": "api", "model": f"openai/{name}",
                            "api_key_env": f"{name.upper()}_KEY", **({"fallback": ["second", "third"]} if name == "first" else {})}
                      for name in ("first", "second", "third")},
-        "projects": {"demo": {"roles": {"implement": "first"}, "workspace": str(tmp_path),
+        "projects": {"demo": {"roles": {"implement": "first"}, "workspace": str(tmp_path / "manual"),
             "stages": [{"name": "implement", "role": "implement", "prompt": "{task}"}]}},
     })
     def factory(name, profile, env):

@@ -32,7 +32,7 @@ from oh_factory.executors import ApiExecutor
 from oh_factory.redaction import JSON_OMITTED, Redactor
 from oh_factory.state import StateStore
 
-from conftest import StubConversation
+from conftest import StubConversation, reconcile_manual
 from test_mixed_run import _factory
 from test_delivery import delivery
 
@@ -780,12 +780,13 @@ def test_default_acp_model_retry_does_not_reassign_or_force_reported_default(mix
     first = c.run_job('demo', 'retry', 'work')[0]
     assert first.status == 'blocked' and first.model == 'fake-default'
     cfg.profiles['codex'].command.pop()
+    reconcile_manual(cfg, store, 'retry')
     second = c.run_job('demo', 'retry', 'work')[0]
     assert second.status == 'completed' and second.model == 'fake-default'
     assert second.attempts == 2
-    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['fallback', 'blocked', 'completed']
+    assert [a['outcome'] for a in store.attempt_log('retry', 'implement')] == ['uncertain', 'blocked', 'reconciled', 'completed']
     events = [dict(r) for r in store.db.execute('SELECT * FROM stage_events ORDER BY at')]
-    assert [r['event'] for r in events] == ['started', 'fallback', 'blocked', 'started', 'finished']
+    assert [r['event'] for r in events] == ['started', 'blocked', 'started', 'finished']
     assert json.loads(events[-2]['data'])['model'] is None
     assert json.loads(events[-1]['data'])['model'] == 'fake-default'
     store.close()

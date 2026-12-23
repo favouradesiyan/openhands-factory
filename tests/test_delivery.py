@@ -629,7 +629,11 @@ def test_completed_review_without_input_sha_is_not_adopted(delivery):
 def test_saved_job_identity_is_validated(delivery):
     cfg, store, scm, agents, c = delivery
     store.seed_job("demo:issue-3", "demo", "an unrelated smoke task", [])
-    assert submit(delivery)["error_code"] == "SourceMismatch"
+    before = store.manual_snapshot("demo:issue-3")
+    with pytest.raises(StageBlocked) as refused:
+        submit(delivery)
+    assert refused.value.code == "JobOwnershipConflict"
+    assert store.delivery("demo:issue-3") is None and store.manual_snapshot("demo:issue-3") == before
     assert not agents.calls
 
 
