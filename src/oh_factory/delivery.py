@@ -944,7 +944,8 @@ class Delivery:
                 or any(not item.get("git") for item in self.store.interrupted_items(job_id, data))):
             return False
         marker = {"run_id": uuid.uuid4().hex, "operation": exc.operation, "at": time.time()}
-        if previous := data.get("git_timeout"):
+        previous = data.get("git_timeout")
+        if previous and previous["run_id"] != getattr(exc, "replaces", None):
             # A new run ID voids any attestation made before this timeout.
             marker["superseded"] = previous.pop("superseded", []) + [previous]
         data["git_timeout"] = marker
@@ -963,18 +964,37 @@ class Delivery:
             raise
 
     @contextmanager
-    def _post_author_git(self, data, lease):
+    def _baseline_git(self, data, lease, stage):
+        """Mark stage-baseline Git, saving an enrolled dispatch's retry proof with the marker."""
+        policy = data.get("initial_repair") if not data.get("draft_url") else None
+        if policy:
+            attempts = next(r.attempts for r in self.store.stages(lease.job_id) if r.stage == stage)
+            if attempts == policy["dispatch"]["after_attempt"]:
+                # Nothing started in this dispatch.
+                policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempts}
+            else:
+                # The coordinator checkpoints attempts only in the database. Copy that proof, never invent one.
+                saved = self.store.delivery(lease.job_id)["initial_repair"].get("clean_retry")
+                policy.pop("clean_retry", None)
+                if saved:
+                    policy["clean_retry"] = saved
+        with self._marked_git(data, lease, "stage-baseline"):
+            yield
+
+    @contextmanager
+    def _marked_git(self, data, lease, operation, author_finished=False):
         """Save the drain marker before Git runs: a killed coordinator cannot save one afterwards."""
         if data.get("git_timeout"):
             raise StageBlocked("interrupted Git needs an explicit drain", "WorkspaceDrainRequired")
-        marker = {"run_id": uuid.uuid4().hex, "operation": "post-author", "at": time.time(), "pending": True}
+        marker = {"run_id": uuid.uuid4().hex, "operation": operation, "at": time.time(), "pending": True}
         data["git_timeout"] = marker
         policy = (data.get("initial_repair") if not data.get("draft_url") else None) or {}
 
         def settle():
-            """The author finished and no Git is outstanding. A commit intent keeps its own dispatch."""
+            """No Git is outstanding. Only a finished author settles its dispatch; a commit intent keeps it."""
             del data["git_timeout"]
-            return None if policy.get("commit_intent") else policy.pop("dispatch", None)
+            if author_finished and not policy.get("commit_intent"):
+                return policy.pop("dispatch", None)
 
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
@@ -997,8 +1017,8 @@ class Delivery:
             yield
         except GitTimeout as exc:
             if exc.workspace == Path(data["workspace"]):
-                # Failure recording saves the exact subcommand; until then the saved marker still gates.
-                del data["git_timeout"]
+                # Failure recording replaces this marker with the exact subcommand; until then it still gates.
+                exc.replaces = marker["run_id"]
             raise
         except (StageBlocked, UnicodeDecodeError) as exc:
             # Git returned: its output is decoded only after it exits. A lost lease proves nothing,
@@ -1391,6 +1411,7 @@ class Delivery:
                     self.name, job_id, stage, prompt, workspace,
                     independent_from=peer, require_independent=stage.endswith("reviewer"), lease=lease,
                     code_review=stage == "diff_reviewer",
+                    baseline_guard=lambda: self._baseline_git(data, lease, stage),
                 )
             except Exception as exc:
                 if isinstance(exc, StateReconciliationError):
@@ -1430,7 +1451,7 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
-        with self._post_author_git(data, lease):
+        with self._marked_git(data, lease, "post-author", author_finished=True):
             if finding:
                 self._autofix().check_diff(finding, workspace, data["base_sha"])
             if data.get("initial_repair") and not data.get("draft_url"):
@@ -1786,7 +1807,8 @@ class Delivery:
             + f"\n\nExact commit: {sha}\nFinding:\n" + json.dumps(asdict(finding)), "PromptRedactionLimit")
         self.store.begin_run(verification_job, self.name, lease=lease)
         verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer", prompt,
-            workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease)
+            workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease,
+            baseline_guard=lambda: self._baseline_git(data, lease, "diff_reviewer"))
         self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
         self._gate(workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         # Verify provider truth again after the agent turn, before invalidating any role inputs.

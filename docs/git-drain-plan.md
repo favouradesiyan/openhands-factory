@@ -13,6 +13,11 @@ well as its helpers. The checkout lock is released and the lease expires, so a s
 commit, check, review and push beside the old Git. The second part of this change closes that gap for
 the factory's own Git between the author's return and the start of checks.
 
+The third part closes it for stage-baseline Git. With `partial_work = "reset"`, the coordinator runs
+`status`, `rev-parse`, `ls-tree`, `ls-files`, `reset --hard` and `clean -fd` at stage entry and after a
+failed attempt. That reset also ran before the failed attempt's retry or cooldown was saved, so an
+interruption lost both.
+
 ## Reuse survey
 
 | Surveyed | Decision |
@@ -20,13 +25,15 @@ the factory's own Git between the author's return and the start of checks.
 | Extensions stations and watchdog (see the [writer handoff survey](writer-handoff-plan.md)) | They do not own this coordinator's host Git processes |
 | SDK/Agent Server archive ([probe](sdk-169-archive-lifecycle.md)) | No shutdown proof for host Git children |
 | SDK 1.73.1 at `4193e0421bc7cc2de24375888e46ff2985fbf751` (source survey by the root maintainer session for #26, not a probe run) | Host Git is still outside the archive boundary, so an upgrade would not replace the marker |
+| SDK `main` at `6603614d36cdc36dd92a9dd5ced50da09edf9b9d`, 33 commits after 1.73.1 (source survey by the root maintainer session on 2026-12-23, not a probe run) | ACP close and confirmation changes do not manage host Git, so the marker is still needed; no upgrade |
 | Factory lease, checkout lock, fingerprint, `commit_intent`, repair ledgers | Reused unchanged |
 | Factory interrupted items, recovery gate, `reconcile-interrupted`, receipts | Extended with one item kind |
 
 New code is one typed exception (`GitTimeout`), one attribute on the existing `GitFailed` error that
 records whether a signal killed Git, one marker in the saved delivery, one context
 manager that records timeouts escaping the normal failure path, one that saves the marker before
-post-author Git, and one field in the existing `checkout_install` receipt. Only the coordinator knows
+post-author or stage-baseline Git, a small wrapper that saves an enrolled stage's retry proof with the
+baseline marker, and one field in the existing `checkout_install` receipt. Only the coordinator knows
 which directory it was about to install, or that it is about to run Git. There is no process manager,
 dependency, database schema, manifest format or configuration change.
 
@@ -49,8 +56,20 @@ dependency, database schema, manifest format or configuration change.
 - If the clearing save fails, both the marker and the dispatch are kept, so a drain is needed.
 - With the dispatch settled, `retry` can re-plan changed requirements. It still needs a clean checkout
   at the owned HEAD and consumes a repair round.
-- A timeout inside that step replaces its own pending marker with the exact subcommand, so there is
-  one item to reconcile. A later timeout keeps an earlier crashed marker under `superseded`.
+- A timeout inside a marked step replaces its own pending marker with a new run ID and the exact
+  subcommand, so there is one item to reconcile. The pending marker gates until that save. A later
+  timeout keeps an earlier crashed marker under `superseded`.
+- Stage-baseline Git uses the same pending marker with the operation `stage-baseline`, for delivery
+  stages and for the feedback verifier, whose marker is saved on the parent delivery. The saved
+  `dispatch` stays, because no author has finished. A baseline that needs no Git saves no marker.
+- After a failed attempt, the retry or fallback record and any cooldown are saved before the reset. If
+  that save fails, no reset runs. If the reset fails, the record stays: the used retry is not granted
+  again, and a cooling profile is skipped until its cooldown expires.
+- For an enrolled delivery, the save that opens a baseline marker also carries the stage's
+  no-contribution proof. If nothing has started since the dispatch, it records that. Otherwise it
+  copies the proof already in the database, or none; it never creates one for a started attempt.
+- `partial_work = "reset"` in a manual job gets the same record-before-reset order but no marker,
+  because it has no delivery record or lease. Discovery never resets.
 - If an interrupted stage or check already gates the delivery, no Git item is added.
 - Another Git timeout replaces the run ID, which voids earlier manifests. The old marker is kept
   under `superseded`.
@@ -80,9 +99,18 @@ dependency, database schema, manifest format or configuration change.
 ## Limits
 
 - The drain is an operator attestation. Nothing here finds or stops a helper.
-- Only post-author Git saves its marker in advance. A coordinator crash, lost lease or failed save
-  during other Git in the delivery checkout can still leave no marker. This includes the baseline
-  reset and clean, checks on the installed checkout, later reads and bundling for a push.
+- Only post-author and stage-baseline Git save a marker in advance. A coordinator crash, lost lease or
+  failed save during other Git in the delivery checkout can still leave no marker. This includes checks
+  on the installed checkout, later reads and bundling for a push. Manual jobs are never marked.
+- If the coordinator dies after a failed between-attempts reset has blocked an enrolled stage, but
+  before the delivery is saved, the stage stays blocked even after a successful drain, with nothing
+  left to reconcile. An ordinary refusal there, whose marker was already cleared, ends the same way.
+  The recovery rule is not widened. Stage entry does not have this problem.
+- An enrolled delivery is also stuck if the coordinator dies after a non-contributing attempt is
+  settled but before its retry or fallback record is saved. No reset has started at that point.
+- If no attempt has started in a stage, resuming does not reset an already captured baseline again.
+  Inspect the tree for late helper output before attesting.
+- A later reset can delete late untracked output. Preserve it outside the checkout before planning.
 - An enrolled delivery whose coordinator dies after the author's completion is saved, but before the
   pending marker is saved, stays blocked with no item to reconcile. The same happens if both the
   opening save and the save that records its failure fail before either is stored.
@@ -95,7 +123,7 @@ dependency, database schema, manifest format or configuration change.
   ordinary error, its surviving children are not noticed. While verifying a prepared checkout, a
   signal-killed Git still counts as returned and clears `unverified`. Other Git without an advance
   marker still records a signal as an ordinary `GitFailed`.
-- After an unexpected error in post-author Git, the saved code is that error's own. The next `submit`
+- After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts before the lease is held are not recorded. This includes polling and the first read that
   `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
@@ -115,7 +143,6 @@ dependency, database schema, manifest format or configuration change.
 - Receipts saved by older versions have no `unverified` marker, and older versions ignore it. Inspect
   blocked installations before upgrading or downgrading.
 - Timeouts saved by older versions are not converted. Inspect those deliveries before upgrading.
-- An enrolled reset that times out after a proven no-contribution attempt can stay blocked.
 
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) stays open and unattended
 publication stays blocked. Worker shutdown proof, Docker teardown and live handoff acceptance are
@@ -130,4 +157,8 @@ filter keep running, for zero-budget, published-repair and enrolled deliveries. 
 real Git while its filter keeps running. Injected save, lease and interrupt failures cover the marker's
 other transitions. Resumes after a failed opening save and after a returned Git failure are covered for
 zero-budget and enrolled deliveries, and a finished author without a marker is shown to stay blocked.
-Neither file exercises a live provider, tracker or Docker runtime.
+`tests/test_baseline_drain.py` kills a real coordinator and then its real `git reset`, leaving only a
+smudge filter alive, for zero-budget and enrolled deliveries. Injected interrupts, timeouts, save
+failures and lease losses cover both baseline windows, retry and cooldown records, the retry proof, the
+feedback verifier, a manual job and the documented blocked-stage limit.
+None of these files exercises a live provider, tracker or Docker runtime.

@@ -137,7 +137,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
 | `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
-| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. If that `submit` reports `WorkspaceDrainRequired` with a `post-author` item, a signal killed Git and its helpers may still be running: follow the [Git steps](#local-git-timeouts). Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
+| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. If that `submit` reports `WorkspaceDrainRequired` with a `post-author` or `stage-baseline` item, a signal killed Git and its helpers may still be running: follow the [Git steps](#local-git-timeouts). Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
 | `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). A timed-out new clone or prepared checkout needs no drain: retry `submit`, which clones into a new directory. Leave the abandoned `*-checkout-*` directory alone until its helpers exit. Only writes inside that directory are isolated; if a helper can write to sibling, absolute or shared paths, stop it before retrying. If the replacement is refused, `status` shows the new code: fix that cause, then run `submit`; `tick` does not resume an ordinary delivery. `tick` may keep retrying an Autofix delivery that still qualifies for a source refresh, and each new clone uses more disk space, so stop intake while you fix it. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
 | `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
@@ -302,8 +302,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
-These steps also cover a coordinator that died during post-author Git, and post-author Git that was
-itself killed by a signal.
+These steps also cover a coordinator that died during post-author or stage-baseline Git, and such Git
+that was itself killed by a signal.
 
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
    smudge filters, diff drivers and fsmonitor hooks. Killing Git does not stop them.
@@ -320,9 +320,19 @@ itself may still be running, not only its helpers. If the coordinator was killed
 until its lease expires. The first error shown can be the original one, such as `OSError`; the next
 `submit` reports `WorkspaceDrainRequired`. A commit that already finished is kept and reused.
 
-An enrolled delivery can still report `WorkspaceDrainRequired` after its author finished, with no item
-to reconcile. Its coordinator died before the marker was saved, or an older version stopped it. There
-is no manifest route: preserve its checkout and history, and do not edit the database to release it.
+The operation `stage-baseline` means that Git was capturing or restoring the baseline for
+`partial_work = "reset"`; a timeout shows the exact subcommand, such as `reset` or `clean`. The tree
+can be partly restored. Preserve late output outside the checkout before planning, because the next
+reset can delete untracked files. For an enrolled delivery, also restore a clean tree at its owned
+HEAD; otherwise the next `submit` stops with `DirtyWorkspace`. If no agent has run in that stage yet,
+the next `submit` may not reset the tree again, so inspect it yourself. The used retry and any
+cooldown were saved before the reset and still apply.
+
+An enrolled delivery can still report `WorkspaceDrainRequired` with no item to reconcile. Its
+coordinator died before a finished author's marker was saved, before a failed attempt was recorded,
+or between blocking a stage after a failed reset and saving the delivery; or an older version stopped
+it. The last case can remain after a successful drain. There is no manifest route: preserve its
+checkout and history, and do not edit the database to release it.
 
 If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
 those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.
