@@ -498,7 +498,7 @@ class StateStore:
                 # Resubmission parses all retries before filtering by profile and epoch.
                 try:
                     retry = json.loads(entry["detail"])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, RecursionError):
                     return False
                 if (not isinstance(retry, dict) or not isinstance(retry.get("profile"), str) or not retry["profile"]
                         or type(retry.get("repair", 0)) is not int

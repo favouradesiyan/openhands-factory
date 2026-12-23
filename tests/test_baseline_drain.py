@@ -384,7 +384,9 @@ def test_historical_block_requires_current_baseline_and_proof(delivery, expire, 
         assert delivery[1].delivery(JOB)["initial_repair"]["dispatch"] == policy["dispatch"]
 
 
-@pytest.mark.parametrize("case", ["infinite", "stalled", "malformed", "missing-profile", "other-revision", "valid"])
+@pytest.mark.parametrize("case", [
+    "infinite", "stalled", "malformed", "deeply-nested", "missing-profile", "other-revision", "valid",
+])
 def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch, case):
     prepare_reset(delivery, "enrolled")
     cfg, store, _, agents, _ = delivery
@@ -406,10 +408,12 @@ def test_historical_fallback_checks_earlier_retry(delivery, expire, monkeypatch,
     policy["dispatch"] = {"stage": "implementer", "after_attempt": 0}
     store.save_delivery(JOB, saved)
     if case != "valid":
+        depth = 10_000
         detail = {
             "infinite": '{"profile": "implementer", "not_before": 1e999}',
             "stalled": '{"profile": "implementer", "not_before": 1e100}',
             "malformed": "{",
+            "deeply-nested": '{"profile": "implementer", "not_before": ' + "[" * depth + "0" + "]" * depth + "}",
             "missing-profile": '{"not_before": 0}',
             "other-revision": '{"profile": "implementer", "initial_revision": 1, "not_before": 1e999}',
         }[case]
