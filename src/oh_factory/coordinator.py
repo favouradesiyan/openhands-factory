@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from pathlib import Path
 
+from . import manual
 from .auth import check_profile
 from .config import AcpProfile, ApiProfile, FactoryConfig, Profile
 from .errors import ConfigError, StageBlocked, StateReconciliationError
@@ -19,7 +20,15 @@ from .environment import agent_environment, check_environment, git_environment
 from .redaction import is_secret_key, outbound_redactor
 from .fallback import ProviderFailure, FALLBACK_CODES, PROVIDER_REASONS, conflicts, safe_failure
 
+REVIEW_PEERS = {"plan_reviewer": "planner", "diff_reviewer": "implementer", "review": "implement"}
+
 ExecutorFactory = Callable[[str, Profile, Mapping[str, str]], Executor]
+
+
+def _ownership(lease):
+    if lease is None or isinstance(lease, manual.ManualLease):
+        return lease
+    return lease.job_id, lease.owner
 
 
 def default_executor_factory(name: str, profile: Profile, env: Mapping[str, str]) -> Executor:
@@ -121,87 +130,65 @@ class Coordinator:
         project = self.config.projects.get(project_name)
         if project is None:
             raise ConfigError(f"unknown project {project_name!r}")
-        existing = self.store.job(job_id)
-        if existing and existing["project"] != project_name:
-            raise ConfigError(
-                f"job {job_id!r} belongs to project {existing['project']!r}"
-            )
-        stored = [r.stage for r in self.store.stages(job_id)]
-        configured = [s.name for s in project.stages]
-        if stored and stored != configured:
-            raise ConfigError(
-                f"job {job_id!r} was started with stages {stored}, but the config now "
-                f"has {configured}. Use a new job id after changing the stage sequence."
-            )
-        self.store.seed_job(
-            job_id,
-            project_name,
-            task,
-            [
-                {
-                    "stage": s.name,
-                    "role": s.role,
-                    "profile": project.roles[s.role].profile,
-                    "model": project.roles[s.role].model
-                    or getattr(self.config.profiles[project.roles[s.role].profile], "model", None),
-                }
-                for s in project.stages
-            ],
-            source_kind="manual", manual=True,
-        )
-        stored_task = self.store.job(job_id)["task"]
-        if stored_task != task:
-            raise ConfigError(
-                f"job {job_id!r} already exists with a different task; "
-                f"use a new job id or the original task text"
-            )
-        self.store.reconcile_model_identity(job_id)
-        rows = self.store.stages(job_id)
-        if not rows or not all(r.status == "completed" for r in rows):
-            self.store.begin_run(job_id, project_name)
-        workspace = Path(project.workspace).expanduser().resolve()
-        rows = {r.stage: r for r in self.store.stages(job_id)}
-        previous: StageRow | None = None
-        for stage in project.stages:
-            row = rows[stage.name]
-            try:
-                peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
-                             "review": "implement"}.get(stage.role)
-                peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
-                authors = self.store.contributing_models(job_id, peers[-1].stage) if peers else None
-                if row.status == "completed":
-                    self.execute_stage(project_name, job_id, stage.name, "", workspace,
-                                       independent_from=authors, require_independent=bool(peer_role))
-                    previous = row
-                    continue
-                prompt = render(
-                    stage.prompt, task=task,
-                    previous_stage=previous.stage if previous else "",
-                    previous_output=(previous.output or "") if previous else "",
-                )
-                self.execute_stage(project_name, job_id, stage.name, prompt, workspace,
-                    independent_from=authors,
-                    require_independent=bool(peer_role))
-            except StateReconciliationError:
-                raise
-            except StageBlocked as exc:
-                if exc.code == "LeaseLost":
+        if not self.store.is_manual(job_id):
+            raise ConfigError("job ID is reserved for delivery/feedback/autofix; use submit or "
+                              "reconcile-interrupted, or a manual ID not ending in :issue-N")
+        with manual.admission(self.store, job_id, project.lease_seconds) as lease:
+            existing = self.store.job(job_id)
+            if existing and existing["project"] != project_name:
+                raise ConfigError(f"job {job_id!r} belongs to project {existing['project']!r}")
+            if existing and existing["task"] != task:
+                raise ConfigError(f"job {job_id!r} already exists with a different task; use the original task text")
+            rows = self.store.stages(job_id)
+            if rows and [(r.stage, r.role) for r in rows] != [(s.name, s.role) for s in project.stages]:
+                raise ConfigError("use a new job id after changing the stage sequence")
+            if lease.record and lease.record["retired"]:
+                raise ConfigError("retired manual job cannot resume")
+            if lease.record and lease.record["operation"]:
+                raise manual.drain(job_id, "unsettled manual writer")
+            if rows and all(r.status == "completed" for r in rows):
+                models = self.store.completed_models(job_id, lease)
+                authors = {}
+                for row in rows:
+                    peer = REVIEW_PEERS.get(row.role)
+                    self._validate_cached(models[row.stage], authors.get(peer), bool(peer))
+                    authors[row.role] = models[row.stage]
+                if lease.record:
+                    self.store.finish_run(job_id, "completed", lease=lease)
+                return rows
+            if self.store.legacy_manual(job_id):
+                raise manual.drain(job_id, "unbound legacy work requires binding or retirement")
+            binding = manual.workspace(self.config, self.store, project_name, lease)
+            stages = []
+            for stage in project.stages:
+                role = project.roles[stage.role]
+                profile = self.config.profiles[role.profile]
+                if isinstance(profile, AcpProfile) and profile.partial_work == "reset":
+                    raise ConfigError("manual jobs require partial_work=preserve. Use gated delivery for reset")
+                stages.append(dict(stage=stage.name, role=stage.role, profile=role.profile,
+                                   model=role.model or profile.model))
+            self.store.seed_job(job_id, project_name, task, stages, source_kind="manual",
+                                manual=True, lease=lease, binding=binding)
+            self.store.reconcile_model_identity(job_id, lease=lease)
+            self.store.begin_run(job_id, project_name, lease=lease)
+            previous = None
+            for stage in project.stages:
+                prompt = render(stage.prompt, task=task, previous_stage=previous.stage if previous else "",
+                                previous_output=(previous.output or "") if previous else "")
+                try:
+                    previous = self.execute_stage(project_name, job_id, stage.name, prompt, Path(binding["path"]),
+                        independent_from=[], require_independent=stage.role in REVIEW_PEERS, lease=lease)
+                except StateReconciliationError:
                     raise
-                self.store.block(job_id, stage.name, exc.code, str(exc),
-                                 no_retained_work=getattr(exc, "no_retained_work", False))
-                break
-            except Exception as exc:  # persist, then stop: one stage at a time
-                self.store.block(
-                    job_id, stage.name, type(exc).__name__, f"{type(exc).__name__}: {exc}",
-                    no_retained_work=getattr(exc, "no_retained_work", False)
-                )
-                break
-            previous = next(r for r in self.store.stages(job_id) if r.stage == stage.name)
-        rows = self.store.stages(job_id)
-        blocked = next((r for r in rows if r.status == "blocked"), None)
-        self.store.finish_run(job_id, "blocked" if blocked else "completed",
-                              blocked.error_code if blocked else None, blocked.error if blocked else None)
-        return rows
+                except Exception as exc:
+                    if (getattr(exc, "code", None) == "LeaseLost"
+                            or any(r.stage == stage.name and r.status == "completed" for r in rows)):
+                        raise
+                    return self.store.stages(job_id)
+            rows = self.store.stages(job_id)
+            if rows and all(r.status == "completed" for r in rows) and not lease.record["operation"]:
+                self.store.finish_run(job_id, "completed", lease=lease)
+            return rows
 
     def execute_stage(self, project_name, job_id, stage, prompt, workspace,
                       independent_from=None, require_independent=False, lease=None,
@@ -210,7 +197,8 @@ class Coordinator:
                       baseline_guard=nullcontext, _baseline_failure=None):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
-        self.store.reconcile_model_identity(job_id, lease=(lease.job_id, lease.owner) if lease else None)
+        ownership = _ownership(lease)
+        self.store.reconcile_model_identity(job_id, lease=ownership)
         try:
             return self._execute_stage(project_name, job_id, stage, prompt, workspace,
                                        independent_from, require_independent, lease,
@@ -219,7 +207,10 @@ class Coordinator:
                                        baseline_guard=baseline_guard, _baseline_failure=_baseline_failure)
         except StateReconciliationError:
             raise
-        except Exception as exc:
+        except BaseException as exc:
+            if not isinstance(exc, Exception) and not (
+                    isinstance(lease, manual.ManualLease) and lease.record["operation"]):
+                raise
             code = getattr(exc, "code", type(exc).__name__)
             if code == "LeaseLost":
                 raise
@@ -229,9 +220,11 @@ class Coordinator:
                     lease.check()
                 self.store.block_run(job_id, stage, code, error,
                                      no_retained_work=getattr(exc, "no_retained_work", False),
-                                     lease=(lease.job_id, lease.owner) if lease else None,
+                                     lease=ownership,
                                      baseline_after_attempt=_baseline_failure[0] if _baseline_failure else None)
             except Exception as failure:
+                if isinstance(lease, manual.ManualLease) and getattr(failure, "code", None) != "LeaseLost":
+                    raise StateReconciliationError("cannot confirm manual failure checkpoint") from failure
                 if not _baseline_failure or getattr(failure, "code", None) == "LeaseLost":
                     raise
                 raise StateReconciliationError("cannot confirm baseline block") from failure
@@ -246,8 +239,7 @@ class Coordinator:
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
         if require_independent:
-            peer_role = {"plan_reviewer": "planner", "diff_reviewer": "implementer",
-                         "review": "implement"}.get(row.role)
+            peer_role = REVIEW_PEERS.get(row.role)
             peers = [r for r in self.store.stages(job_id) if r.role == peer_role and r.seq < row.seq]
             if peers:
                 forbidden.update(self.store.contributing_models(job_id, peers[-1].stage))
@@ -265,11 +257,10 @@ class Coordinator:
                         or row.conversation_id == independent_conversation)):
                     raise StageBlocked("cached discovery lacks independent runtime provenance", "ModelConflict")
             models = self.store.contributing_models(job_id, stage)
-            if any(not isinstance(m, str) or not m.strip() for m in models):
-                raise StageBlocked("saved stage lacks verified effective-model evidence", "ModelIdentityMissing")
-            if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
-                raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
+            self._validate_cached(models, forbidden, require_independent)
             return row
+        if not isinstance(lease, manual.ManualLease) and self.store.manual(job_id):
+            raise StageBlocked("manual dispatch requires run_job admission", "LeaseLost")
         if row.status == "running":
             self.store.mark_interrupted(job_id, stage, lease=lease)
             # An interrupted turn may have contributed work without returning identity evidence.
@@ -306,7 +297,7 @@ class Coordinator:
         persistence_dir = Path(self.store.path).parent / "conversations" \
             if self.store.path != ":memory:" else None
         env = self.project_environment(project_name)
-        reset = (executor_factory is None and isinstance(primary, AcpProfile)
+        reset = (not isinstance(lease, manual.ManualLease) and executor_factory is None and isinstance(primary, AcpProfile)
                  and primary.partial_work == "reset" and not preserved)
         defer_assignment = (discovery_retry and stage == "verifier" and executor_factory
                             and require_effective_model and independent_conversation)
@@ -317,7 +308,7 @@ class Coordinator:
         repair_epoch = len(delivery.get("repairs", []))
         initial_epoch = len(delivery.get("initial_repair", {}).get("receipts", []))
         last_error = None
-        ownership = (lease.job_id, lease.owner) if lease else None
+        ownership = _ownership(lease)
         enrolled = (_baseline_failure is not None and initial and initial.get("version") == 2
                     and not delivery.get("repair") and lease and lease.job_id == job_id)
         checkpointed = False
@@ -351,7 +342,8 @@ class Coordinator:
                     lease.check()
                 executor = None
                 entered = False
-                attempt = None
+                attempt = result = None
+                dispatching = False
                 try:
                     handoff = row.attempts or retry or name != assignment.profile
                     attempt_prompt = prompt + (
@@ -365,6 +357,9 @@ class Coordinator:
                                            "InitialRepairHistoryTooLarge")
                     if not self.skip_preflight and executor_factory is None:
                         check_profile(name, profile, self.env)
+                    if isinstance(lease, manual.ManualLease):
+                        manual.workspace(self.config, self.store, project_name, lease)
+                    dispatching = True
                     attempt = self.store.start_attempt(job_id, stage, profile=name, lease=lease)
                     no_retained_work = False
                     with agent_environment(env):
@@ -433,6 +428,30 @@ class Coordinator:
                     exc.dispatch_no_contribution = dispatch_no_contribution
                     if lease:
                         lease.check()
+                    if isinstance(lease, manual.ManualLease) and dispatching:
+                        if not isinstance(exc, Exception) and (attempt is None or not lease.record["operation"]):
+                            raise
+                        if attempt is None:
+                            raise StateReconciliationError("cannot confirm attempt start. Reopen the job") from cause
+                        if not lease.record["operation"]:
+                            raise StateReconciliationError("cannot confirm completion. Reopen the job") from cause
+                        metadata = getattr(exc, "stage_metadata", None)
+                        if result is not None:
+                            lease.failed_result = vars(result)
+                        if isinstance(exc, ProviderFailure) and exc.code in PROVIDER_REASONS:
+                            now = time.time()
+                            if exc.reset_at and exc.reset_at > now:
+                                lease.cooldown = (name, exc.code, exc.reset_at)
+                            elif isinstance(profile, AcpProfile):
+                                lease.cooldown = (name, exc.code, now + profile.cooldown)
+                        if metadata is not None:
+                            lease.failure_metadata = metadata
+                            try:
+                                self._record_metadata(job_id, stage, name, metadata, lease=lease)
+                            except Exception as save_error:
+                                if getattr(save_error, "code", None) == "LeaseLost":
+                                    raise
+                        raise exc
                     if hasattr(exc, "stage_metadata"):
                         self._record_metadata(job_id, stage, name, exc.stage_metadata, lease=lease)
                         if exc.stage_metadata.get("contributed") is False:
@@ -521,6 +540,15 @@ class Coordinator:
         error.no_retained_work = no_retained_work
         error.dispatch_no_contribution = dispatch_no_contribution
         raise error
+
+    @staticmethod
+    def _validate_cached(models, forbidden, require_independent):
+        if require_independent and (not forbidden or None in forbidden):
+            raise StageBlocked("author has missing effective-model evidence", "ModelIdentityMissing")
+        if any(not isinstance(m, str) or not m.strip() for m in models):
+            raise StageBlocked("saved stage lacks verified effective-model evidence", "ModelIdentityMissing")
+        if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
+            raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
 
     def _record_metadata(self, job_id, stage, name, metadata, *, lease=None):
         for fallback in metadata.get("fallbacks", []):

@@ -80,8 +80,8 @@ There is no process manager, dependency, database schema, manifest format or con
 - For an enrolled delivery, the save that opens a baseline marker also carries the stage's
   no-contribution proof. If nothing has started since the dispatch, it records that. Otherwise it
   copies the proof already in the database, or none; it never creates one for a started attempt.
-- `partial_work = "reset"` in a manual job gets the same record-before-reset order but no marker,
-  because it has no delivery record or lease. Discovery never resets.
+- Manual jobs now reject `partial_work = "reset"` before dispatch and use
+  [manual recovery](usage.md#recover-a-manual-smoke-job). Discovery never resets.
 - If an interrupted stage or check already gates the delivery, no Git item is added.
 - Another Git timeout replaces the run ID, which voids earlier manifests. The old marker is kept
   under `superseded`.

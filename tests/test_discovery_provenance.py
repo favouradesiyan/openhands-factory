@@ -431,6 +431,10 @@ def test_lossy_events_block(monkeypatch, acp_profile, phase, tmp_path):
             return SimpleNamespace(run_stage=fail)
 
         job = str(index)
+        # Independent manual probes need disjoint roots while earlier attempts are uncertain.
+        root = tmp_path / f"probe-{index}"
+        root.mkdir()
+        cfg.projects["demo"].workspace = str(root)
         row, = Coordinator(cfg, store, build, skip_preflight=True).run_job("demo", job, "task")
         assert built == ["primary"] and row.status == "blocked" and row.attempts == 1
         assert not row.fallback_reason and not store.circuits()

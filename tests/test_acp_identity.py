@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from conftest import fixture_command
+from conftest import fixture_command, reconcile_manual
 from oh_factory.config import AcpProfile
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
@@ -78,6 +78,10 @@ def test_pre_prompt_quota_error_keeps_fallback_and_empty_author_ledger(tmp_path,
     cfg = config(tmp_path, "--verify-usage-limit")
     store = StateStore(cfg.state_db)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.error_code == "UsageLimit" and json.loads(row.models) == []
+    assert not [e for e in acp_log() if "prompt" in e]
+    reconcile_manual(cfg, store)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed" and row.profile == "fallback"
     assert json.loads(row.models) == ["fallback-model"]
     assert store.circuit("primary")
@@ -133,9 +137,10 @@ def test_unknown_raw_update_remains_unknown_after_healthy_retry(tmp_path, acp_lo
     assert first.status == "blocked" and first.error_code == "ModelIdentityMissing"
     assert json.loads(first.models) == ["primary-model", None]
     cfg.profiles["primary"].command = fixture_command()
+    reconcile_manual(cfg, store)
     second = coordinator.run_job("demo", "j", "task")[0]
     assert second.status == "completed" and json.loads(second.models) == ["primary-model", None]
-    assert (tmp_path / "partial.txt").read_text() == "retained partial work\n"
+    assert (tmp_path / "manual" / "partial.txt").read_text() == "retained partial work\n"
     store.seed_job("j", "demo", "task", [dict(stage=name, role=name, profile="fallback")
                                            for name in ("implement", "review")])
     with pytest.raises(StageBlocked) as failure:
@@ -166,17 +171,21 @@ def test_preselection_notification_cannot_be_hidden_by_quota(tmp_path, acp_log):
     assert not [e for e in acp_log() if "prompt" in e]
 
 
-def test_selection_transient_uses_configured_retry_budget_before_fallback(tmp_path, acp_log, monkeypatch):
+def test_selection_transient_requires_drain_before_fallback(tmp_path, acp_log, monkeypatch):
     monkeypatch.setattr("time.sleep", lambda delay: None)
     cfg = config(tmp_path, "--verify-transient")
     cfg.profiles["primary"].num_retries = 2
     store = StateStore(cfg.state_db)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "blocked" and row.attempts == 1
+    assert not [e for e in acp_log() if "prompt" in e]
+    reconcile_manual(cfg, store)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed" and row.profile == "fallback"
-    assert row.attempts == 4
+    assert row.attempts == 2
     assert [e["model"] for e in acp_log() if "prompt" in e] == ["fallback-model"]
     assert json.loads(row.models) == ["fallback-model"]
-    assert len([r for r in store.attempt_log("j", "implement") if r["outcome"] == "retry"]) == 2
+    assert len([r for r in store.attempt_log("j", "implement") if r["outcome"] == "retry"]) == 0
 
 
 def test_provider_prefix_conflict_blocks_before_inference(tmp_path, acp_log):

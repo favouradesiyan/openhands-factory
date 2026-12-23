@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from acp.exceptions import RequestError
 
+from conftest import reconcile_manual
 from oh_factory import cli
 from oh_factory.coordinator import Coordinator
 from oh_factory.dashboard import Dashboard
@@ -39,7 +40,7 @@ def test_restart_expiry_and_overlap(tmp_path, monkeypatch, capsys, reset):
     built = []
     failure = ProviderFailure("PRIVATE", "UsageLimit", reset_at=reset)
     row, = scripted(cfg, store, built, [failure]).run_job("demo", "j", "task")
-    assert row.fallback_reason == "UsageLimit: primary: provider usage limit reached"
+    assert row.error_code == "UsageLimit" and row.error == "primary: provider usage limit reached"
     expiry = 200 if reset == 200 else 1000
     store.trip_circuit("j", "implement", "primary", "UsageLimit", 150)
     assert store.circuit("primary")["unavailable_until"] == expiry
@@ -47,7 +48,8 @@ def test_restart_expiry_and_overlap(tmp_path, monkeypatch, capsys, reset):
     store = StateStore(cfg.state_db)
     built.clear()
     other = scripted(cfg, store, built, [])
-    row, = other.run_job("demo", "other", "task")
+    reconcile_manual(cfg, store)
+    row, = other.run_job("demo", "j", "task")
     assert built == ["fallback"] and row.profile == "fallback"
     assert "unavailable until" in row.fallback_reason and row.fallback_reason.endswith("(UsageLimit)")
     monkeypatch.setattr(cli, "load_config", lambda _: cfg)
@@ -65,22 +67,18 @@ def test_retry_restart_preserves_wait_and_primary(tmp_path, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: clock[0])
     built = []
     store = StateStore(cfg.state_db)
-    first = scripted(cfg, store, built, [ProviderFailure("PRIVATE", "ProviderUnavailable",
-                                                       transient=True, retry_after=9)])
-    def interrupt(delay, lease):
-        assert delay == 9
-        raise KeyboardInterrupt
-    first._wait = interrupt
-    with pytest.raises(KeyboardInterrupt):
-        first.run_job("demo", "j", "task")
-    assert not store.circuits() and "PRIVATE" not in "\n".join(store.db.iterdump())
+    # Retained retry accounting from a pre-cutover attempt survives migration.
+    store.seed_job("j", "demo", "task", [dict(stage="implement", role="implement", profile="primary")])
+    store.start_attempt("j", "implement")
+    store.log_attempt("j", "implement", "retry", json.dumps(dict(profile="primary", not_before=109)))
+    reconcile_manual(cfg, store)
     store.close()
     clock[0] += 3
     again = scripted(cfg, StateStore(cfg.state_db), built, [])
     waits = []
     again._wait = lambda delay, lease: waits.append(delay)
     assert again.run_job("demo", "j", "task")[0].profile == "primary"
-    assert waits == [6] and built == ["primary", "primary"]
+    assert waits == [6] and built == ["primary"]
 
 
 @pytest.mark.parametrize("lost", [False, True])
@@ -144,12 +142,12 @@ def test_terminal_safe_failure(tmp_path, unknown):
     runner = scripted(cfg, store, built, [failure] * 3)
     runner._wait = lambda *_: None
     row, = runner.run_job("demo", "j", "task")
-    assert row.status == "blocked" and len(built) == (1 if unknown else 3)
+    assert row.status == "blocked" and built == ["primary"]
     assert bool(store.circuits()) != unknown
     if not unknown:
-        assert row.fallback_reason == "ProviderUnavailable: primary: provider unavailable"
+        assert row.error_code == "ProviderUnavailable" and row.error == "primary: provider unavailable"
         assert [json.loads(r["detail"])["backoff"] for r in store.attempt_log("j", "implement")
-                if r["outcome"] == "retry"] == [1, 2]
+                if r["outcome"] == "retry"] == []
     assert "PRIVATE" not in "\n".join(store.db.iterdump())
     assert "PRIVATE" not in repr(Dashboard(cfg, cfg.state_db).snapshot())
 

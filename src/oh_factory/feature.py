@@ -498,6 +498,7 @@ class FeatureFactory:
                         continue
                     issue = self.c.scm(task["project"]).get_issue(task["issue"])
                     try:
+                        self.store.check_delivery_id(f"{task['project']}:issue-{task['issue']}")
                         self.admit(feature_id, key, issue)
                         if not issue.open or self._project(task["project"]).ready_label not in issue.labels:
                             raise StageBlocked("child ready label is required", "IneligibleIssue")

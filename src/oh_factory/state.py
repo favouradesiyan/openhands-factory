@@ -10,11 +10,13 @@ import sqlite3
 import time
 import uuid
 from copy import deepcopy
-from threading import local
+from threading import Lock, local
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import ConfigError, StageBlocked, StateReconciliationError
+from .manual import ManualLease, drain
 from .fallback import PROVIDER_REASONS, timing
 
 MAX_WAIT_INTERVAL = 30
@@ -46,6 +48,8 @@ def _reservation(lease):
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS manual_database (singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS manual_jobs (job_id TEXT PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS stage_baselines (
     job_id TEXT NOT NULL, stage TEXT NOT NULL, sha TEXT NOT NULL,
     models TEXT NOT NULL DEFAULT '[]', captured_attempt INTEGER, PRIMARY KEY(job_id,stage)
@@ -179,7 +183,9 @@ class StageRow:
 
 class StateStore:
     def __init__(self, path: str | Path):
-        self.path = str(path)
+        self.path = str(path) if str(path) == ":memory:" else str(Path(path).resolve())
+        if self.path == ":memory:":
+            self.manual_lock = Lock()
         self._guards = local()
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -202,6 +208,8 @@ class StateStore:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN models TEXT NOT NULL DEFAULT '[]'")
         if "captured_attempt" not in {r[1] for r in self.db.execute("PRAGMA table_info(stage_baselines)")}:
             self.db.execute("ALTER TABLE stage_baselines ADD COLUMN captured_attempt INTEGER")
+        if not self.db.execute("SELECT 1 FROM manual_database").fetchone():
+            self.db.execute("INSERT OR IGNORE INTO manual_database VALUES (1,?)", (str(uuid.uuid4()),))
         self.db.commit()
 
     @staticmethod
@@ -252,6 +260,7 @@ class StateStore:
     def stage_metadata(self, job_id, stage, metadata, *, lease=None):
         with self.db:
             self._owned(lease, job_id)
+            self._manual_attempt(lease, job_id, stage)
             row = self.db.execute("SELECT models FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
             models = json.loads(row[0] or "[]")
@@ -261,7 +270,7 @@ class StateStore:
                     if model not in models:
                         models.append(model)
             # A proven no-turn failure is settled with the state restart uses to interpret it.
-            settle = "pending" if metadata.get("contributed", True) is False else None
+            settle = "pending" if metadata.get("contributed", True) is False and not isinstance(lease, ManualLease) else None
             self.db.execute(
                 "UPDATE stages SET profile=coalesce(?,profile), model=?, models=?, tokens=?, cost=?,"
                 " model_identity_source=?,"
@@ -280,12 +289,13 @@ class StateStore:
         except Exception as exc:
             raise StateReconciliationError(f"Identity reconciliation did not complete: {exc}") from exc
 
-    def _reconcile_model_identity(self, job_id, *, lease=None):
+    def _reconcile_model_identity(self, job_id, *, lease=None, preview=None):
         with self.db:
             self._owned(lease, job_id, unowned_code="LeaseLost")
-            self.db.execute(
-                "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
-                " SELECT job_id,project,created_at,created_at FROM jobs WHERE job_id=?", (job_id,))
+            if preview is None:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO runs(job_id,project,created_at,updated_at)"
+                    " SELECT job_id,project,created_at,created_at FROM jobs WHERE job_id=?", (job_id,))
             for row in self.db.execute("SELECT * FROM stages WHERE job_id=? AND identity_version=0",
                                        (job_id,)).fetchall():
                 proven = {}
@@ -335,6 +345,9 @@ class StateStore:
 
                 through = row["attempts"] or (None if row["status"] in ("running", "completed") else 0)
                 models = reconcile(row["models"], through)
+                if preview is not None:
+                    preview[row["stage"]] = json.loads(models)
+                    continue
                 self.db.execute(
                     "UPDATE stages SET models=?, identity_version=1,"
                     " configured_profile=coalesce(configured_profile,profile),"
@@ -433,11 +446,19 @@ class StateStore:
         """Settle a run; ``lease`` is the owning task's (job_id, owner), checked in the same transaction."""
         with self.db:
             self._owned(lease, job_id)
+            if isinstance(lease, ManualLease) and status == "completed":
+                rows = self.stages(job_id)
+                if lease.record["operation"] or lease.record["receipt"] or not rows or any(
+                        r.status != "completed" for r in rows):
+                    raise StateReconciliationError("manual job has unsettled stages")
             self._finish_run(job_id, status, error_code, error)
 
     def _owned(self, lease, target, *, begin="IMMEDIATE", unowned_code="LeaseActive"):
         self.db.execute(f"BEGIN {begin}")
         self._check_target_owner(lease, target, unowned_code=unowned_code)
+        if isinstance(lease, ManualLease):
+            if lease.lost.is_set() or not self.is_manual(target) or self.manual(target) != lease.record:
+                raise StageBlocked("manual ownership changed", "LeaseLost")
 
     def _check_target_owner(self, lease, target, *, unowned_code="LeaseActive"):
         from .errors import StageBlocked
@@ -524,12 +545,31 @@ class StateStore:
                   baseline_after_attempt=None):
         """Block a stage and its run together, owned by ``lease`` when given.
 
-        A proven no-contribution failure has already settled its stage as pending. A delivery
-        stage that is still running may have a live writer, so it stays running (and therefore
+        Manual failures retain the operation marker independently of contribution evidence.
+        A delivery stage that is still running may have a live writer, so it stays running (and therefore
         listed by ``interrupted_items``) until an operator attests the drain.
         """
         with self.db:
             self._owned(lease, job_id)
+            if isinstance(lease, ManualLease) and lease.record["operation"]:
+                self._manual_attempt(lease, job_id, stage)
+                if lease.cooldown:
+                    profile, reason, until = lease.cooldown
+                    expiry = self._upsert_circuit(profile, reason, until)
+                    self._log_attempt(job_id, stage, "circuit", f"{profile}: {reason} until {expiry}")
+                metadata = lease.failure_metadata or {}
+                result = lease.failed_result
+                if result or metadata:
+                    self._log_attempt(job_id, stage, "uncertain", json.dumps(
+                        {"result": result, "metadata": metadata}, default=str))
+                if code in ("KeyboardInterrupt", "SystemExit") and metadata.get("contributed") is not False:
+                    self.db.execute("UPDATE stages SET error_code=?,error=? WHERE job_id=? AND stage=?",
+                                    (code, error, job_id, stage))
+                    self._stage_event(job_id, stage, "uncertain")
+                else:
+                    self._block(job_id, stage, code, error, metadata.get("contributed") is False)
+                self._finish_run(job_id, "blocked", "WorkspaceDrainRequired", f"{code}: {error}")
+                return
             settle = False
             if baseline_after_attempt is not None and lease and _reservation(lease)[0] == job_id:
                 data = self.delivery(job_id)
@@ -537,6 +577,9 @@ class StateStore:
                     job_id, data, stage, baseline_after_attempt, expected_status="pending")
             row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
+            if isinstance(lease, ManualLease) and row["status"] == "completed":
+                self._finish_run(job_id, "blocked", code, error)
+                return
             if row and row["status"] == "running" and self.governing_delivery(job_id) is not None:
                 self.db.execute("UPDATE stages SET error_code=?, error=?, updated_at=? WHERE job_id=? AND stage=?",
                                 (code, error, time.time(), job_id, stage))
@@ -581,20 +624,132 @@ class StateStore:
     def close(self) -> None:
         self.db.close()
 
+    def completed_models(self, job, lease):
+        models = {r.stage: self.contributing_models(job, r.stage) for r in self.stages(job)}
+        self._reconcile_model_identity(job, lease=lease, preview=models)
+        return models
+
+    def manual_database(self):
+        return self.db.execute("SELECT id FROM manual_database").fetchone()[0]
+
+    def manual(self, job):
+        row = self.db.execute("SELECT data FROM manual_jobs WHERE job_id=?", (job,)).fetchone()
+        if row is None:
+            return None
+        record = json.loads(row[0])
+        if record["version"] != 1:
+            raise ConfigError("unsupported manual job version")
+        return record
+
+    def is_manual(self, job):
+        run = self.db.execute("SELECT source_kind FROM runs WHERE job_id=?", (job,)).fetchone()
+        return (governing_lease(job) == job and not job.startswith("autofix:")
+                and self.delivery(job) is None and (not run or run[0] in {"manual", "brief"})
+                # Issue IDs are reserved for delivery. Only a job already saved there stays manual.
+                and (not re.fullmatch(r".*:issue-[0-9]+", job, flags=re.DOTALL) or self.job(job) is not None))
+
+    def check_delivery_id(self, job):
+        """Refuse an issue ID held by manual work, even after that work completed or was retired."""
+        if self.manual(job) or self.is_manual(job):
+            raise StageBlocked(f"{job!r} belongs to an existing manual job, which was left unchanged. Recover it as "
+                               "manual work and deliver this task from a new issue", "JobOwnershipConflict")
+
+    def legacy_manual(self, job):
+        rows = self.stages(job)
+        return (self.is_manual(job) and not self.manual(job)
+                and any(r.status != "completed" for r in rows)
+                and (any(r.attempts or r.status in ("running", "completed") for r in rows)
+                     or self.db.execute("SELECT 1 FROM attempts WHERE job_id=? AND attempt>0 UNION ALL "
+                                        "SELECT 1 FROM stage_events WHERE job_id=? AND attempt>0",
+                                        (job, job)).fetchone() is not None))
+
+    def manual_reservations(self):
+        for job, data in self.db.execute("SELECT job_id,data FROM manual_jobs"):
+            saved = json.loads(data)
+            if saved["operation"] or saved["receipt"]:
+                yield job, saved
+
+    def managed_paths(self):
+        for data, in self.db.execute("SELECT data FROM deliveries"):
+            if path := json.loads(data).get("workspace"):
+                yield Path(path)
+        for data, in self.db.execute("SELECT data FROM autofix_scans"):
+            if path := json.loads(data).get("source"):
+                yield Path(path).parent
+
+    def manual_snapshot(self, job):
+        return {table: [dict(row) for row in self.db.execute(
+            f"SELECT * FROM {table} WHERE job_id=? ORDER BY rowid", (job,))]
+            for table in ("jobs", "runs", "stages", "attempts", "stage_events", "stage_baselines")}
+
+    def _save_manual(self, job, record):
+        self.db.execute("INSERT OR REPLACE INTO manual_jobs VALUES (?,?)", (job, json.dumps(record)))
+
+    def _manual_binding(self, binding):
+        return dict(version=1, binding=binding, generation=uuid.uuid4().hex, operation=None,
+                    receipt=None, retired=False, history=[])
+
+    def _manual_admission(self, lease, binding):
+        for job, in self.db.execute("SELECT job_id FROM jobs LEFT JOIN manual_jobs USING(job_id)"
+                                    " WHERE manual_jobs.data IS NULL"):
+            if self.legacy_manual(job):
+                raise drain(job, "unbound legacy attempts require historical binding or retirement")
+        if lease.record is None:
+            lease.record = self._manual_binding(binding)
+            self._save_manual(lease.job_id, lease.record)
+
+    def reconcile_manual(self, lease, plan, snapshot):
+        job = lease.job_id
+        with self.db:
+            self._owned(lease, job)
+            if self.manual_database() != plan["database"] or self.manual_snapshot(job) != snapshot:
+                raise ConfigError("manual checkpoint changed. Obtain a new plan")
+            record = lease.record or {**self._manual_binding(plan["binding"]),
+                                      "legacy_bind": plan["action"] == "bind"}
+            record["history"].append(dict(manifest=plan, snapshot=snapshot, at=time.time()))
+            record.update(operation=None, receipt=None, retired=plan["action"] == "retire")
+            if not record["retired"]:
+                record["receipt"] = dict(id=uuid.uuid4().hex, fingerprint=plan["fingerprint"])
+                first = min((r for r in snapshot["stages"] if r["status"] != "completed"),
+                            key=lambda r: r["seq"])
+                for row in snapshot["stages"]:
+                    if row["status"] == "completed":
+                        continue
+                    if row["status"] == "running":
+                        self._block(job, row["stage"], row["error_code"] or "WorkspaceDrainRequired",
+                                    row["error"] or "operator confirmed drain", False)
+                    if row == first or row["status"] == "running":
+                        self._log_attempt(job, row["stage"], "reconciled", json.dumps(
+                            dict(snapshot=row, findings=plan["findings"], receipt=record["receipt"]["id"])))
+            self._save_manual(job, record)
+        return dict(job_id=job, action=plan["action"], receipt=record["receipt"])
+
+    def _manual_attempt(self, lease, job, stage):
+        if not isinstance(lease, ManualLease) and self.manual(job):
+            raise StageBlocked("manual callback requires run_job admission", "LeaseLost")
+        if isinstance(lease, ManualLease):
+            op = lease.record["operation"]
+            if (not op or op["owner"] != lease.owner or op["stage"] != stage
+                    or op["generation"] != lease.record["generation"]
+                    or op["attempt"] != self.attempt_number(lease.job_id, stage)):
+                raise StageBlocked("manual attempt ownership lost", "LeaseLost")
+
     def seed_job(self, job_id: str, project: str, task: str, stages: list[dict], *,
-                 source_kind: str = "brief", lease=None, manual=False) -> None:
+                 source_kind: str = "brief", lease=None, manual=False, binding=None) -> None:
         """Idempotently create a job and its stage rows (existing rows untouched)."""
         with self.db:
             self._owned(lease, job_id)
             if manual:
-                from .errors import ConfigError
-                run = self.db.execute("SELECT source_kind FROM runs WHERE job_id=?", (job_id,)).fetchone()
-                scheduled = any(f"{t.get('project')}:issue-{t.get('issue')}" == job_id
-                                for f in self.features() for t in f.get("tasks", {}).values())
-                if (governing_lease(job_id) != job_id or job_id.startswith("autofix:")
-                        or self.delivery(job_id) or scheduled
-                        or run and run[0] not in {"manual", "brief"}):
-                    raise ConfigError("job is owned by delivery/feedback/autofix; use submit or reconcile-interrupted")
+                if not self.is_manual(job_id):
+                    raise ConfigError("job ID is reserved for delivery/feedback/autofix; use submit or "
+                                      "reconcile-interrupted, or a manual ID not ending in :issue-N")
+                if binding is not None:
+                    existing = self.job(job_id)
+                    stored = [(r.stage, r.role) for r in self.stages(job_id)]
+                    if existing and (existing["project"] != project or existing["task"] != task
+                                     or stored and stored != [(s["stage"], s["role"]) for s in stages]):
+                        raise ConfigError("manual job changed during admission")
+                    self._manual_admission(lease, binding)
             self.db.execute(
                 "INSERT OR IGNORE INTO runs(job_id,project,source_kind,created_at,updated_at)"
                 " VALUES (?,?,?,?,?)",
@@ -652,6 +807,8 @@ class StateStore:
     def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None) -> int:
         with self.db:
             self._owned(lease, job_id)
+            if not isinstance(lease, ManualLease) and self.manual(job_id):
+                raise StageBlocked("manual dispatch requires run_job admission", "LeaseLost")
             self.db.execute(
                 "UPDATE stages SET status='running', profile=coalesce(?,profile), attempts=attempts+1, error=NULL,"
                 " error_code=NULL, conversation_id=NULL, output=NULL, evidence_id=NULL,"
@@ -664,9 +821,20 @@ class StateStore:
             self.db.execute("UPDATE runs SET current_stage=?,updated_at=? WHERE job_id=?",
                             (stage, time.time(), job_id))
             self._stage_event(job_id, stage, "started")
-        return self.db.execute(
-            "SELECT attempts FROM stages WHERE job_id=? AND stage=?", (job_id, stage)
-        ).fetchone()[0]
+            number = self.attempt_number(job_id, stage)
+            if isinstance(lease, ManualLease):
+                record = deepcopy(lease.record)
+                if record["operation"] or record["retired"]:
+                    raise StageBlocked("unsettled manual operation", "WorkspaceDrainRequired")
+                if record["receipt"]:
+                    record["history"].append({"consumed": record["receipt"], "at": time.time()})
+                    record["receipt"] = None
+                record["operation"] = dict(id=uuid.uuid4().hex, owner=lease.owner, stage=stage,
+                                           attempt=number, generation=record["generation"])
+                self._save_manual(job_id, record)
+        if isinstance(lease, ManualLease):
+            lease.record = record
+        return number
 
     def record_conversation(self, job_id: str, stage: str, conversation_id: str, *, lease=None) -> None:
         log_path = None
@@ -678,6 +846,7 @@ class StateStore:
                 pass
         with self.db:
             self._owned(lease, job_id)
+            self._manual_attempt(lease, job_id, stage)
             self.db.execute("UPDATE stages SET log_path=? WHERE job_id=? AND stage=?",
                             (log_path, job_id, stage))
             self.db.execute(
@@ -698,6 +867,7 @@ class StateStore:
     def complete(self, job_id: str, stage: str, output: str, evidence: dict, *, lease=None) -> str:
         with self.db:
             self._owned(lease, job_id)
+            self._manual_attempt(lease, job_id, stage)
             evidence_id = f"{job_id}:{stage}:{self.attempt_number(job_id, stage)}"
             self.db.execute(
                 "UPDATE stages SET status='completed', output=?, evidence_id=?,"
@@ -706,6 +876,11 @@ class StateStore:
             )
             self._log_attempt(job_id, stage, "completed", json.dumps(evidence))
             self._stage_event(job_id, stage, "finished")
+            if isinstance(lease, ManualLease):
+                record = {**lease.record, "operation": None}
+                self._save_manual(job_id, record)
+        if isinstance(lease, ManualLease):
+            lease.record = record
         return evidence_id
 
     def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False, lease=None) -> None:

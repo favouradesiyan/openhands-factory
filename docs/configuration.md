@@ -28,7 +28,7 @@ Tests load them against representative complete configurations.
 
 | Key | Default / requirement | Meaning |
 | --- | --- | --- |
-| `state_db` | `.oh-factory/state.db` | Persistent SQLite path; retain with workspaces and evidence |
+| `state_db` | `.oh-factory/state.db` | Persistent local SQLite file outside manual workspaces. Keep config and the adjacent `.manual.lock` outside too |
 | `max_active` | `4`, ≥1 | Global simultaneous delivery capacity |
 | `profiles` | Required table | Named API/ACP executor definitions |
 | `projects` | Required table | Named workspaces, role assignments and delivery policies |
@@ -65,7 +65,7 @@ provide independent fallback. Response model identity is checked for reviewers.
 | `num_retries` | `2`, 0–10 | Bounded transient-availability retries, separate from task repair |
 | `retry_backoff` | `1`, 0–60 seconds | Base delay for exponential backoff. A restart preserves the remaining wait. |
 | `cooldown` | `900`, >0 seconds | Saved profile unavailability interval when no stronger reset evidence applies |
-| `partial_work` | `preserve` | Preserve contributor history; `reset` requires a verified clean baseline and safe discard |
+| `partial_work` | `preserve` | Manual primary roles require `preserve`. Delivery `reset` requires a verified clean baseline and safe discard |
 | `startup_timeout` | `120` seconds | SDK adapter startup timeout |
 | `prompt_timeout` | `1800` seconds | SDK prompt timeout; timeout does not prove process drain |
 
@@ -111,7 +111,7 @@ accepted there. The delivery coordinator constructs its own evidence-bound promp
 
 | Key | Default / requirement | Meaning |
 | --- | --- | --- |
-| `workspace` | `.` | Manual workspace, or parent of isolated delivery checkouts |
+| `workspace` | `.` | Existing dedicated manual directory outside managed checkout/scan roots, or parent of isolated delivery checkouts |
 | `scm` | Unset | `github` or `gitlab` enables delivery; unset is a manual smoke pipeline |
 | `gitlab_api_url` | `https://gitlab.com/api/v4` | Credential-free HTTPS API root; supports self-managed path prefixes |
 | `repo` | Required for SCM | GitHub `owner/repo`; GitLab path or quoted positive numeric project ID |

@@ -4,6 +4,7 @@ import sqlite3
 
 import pytest
 
+from conftest import reconcile_manual
 from oh_factory.config import FactoryConfig
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
@@ -53,7 +54,7 @@ def test_retained_partial_edits_block_original_author_review(tmp_path, already_u
     with sqlite3.connect(cfg.state_db) as db:
         db.execute("INSERT INTO stages (job_id,stage,seq,role,profile,model,status,updated_at)"
                    " VALUES ('j','review',1,'review','primary','primary-model','pending',0)")
-    partial = tmp_path / 'partial.txt'
+    partial = tmp_path / 'manual' / 'partial.txt'
     partial.write_text('retained work from the unidentified original author\n')
     calls = []
     def factory(name, profile, env):
@@ -64,6 +65,7 @@ def test_retained_partial_edits_block_original_author_review(tmp_path, already_u
                 return StageResult('retry', 'implementation complete', {}, {'model': model})
         return Executor()
     store = StateStore(cfg.state_db)
+    reconcile_manual(cfg, store)
     rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job('demo', 'j', 'task')
     assert calls == ['fallback']
     assert rows[0].status == 'completed' and rows[1].error_code == 'ModelIdentityMissing'
@@ -90,7 +92,7 @@ def test_unproven_legacy_reset_baseline_cannot_erase_unknown_author(tmp_path, mo
     legacy_database(cfg.state_db)
     with sqlite3.connect(cfg.state_db) as db:
         db.execute("INSERT INTO stage_baselines (job_id,stage,sha) VALUES ('j','implement',?)", ('a'*40,))
-    partial = tmp_path / 'partial.txt'
+    partial = tmp_path / 'manual' / 'partial.txt'
     partial.write_text('keep this work')
     store = StateStore(cfg.state_db)
     def no_reset(*args, **kwargs):

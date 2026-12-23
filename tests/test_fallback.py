@@ -5,16 +5,17 @@ from types import SimpleNamespace
 import pytest
 from acp.exceptions import RequestError
 
-from conftest import fixture_command
+from conftest import fixture_command, reconcile_manual
 from oh_factory.config import FactoryConfig
 from oh_factory.coordinator import Coordinator
-from oh_factory.errors import StageBlocked
+from oh_factory.errors import ConfigError, StageBlocked
 from oh_factory.executors import AcpExecutor, StageResult
 from oh_factory.fallback import ProviderFailure, acp_failure
 from oh_factory.state import StateStore
 
 
 def config(tmp_path, *flags):
+    (tmp_path / "manual").mkdir(exist_ok=True)
     return FactoryConfig.model_validate({
         "state_db": str(tmp_path / "state.db"),
         "profiles": {
@@ -23,7 +24,7 @@ def config(tmp_path, *flags):
             "fallback": {"kind": "acp", "provider": "codex", "model": "fallback-model",
                          "command": fixture_command()},
         },
-        "projects": {"demo": {"workspace": str(tmp_path), "roles": {"implement": "primary"},
+        "projects": {"demo": {"workspace": str(tmp_path / "manual"), "roles": {"implement": "primary"},
             "stages": [{"name": "implement", "role": "implement", "prompt": "{task}"}]}},
     })
 
@@ -40,13 +41,17 @@ def test_real_acp_limit_falls_back_and_restart_skips_circuit(tmp_path, acp_log, 
     cfg = config(tmp_path, flag, "--partial-work")
     store = StateStore(cfg.state_db)
     rows = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "first", "task")
-    row = rows[0]
+    assert rows[0].error_code == "UsageLimit" and rows[0].attempts == 1
+    assert json.loads(rows[0].models) == ["primary-model"]
+    assert not any(e.get("model") == "fallback-model" for e in acp_log())
+    reconcile_manual(cfg, store, "first")
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "first", "task")[0]
     assert row.status == "completed"
     assert (row.configured_profile, row.configured_model) == ("primary", "primary-model")
     assert (row.profile, row.model) == ("fallback", "fallback-model")
     assert "UsageLimit" in row.fallback_reason
     assert json.loads(row.models) == ["primary-model", "fallback-model"]
-    assert (tmp_path / "partial.txt").read_text() == "retained partial work\n"
+    assert (tmp_path / "manual" / "partial.txt").read_text() == "retained partial work\n"
     assert store.circuit("primary")
     assert "fallback" in [a["outcome"] for a in store.attempt_log("first", "implement")]
     before = len([e for e in acp_log() if e.get("model") == "primary-model"])
@@ -62,6 +67,10 @@ def test_real_acp_limit_falls_back_and_restart_skips_circuit(tmp_path, acp_log, 
 def test_sdk_transient_retries_precede_fallback_without_multiplying_budget(tmp_path, acp_log, no_backoff):
     cfg = config(tmp_path, "--transient")
     store = StateStore(cfg.state_db)
+    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
+    assert row.status == "blocked" and row.attempts == 1
+    assert not any(e.get("model") == "fallback-model" for e in acp_log())
+    reconcile_manual(cfg, store)
     row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
     assert row.status == "completed" and row.profile == "fallback"
     models = [e["model"] for e in acp_log() if "model" in e]
@@ -145,7 +154,7 @@ def test_task_failure_never_falls_back(tmp_path, code):
     assert row.error_code == code and calls == ["primary"] and not store.circuits()
 
 
-def test_coordinator_backoff_then_fallback_and_reset_time(tmp_path, no_backoff):
+def test_coordinator_waits_for_drain_and_preserves_reset_time(tmp_path, no_backoff):
     cfg = config(tmp_path)
     cfg.profiles["primary"].retry_backoff = 2
     calls = []
@@ -162,14 +171,17 @@ def test_coordinator_backoff_then_fallback_and_reset_time(tmp_path, no_backoff):
                 return StageResult("ok", "ok", {}, {"model": model, "tokens": {"total_tokens": 22}, "cost": 0.2})
         return Executor()
     store = StateStore(cfg.state_db)
-    assert Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")[0].status == "completed"
-    assert calls == ["primary"] * 3 + ["fallback"]
-    assert no_backoff == [3, 4]
+    runner = Coordinator(cfg, store, factory, skip_preflight=True)
+    assert runner.run_job("demo", "j", "t")[0].error_code == "ProviderUnavailable"
+    assert calls == ["primary"] and no_backoff == []
+    reconcile_manual(cfg, store)
+    assert runner.run_job("demo", "j", "t")[0].status == "completed"
+    assert calls == ["primary", "fallback"]
     assert store.circuit("primary")["unavailable_until"] == 4_000_000_000
 
     events = [dict(r) for r in store.db.execute("SELECT * FROM stage_events ORDER BY at")]
-    failures = [json.loads(r["data"]) for r in events if r["event"] in ("retry", "fallback")]
-    assert len(failures) == 3
+    failures = [json.loads(r["data"]) for r in events if r["event"] == "blocked"]
+    assert len(failures) == 1
     assert all(json.loads(r["tokens"])["total_tokens"] == 11 and r["cost"] == 0.1 for r in failures)
     final = json.loads(events[-1]["data"])
     assert json.loads(final["tokens"])["total_tokens"] == 22 and final["cost"] == 0.2
@@ -209,6 +221,8 @@ def test_preserved_contributors_are_all_excluded_from_review(tmp_path, acp_log, 
     cfg = config(tmp_path, "--usage-limit", "--partial-work")
     store = StateStore(cfg.state_db)
     coordinator = Coordinator(cfg, store, skip_preflight=True)
+    assert coordinator.run_job("demo", "j", "t")[0].error_code == "UsageLimit"
+    reconcile_manual(cfg, store)
     assert coordinator.run_job("demo", "j", "t")[0].status == "completed"
     authors = store.contributing_models("j", "implement")
     store.seed_job("review", "demo", "t", [{"stage": "implement", "role": "implement", "profile": "primary"}])
@@ -218,37 +232,14 @@ def test_preserved_contributors_are_all_excluded_from_review(tmp_path, acp_log, 
     assert error.value.code in ("ModelConflict", "ProfileUnavailable")
 
 
-def test_opt_in_reset_removes_partial_work_and_old_contributors(tmp_path, acp_log, no_backoff):
-    from test_delivery import git
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    git(ws, "init", "-b", "main")
-    git(ws, "config", "user.email", "fixture@example.test")
-    git(ws, "config", "user.name", "Fixture")
-    (ws / "base.txt").write_text("baseline")
-    git(ws, "add", ".")
-    git(ws, "commit", "-m", "baseline")
-    cfg = config(tmp_path, "--usage-limit", "--partial-work")
-    cfg.profiles["primary"].partial_work = "reset"
-    cfg.projects["demo"].workspace = str(ws)
-    store = StateStore(cfg.state_db)
-    row = Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "task")[0]
-    assert row.status == "completed", row.error
-    assert not (ws / "partial.txt").exists()
-    assert (ws / "base.txt").read_text() == "baseline"
-    assert json.loads(row.models) == ["fallback-model"]
-    assert "reset to the clean stage baseline" in [e["prompt"] for e in acp_log() if "prompt" in e][-1]
-
-
-def test_reset_requires_clean_baseline_and_preserves_existing_files(tmp_path):
-    from test_delivery import git
+def test_manual_reset_preserves_existing_files(tmp_path):
     cfg = config(tmp_path)
     cfg.profiles["primary"].partial_work = "reset"
-    git(tmp_path, "init", "-b", "main")
-    (tmp_path / "unrelated.txt").write_text("do not delete")
-    row = Coordinator(cfg, StateStore(cfg.state_db), skip_preflight=True).run_job("demo", "j", "t")[0]
-    assert row.error_code == "DirtyWorkspace"
-    assert (tmp_path / "unrelated.txt").read_text() == "do not delete"
+    retained = tmp_path / "manual" / "unrelated.txt"
+    retained.write_text("do not delete")
+    with pytest.raises(ConfigError, match="preserve"):
+        Coordinator(cfg, StateStore(cfg.state_db), skip_preflight=True).run_job("demo", "j", "t")
+    assert retained.read_text() == "do not delete"
 
 
 def test_doctor_and_status_expose_fallback_chain_and_circuit(tmp_path, monkeypatch, capsys):
@@ -289,16 +280,17 @@ review = "primary"
 def test_restart_immediately_after_limit_does_not_reenter_exhausted_profile(tmp_path, acp_log, no_backoff, monkeypatch):
     cfg = config(tmp_path, "--usage-limit")
     store = StateStore(cfg.state_db)
-    original = store.fallback
+    original = store.block_run
     def persist_then_interrupt(*args, **kwargs):
         original(*args, **kwargs)
         raise KeyboardInterrupt
-    monkeypatch.setattr(store, "fallback", persist_then_interrupt)
+    monkeypatch.setattr(store, "block_run", persist_then_interrupt)
     with pytest.raises(KeyboardInterrupt):
         Coordinator(cfg, store, skip_preflight=True).run_job("demo", "j", "t")
     assert store.circuit("primary")
     previous = [e for e in acp_log() if e.get("model") == "primary-model"]
     reopened = StateStore(cfg.state_db)
+    reconcile_manual(cfg, reopened)
     row = Coordinator(cfg, reopened, skip_preflight=True).run_job("demo", "j", "t")[0]
     assert row.status == "completed" and row.profile == "fallback"
     assert [e for e in acp_log() if e.get("model") == "primary-model"] == previous
@@ -308,25 +300,22 @@ def test_coordinator_retry_budget_and_wait_survive_restart(tmp_path, monkeypatch
     cfg = config(tmp_path)
     calls = []
     store = StateStore(cfg.state_db)
-    def factory(name, profile, env):
-        class Executor:
-            def run_stage(self, prompt, workspace, model, on_conversation, persistence_dir):
-                calls.append(name)
-                on_conversation(str(len(calls)))
-                if name == "primary":
-                    error = ProviderFailure("fixture transient", "ProviderUnavailable", transient=True)
-                    error.stage_metadata = {"model": model}
-                    raise error
-                return StageResult("fallback-conv", "ok", {}, {"model": model})
-        return Executor()
-    coordinator = Coordinator(cfg, store, factory, skip_preflight=True)
+    def preflight(name, *args):
+        calls.append(name)
+        if name == "primary":
+            raise ProviderFailure("fixture transient", "ProviderUnavailable", transient=True)
+    monkeypatch.setattr("oh_factory.coordinator.check_profile", preflight)
+    def factory(name, *args):
+        assert name == "fallback"
+        return SimpleNamespace(run_stage=lambda *a: StageResult("fallback-conv", "ok", {}, {"model": "other"}))
+    coordinator = Coordinator(cfg, store, factory)
     monkeypatch.setattr(coordinator, "_wait", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         coordinator.run_job("demo", "j", "t")
     assert calls == ["primary"]
     waits = []
     reopened = StateStore(cfg.state_db)
-    resumed = Coordinator(cfg, reopened, factory, skip_preflight=True)
+    resumed = Coordinator(cfg, reopened, factory)
     monkeypatch.setattr(resumed, "_wait", lambda delay, lease: waits.append(delay))
     assert resumed.run_job("demo", "j", "t")[0].status == "completed"
     assert calls == ["primary"] * 3 + ["fallback"]
@@ -446,14 +435,17 @@ def test_legacy_partial_work_keeps_unknown_author(tmp_path, monkeypatch, already
                 return StageResult("resumed", "ok", {}, {"model": model})
         return Executor()
 
-    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
+    reconcile_manual(cfg, store)
+    runner = Coordinator(cfg, store, factory, skip_preflight=True)
     if reset:
-        assert rows[0].error_code == "ModelIdentityMissing"
+        with pytest.raises(ConfigError, match="preserve"):
+            runner.run_job("demo", "j", "t")
         assert not calls
         assert store.contributing_models("j", "implement") == [None]
         assert (ws / "partial.txt").exists()
         assert git(ws, "rev-parse", "HEAD") == baseline
     else:
+        rows = runner.run_job("demo", "j", "t")
         assert rows[0].status == "completed"
         assert calls == ["fallback"]  # the possible original author never gets a review prompt
         assert store.contributing_models("j", "implement") == [None, "fallback-model"]
@@ -501,7 +493,7 @@ def test_resume_revalidates_legacy_required_reviews(tmp_path, all_completed):
         "state_db": str(tmp_path / "legacy.db"),
         "profiles": {name: {"kind": "acp", "provider": "codex", "model": name}
                      for name in ("author", "reviewer")},
-        "projects": {"demo": {"workspace": str(tmp_path),
+        "projects": {"demo": {"workspace": str(tmp_path / "manual"),
             "roles": {"planner": "author", "plan_reviewer": "reviewer", "implementer": "author"},
             "stages": [{"name": role, "role": role, "prompt": "{task}"}
                        for role in ("planner", "plan_reviewer", "implementer")]}}})
@@ -521,93 +513,14 @@ def test_resume_revalidates_legacy_required_reviews(tmp_path, all_completed):
     def no_agent(*args):
         pytest.fail("Unverified cached reviews must block before new agent work")
 
-    rows = Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")
-    author = next(r for r in rows if r.stage == "planner")
-    assert author.status == "blocked" and author.error_code == "ModelIdentityMissing"
+    (tmp_path / "manual").mkdir()
+    if not all_completed:
+        reconcile_manual(cfg, store)
+    with pytest.raises(StageBlocked) as failure:
+        Coordinator(cfg, store, no_agent, skip_preflight=True).run_job("demo", "j", "task")
+    assert failure.value.code == "ModelIdentityMissing"
+    assert store.stages("j")[0].status == "completed"
     assert None in store.contributing_models("j", "plan_reviewer")
-    assert store.db.execute("SELECT status FROM runs WHERE job_id='j'").fetchone()[0] == "blocked"
-    store.close()
-
-
-def test_pre_attempt_baseline_discards_unverified_interrupted_work(tmp_path, monkeypatch):
-    from oh_factory.scm import git
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    git(ws, "init", "-b", "main")
-    for key, value in {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
-                       "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}.items():
-        monkeypatch.setenv(key, value)
-    (ws / "base.txt").write_text("clean")
-    git(ws, "add", ".")
-    git(ws, "commit", "-m", "baseline")
-    raw = config(tmp_path).model_dump()
-    raw["projects"]["demo"].update(workspace=str(ws), roles={"implement": "fallback", "review": "primary"},
-        stages=[{"name": "implement", "role": "implement", "prompt": "{task}"},
-                {"name": "review", "role": "review", "prompt": "{previous_output}"}])
-    cfg = FactoryConfig.model_validate(raw)
-    cfg.profiles["fallback"].partial_work = "reset"
-    calls = []
-
-    def factory(name, *unused):
-        class Executor:
-            def run_stage(self, prompt, workspace, model, *unused):
-                calls.append(name)
-                if len(calls) == 1:
-                    (workspace / "partial.txt").write_text("unverified author")
-                    raise KeyboardInterrupt
-                assert not (workspace / "partial.txt").exists()
-                return StageResult("resumed", "ok", {}, {"model": model})
-        return Executor()
-
-    store = StateStore(cfg.state_db)
-    with pytest.raises(KeyboardInterrupt):
-        Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
-    assert store.db.execute("SELECT captured_attempt FROM stage_baselines").fetchone()[0] == 0
-    store.close()
-    store = StateStore(cfg.state_db)
-    def auth_required(*unused):
-        raise StageBlocked("sign in before a new turn", "ACPAuthRequired")
-    monkeypatch.setattr("oh_factory.coordinator.check_profile", auth_required)
-    blocked = Coordinator(cfg, store, factory).run_job("demo", "j", "t")
-    assert blocked[0].error_code == "ACPAuthRequired"
-    assert store.contributing_models("j", "implement") == []
-    assert calls == ["fallback"]
-    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
-    assert [r.status for r in rows] == ["completed", "completed"]
-    assert calls == ["fallback", "fallback", "primary"]
-    assert store.contributing_models("j", "implement") == ["fallback-model"]
-    store.close()
-
-
-def test_failed_reset_attempt_does_not_restore_discarded_unknown_author(tmp_path, monkeypatch):
-    from oh_factory.scm import git
-
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    git(ws, "init", "-b", "main")
-    for key, value in {"GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
-                       "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test"}.items():
-        monkeypatch.setenv(key, value)
-    (ws / "base.txt").write_text("clean")
-    git(ws, "add", ".")
-    git(ws, "commit", "-m", "baseline")
-    cfg = config(tmp_path)
-    cfg.projects["demo"].workspace = str(ws)
-    cfg.profiles["primary"].partial_work = "reset"
-
-    def factory(*unused):
-        class Executor:
-            def run_stage(self, prompt, workspace, *unused):
-                (workspace / "partial.txt").write_text("unverified author")
-                raise ProviderFailure("unavailable", "UsageLimit")
-        return Executor()
-
-    store = StateStore(cfg.state_db)
-    rows = Coordinator(cfg, store, factory, skip_preflight=True).run_job("demo", "j", "t")
-    assert rows[0].error_code == "UsageLimit"
-    assert not (ws / "partial.txt").exists()
-    assert store.contributing_models("j", "implement") == []
     store.close()
 
 

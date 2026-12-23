@@ -131,6 +131,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `WorkspaceDrainRequired` | A prior writer, check or local Git command may still run. Stop intake, identify/drain it and reconcile ownership before replacement; #26 is the remaining automatic handoff gate. |
 | `CapacityUnavailable` | Global/project/feature worker capacity is occupied. Wait for admitted work to finish; increasing concurrency does not resolve dependencies or ownership. |
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
+| `JobOwnershipConflict` | A manual job already uses this issue's `PROJECT:issue-N` ID. Delivery changed nothing. Inspect it with `status`, then finish or retire it through [manual recovery](usage.md#recover-a-manual-smoke-job) with the same ID. Completion or retirement does not hand the ID to delivery: remove the ready label from this issue and deliver the task from a new one. `tick` still tries other issues and reports this code only when nothing else progressed. A feature child waits with this code while its siblings continue; it cannot proceed under this issue number. Never delete the manual record to free the ID. |
 | `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
 | `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. |
 | `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
@@ -257,7 +258,16 @@ Failures before an attempt starts, and failures the executor reports as non-cont
 saved resume attempts, unless the original failure was an ordinary exception such as
 `RuntimeError`; that case needs an explicit `submit`.
 
-For `WorkspaceDrainRequired` on interrupted stages/checks (including timed-out checks), confirm the coordinator and all
+For manual `WorkspaceDrainRequired`, inspect the original stage diagnostic and
+follow [manual recovery](usage.md#recover-a-manual-smoke-job). A blocked or running
+stage can have a surviving writer, even after an auth error. `LeaseActive` means
+another coordinator holds the lock or lease. Wait and independently verify drain.
+For a missing or replaced root restore its original canonical path, device and inode,
+or use drained retirement. For stale evidence generate a fresh plan after inspection. Historical jobs sharing one
+directory need a fresh plan whenever another job changed its files.
+Never remove the lock, database, retained files or attempt history to bypass refusal.
+
+For delivery `WorkspaceDrainRequired` on interrupted stages/checks (including timed-out checks), confirm the coordinator and all
 executor children exited, retain their logs/findings, generate a `reconcile-interrupted --plan`
 manifest, add explicit worker-drain evidence and the findings choice for every stage, apply
 with `--manifest`, then submit the same job without editing its checkout. See

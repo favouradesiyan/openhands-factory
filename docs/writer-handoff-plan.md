@@ -51,8 +51,8 @@ Three cases are deliberately conservative:
   are not reopened. Drain workers and inspect blocked deliveries before upgrading. Enrolled
   deliveries already stuck without a checkpoint have no manifest route.
 - Children left behind by a turn that returned normally are not detected.
-- Manual `smoke` jobs and standalone discovery scans keep their existing behavior. Manual jobs
-  remain unsafe for handing a checkout between writers.
+- Manual `smoke` jobs now require [drained recovery](usage.md#recover-a-manual-smoke-job)
+  after any uncertain dispatch. Standalone discovery scans retain their existing behavior.
 
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) stays open, and unattended
 publication stays blocked, until exact worker shutdown can be proven and accepted live.
