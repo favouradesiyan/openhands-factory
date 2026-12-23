@@ -1114,8 +1114,10 @@ class Delivery:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
             try:
                 self._check_restart_checkout(staged, branch, sha)
-            except StageBlocked:
-                self._clear_unverified(data, lease)  # Git returned; only its answer was wrong.
+            except StageBlocked as exc:
+                # A signal-killed Git may leave helpers in this directory; keep it abandoned.
+                if not getattr(exc, "signaled", False):
+                    self._clear_unverified(data, lease)  # Git returned; only its answer was wrong.
                 raise
             self._clear_unverified(data, lease)
             if workspace.exists() or workspace.is_symlink():

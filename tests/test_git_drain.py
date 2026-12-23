@@ -6,6 +6,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -425,6 +426,58 @@ def test_live_helper_in_a_prepared_checkout_never_reaches_the_installed_one(deli
     delivery[1].close()
 
 
+def test_signal_killed_git_in_a_prepared_checkout_never_reaches_the_installed_one(
+        delivery, helper, tmp_path, monkeypatch):
+    """Uses no new API, so it also demonstrates the reuse on the original source."""
+    from test_baseline_drain import kill_git  # That module imports this one.
+    abandoned = stop_before_install(delivery, monkeypatch)
+    delivery = restart(delivery)
+    helper.configure(abandoned, "Base\n")
+    watcher = threading.Thread(target=kill_git, args=(helper, tmp_path), daemon=True)
+    watcher.start()
+    with pytest.raises(StageBlocked) as killed:
+        submit(delivery)
+    watcher.join(30)
+    assert not watcher.is_alive()
+    assert killed.value.code == "GitFailed" and helper.alive() and not helper.git_alive()
+    # Git is dead. Its stale lock would otherwise stop the original source before it shows the harm.
+    (abandoned / ".git" / "index.lock").unlink(missing_ok=True)
+    marked = delivery[1].delivery(JOB)["checkout_install"].get("unverified")
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and helper.alive(), result
+    helper.release()
+    assert not (Path(result["workspace"]) / "late.txt").exists()
+    assert (abandoned / "late.txt").is_file()
+    assert marked
+    delivery[1].close()
+
+
+@pytest.mark.parametrize("mode", ["zero-budget", "enrolled"])
+def test_prepared_signal_waits_for_submit_then_clones_again(delivery, expire, monkeypatch, mode):
+    prepare(delivery, mode)
+    store, cloned = delivery[1], record_clones(delivery[2], monkeypatch)
+
+    def killed():
+        failure = StageBlocked("git status failed (exit -9)", "GitFailed")
+        failure.signaled = True
+        raise failure
+    expire("status", when=prepared(store), stop=killed)
+    failed = submit(delivery)
+    assert failed["error_code"] == "GitFailed" and failed["checkout_install"].get("unverified"), failed
+    assert store.delivery(JOB)["checkout_install"] == failed["checkout_install"]
+    assert "git_timeout" not in failed and "interrupted_items" not in failed
+    assert not failed.get("initial_repair", {}).get("drain_required")
+
+    delivery = restart(delivery)
+    assert delivery[-1].tick("demo", delivery[2]) is None and len(cloned) == 1
+    result = submit(delivery)
+    assert result["status"] == "dry-run" and "checkout_install" not in result, result
+    assert len(cloned) == 2 and cloned[0].is_dir() and not cloned[1].exists()
+    assert delivery[3].calls == ["planner", "plan_reviewer", "implementer", "diff_reviewer"]
+    assert result.get("initial_repair", {}).get("receipts", []) == []
+    delivery[1].close()
+
+
 @pytest.mark.parametrize("mode", ["zero-budget", "enrolled"])
 def test_prepared_timeout_clones_again_without_a_drain(delivery, expire, monkeypatch, mode):
     prepare(delivery, mode)
@@ -533,7 +586,8 @@ def test_next_owner_never_reuses_an_unverified_checkout(delivery, expire, monkey
     delivery[1].close()
 
 
-@pytest.mark.parametrize("change,code", [(None, None), ("dirty", "DirtyWorkspace"), ("head", "HeadMismatch")])
+@pytest.mark.parametrize("change,code", [
+    (None, None), ("dirty", "DirtyWorkspace"), ("head", "HeadMismatch"), ("config", "GitFailed")])
 def test_returned_git_keeps_the_prepared_checkout(delivery, monkeypatch, change, code):
     cloned = record_clones(delivery[2], monkeypatch)
     staged = stop_before_install(delivery, monkeypatch)
@@ -543,6 +597,8 @@ def test_returned_git_keeps_the_prepared_checkout(delivery, monkeypatch, change,
         (staged / "local.txt").write_text("local work\n")
     elif change == "head":
         new_head(staged)
+    elif change == "config":
+        (staged / ".git" / "config").write_text("[broken\n")  # Git exits with an ordinary error.
     if change:
         with pytest.raises(StageBlocked) as refused:
             submit(delivery)
