@@ -7,7 +7,10 @@ The factory calls `github_request` and `github_paginate` with its explicit publi
 token for JSON GET reads, draft PR POST/PATCH writes and issue POST writes.
 The optional `expected_status` argument checks the response status before reading
 the body, retaining the upstream two-value return contract. Issue creates require
-HTTP 201. Local changes use a
+HTTP 201. The optional `opener` and `read` arguments let `oh_factory.job_log` reuse the
+URL, authentication and headers for raw job logs with its own redirect loop; when they
+are omitted, JSON behavior is unchanged. `same_api_origin` names the existing redirect
+check so both paths share it. Other local changes use a
 per-request redirect handler that refuses all write redirects and allows only
 same-origin HTTPS read redirects and follow an advertised `rel="next"`, including through empty pages, while
 keeping the original API path and bounded numeric pagination. Repeated Link headers

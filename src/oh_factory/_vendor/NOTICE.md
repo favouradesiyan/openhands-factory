@@ -47,7 +47,11 @@ handler (all write redirects are refused), and bounded numeric pagination follow
 pages. Repeated Link headers are combined before pagination decisions. Link target
 URLs are never followed. An optional `expected_status` argument checks the status
 before reading the body (issue creates require HTTP 201); other callers and the
-two-value return contract are unchanged. The factory uses `github_request`,
+two-value return contract are unchanged. Optional `opener` and `read` arguments support
+raw job-log downloads in `oh_factory/job_log.py`, and the same-origin check is a named
+function, `same_api_origin`. That download is a local adaptation: upstream at
+`249254e38baf8246f673b7191e6617a3be44ac94` (surveyed 23 December 2026) is still JSON-only,
+so the pin is unchanged. The factory uses `github_request`,
 `github_paginate` and `GitHubRepository.dependencies_complete`; it never constructs
 `GitHubRepository` or invokes credential discovery. Verification is credential-free;
 live GitHub acceptance remains a later maintainer step.
