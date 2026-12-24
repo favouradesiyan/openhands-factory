@@ -87,8 +87,47 @@ responses must pass the same structural validation as reads, then the existing
 ownership and reviewed-SHA checks. An update must also confirm the recorded draft
 number and requested body. Issue creates require HTTP 201 and an exact
 match to the frozen request; ambiguous outcomes retain their durable write receipt.
-See [interop](interop.md) for the remaining
-`gh` transport paths.
+See [interop](interop.md) for what is reused from upstream.
+
+### GitHub job-log downloads
+
+A short-lived isolated Python process downloads each job log. It gets the publisher token
+on stdin, never in arguments or its environment. One 120-second deadline covers the whole
+download, after which the coordinator kills and reaps the process. The clock cannot
+interrupt the operating system while it creates or reaps a process.
+
+| Concern | Enforced by |
+| --- | --- |
+| Allowed hosts, port 443, credential removal | Factory |
+| Server identity | TLS certificate and hostname checks, including through a proxy |
+| Which IP address an allowed name reaches | **Your DNS, firewall or proxy, not Factory** |
+
+- The token goes only to `api.github.com`. At most five redirects are followed, only to
+  `api.github.com`, `results-receiver.actions.githubusercontent.com` or
+  `<account>.blob.core.windows.net`. A download host cannot redirect back to the API.
+  A malformed redirect, such as `https:next`, an empty port or a broken header line, is refused.
+- These are [GitHub's documented runner log hosts](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
+  A new host fails closed until Factory is updated; there is no override.
+- Any Azure customer can own a blob hostname, and Azure Private Link can give one a private
+  address. Block private addresses at your firewall or proxy if you need that exclusion.
+- Only a complete, uncompressed `200` response with one `Content-Length` is accepted.
+  Chunked, compressed, partial or unframed responses are refused with no partial log.
+- The publisher token and the signed download URL, its query and its `sig` value are redacted
+  before the log is shortened, including where they overlap. A `sig` value under 16 bytes is
+  redacted only as part of its URL or query. Re-encoded or line-wrapped copies and other
+  secrets in a log are not detected. Treat log text as untrusted.
+
+The process receives only these coordinator variables: `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`HTTPS_PROXY`, `https_proxy`, `NO_PROXY` and `no_proxy`. They are trusted: a CA can
+authorize TLS interception, and a proxy controls routing. Lowercase names win, and an empty
+lowercase value disables the uppercase one. `SSLKEYLOGFILE`, `PYTHON*` and loader variables
+are never passed.
+
+- `HTTPS_PROXY` must look like `http://[user:password@]host[:port]`; the port defaults to 80.
+  Any other form, including `https://`, SOCKS, a missing scheme or an invalid IPv6 address,
+  fails even when `NO_PROXY` would bypass it. `ALL_PROXY` is ignored.
+- Proxies set only in macOS System Settings are not used for logs. Export a CA found only
+  in the macOS Keychain to a file and set `SSL_CERT_FILE`.
 
 Global Git URL rewrites, credential helpers, signing defaults and settings such as
 `http.sslCAInfo` are intentionally ignored. Configure repository-local non-secret

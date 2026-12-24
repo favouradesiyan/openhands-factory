@@ -163,7 +163,8 @@ ownership checks, leases and review protocols remain in use.
 The pinned dependency-parser adapter uses an injected callback without constructing
 the upstream repository. JSON GET reads reuse the pinned `github_request` and
 `github_paginate` helpers with local redirect and pagination safeguards. Draft PR
-writes and issue creation reuse the same request helper; raw logs still use `gh`.
+writes and issue creation reuse the same request helper; raw logs reuse it
+inside an isolated child process.
 The remaining transport, role skills, watchdog lifecycle and revision ownership
 work is tracked in #15. The durable graph and
 parallel workers are described in [feature coordination](features.md).
@@ -214,19 +215,17 @@ marker search; they never automatically repeat an uncertain POST. Existing
 operator reconciliation can bind the matching issue or record independent proof
 that the request was not sent.
 
-Raw job logs still use `gh` for a bounded streamed tail. The broader transport
-task in #15 therefore remains open.
+Raw job logs no longer use `gh`. A one-shot Python child under one 120-second parent
+deadline reuses `github_request` for authentication and headers. The other items in
+#15 remain open.
 
-A 22 December 2026 survey of `OpenHands/extensions` at
-`a98e22f5b2a75c10cd11ca4191575b3b940974b7` found that its shared GitHub helper
-still reads JSON bodies in full. GitHub's [job-log endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run)
-redirects to a short-lived download URL. Replacing the current subprocess would
-require credential-free redirect handling, a bounded tail and a whole-download
-timeout. A socket inactivity timeout alone is insufficient for a slowly streaming
-response. Keep the existing 120-second subprocess timeout and temporary-file spool
-until a replacement preserves all three guarantees; do not broaden JSON redirect
-permissions to accommodate logs. PR/issue creation and commit-status writes already
-use the shared HTTP helper and do not require `gh`.
+A 23 December 2026 survey of `OpenHands/extensions` at
+`249254e38baf8246f673b7191e6617a3be44ac94` found that its shared GitHub helper
+still parses JSON only, reads bodies in full and has no redirect policy. GitHub's [job-log endpoint](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run)
+redirects to a short-lived download URL. The log download is therefore a local
+adaptation, not upstream behavior: credential-free redirects, a bounded redacted tail
+and a whole-download deadline. JSON redirect permissions are unchanged. See
+[the job-log trust boundary](security.md#github-job-log-downloads).
 
-JSON transport verification is credential-free; live GitHub acceptance is a later
+Verification of both transports is credential-free; live GitHub acceptance is a later
 maintainer step.

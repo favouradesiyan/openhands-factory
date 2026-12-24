@@ -14,9 +14,9 @@ See [OpenHands station interoperability](interop.md) for triage, review and
 watchdog integration, current handoff limits and revision ownership.
 
 Start with [examples/github.toml](../examples/github.toml). Set the allowlisted `repo`,
-explicit model IDs and check commands for your sandbox. Install `git` and `gh`
-(`gh` is required for job logs; Git handles pushes and the pinned in-process
-transport handles JSON reads and writes) and export the configured publisher token and agent API keys on the trusted runner.
+explicit model IDs and check commands for your sandbox. Install `git`
+(Git handles pushes; pinned HTTP helpers handle JSON reads, writes and
+[job logs](security.md#github-job-log-downloads)) and export the configured publisher token and agent API keys on the trusted runner.
 The publisher needs issue/PR read access, contents write, and pull-request write.
 Opt-in `watchdog_statuses = true` also requires Commit statuses write; normal
 `tick`/`submit` reconciles interrupted status handoffs. See [watchdog handoff](interop.md#after-the-factory-review-and-delivery-watchdog) before enabling an external merge watchdog.
@@ -316,7 +316,7 @@ Set `scm = "gitlab"`, `repo` to a `group/subgroup/project` path or a quoted nume
 project ID, and `token_env` to the publisher variable's name. `gitlab_api_url`
 defaults to `https://gitlab.com/api/v4`; configure the full HTTPS API root for a
 self-managed instance, including any path prefix. URLs must contain no credentials,
-query or fragment. Install `git`; `gh` is unnecessary for GitLab. The publisher
+query or fragment. Install `git`. The publisher
 uses `api` scope for project REST operations. Branch publication additionally
 requires a verified **project access token**, Maintainer access, `write_repository`
 scope and permission to push the bot branch. Personal/group tokens cannot authorize

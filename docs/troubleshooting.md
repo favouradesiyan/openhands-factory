@@ -172,6 +172,25 @@ exit **2** can indicate a blocked CLI delivery; inspect the returned evidence.
 CLI status/validate/doctor have their own exit meanings; do not treat every nonzero
 result as a code defect or automatically restart all jobs.
 
+### GitHub job-log failures
+
+A failed log read blocks feedback polling before a receipt is created, so a later poll can
+retry. Messages never include response text or URLs.
+[The job-log boundary](security.md#github-job-log-downloads) lists allowed hosts and settings.
+
+| Message | Code | Recovery |
+| --- | --- | --- |
+| `HTTP 401` | `SCMAuthRequired` | Replace the publisher token. |
+| `HTTP 403` | `SCMAuthRequired` | Grant the token Actions read access. |
+| `rate limited` | `SCMFailed` | Retry later. |
+| `log is unavailable` | `SCMFailed` | Check in GitHub that the log still exists; rerun the job if it expired. |
+| `link was denied or expired` | `SCMFailed` | Retry; each attempt gets a new link. |
+| `redirect refused` | `SCMFailed` | GitHub used an unapproved host or a malformed redirect. Check for a Factory update. |
+| `connection failed` | `SCMFailed` | Check DNS, firewall, `HTTPS_PROXY` format and `SSL_CERT_FILE`. |
+| `incomplete or unsupported` | `SCMFailed` | Retry. If it persists, GitHub may have changed how it sends logs or errors; report it. |
+| `exceeded 120 seconds` | `SCMFailed` | Check connection speed and retry. |
+| `reader failed` | `SCMFailed` | Reinstall Factory in its own environment and check that the token is one line of at most 8 KiB. |
+
 ### Recorded draft refusals
 
 `DraftMismatch` or `HeadMismatch` during republication means the recorded draft could
