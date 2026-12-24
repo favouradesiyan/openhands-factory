@@ -142,6 +142,7 @@ def git(workspace: Path, *args: str, env=None, raw=False) -> str | bytes:
         # Git errors can include server-provided secrets; keep them out of prompts/state.
         failure = StageBlocked(f"git {args[0]} failed (exit {result.returncode})", "GitFailed")
         failure.signaled = result.returncode < 0  # A killed Git may leave filters or other helpers writing.
+        failure.workspace, failure.operation = Path(workspace), args[0]
         raise failure
     return result.stdout if raw or "-z" in args else result.stdout.strip()
 

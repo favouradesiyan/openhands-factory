@@ -81,9 +81,12 @@ handoff state permit it. Every delivery-governed stage, including a feedback chi
 follows one rule: proof of no contribution settles the stage as `pending`; without it the
 stage stays `running`, with an `uncertain` attempt, until operator reconciliation. The
 checkout lock excludes live coordinators only and is never evidence of worker exit.
-A local Git timeout in the delivery checkout, recorded under the lease, saves a `git_timeout`
-marker, which closes the same gate until reconciliation. It settles once the resumed coordinator
-verifies the fingerprint, before the factory's own commit changes the checkout.
+A local Git timeout, or a signal that kills Git, in the delivery checkout saves a `git_timeout`
+marker under the lease, which closes the same gate until reconciliation. It settles once the resumed
+coordinator verifies the fingerprint, before the factory's own commit changes the checkout.
+Outside the marked windows below, that marker is saved only after Git died. If the save fails or is
+not confirmed, nothing guarantees the gate: the operator must
+[stop and drain](troubleshooting.md#database-error-after-git-was-killed) before any retry.
 For Git between the author's return and the start of checks, and for the stage-baseline Git that
 `partial_work = "reset"` runs, the marker is saved before Git runs and cleared after it returns, so a
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an

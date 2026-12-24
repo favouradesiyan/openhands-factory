@@ -137,9 +137,9 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
-| `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. After a publication settlement, make the database readable and run `submit`; the stored intent or settled record decides what remains. |
-| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. If that `submit` reports `WorkspaceDrainRequired` with a `post-author`, `stage-baseline` or `checkout-install` item, a signal killed Git and its helpers may still be running: follow the [Git steps](#local-git-timeouts). Stop intake and `tick` first after a negative Git exit: some deliveries retry without `submit`. A negative exit such as `exit -9` means a signal killed Git, so look for surviving helpers before any retry: stop those using the delivery checkout, prepared or abandoned `*-checkout-*` directories and `*-previous`. The factory may create no drain item and may not block a retry. Do not use `unverified` to decide whether a retry is safe: it can survive restoration while a helper is running in the original delivery checkout. Abandoning a prepared directory does not prove that workers elsewhere stopped. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
-| `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). A timed-out new clone or prepared checkout needs no drain: retry `submit`, which clones into a new directory. Leave the abandoned `*-checkout-*` directory alone until its helpers exit. Only writes inside that directory are isolated; if a helper can write to sibling, absolute or shared paths, stop it before retrying. If the replacement is refused, `status` shows the new code: fix that cause, then run `submit`; `tick` does not resume an ordinary delivery. `tick` may keep retrying an Autofix delivery that still qualifies for a source refresh, and each new clone uses more disk space, so stop intake while you fix it. |
+| `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. If a signal or timeout may also have stopped Git, first follow [database error after Git was killed](#database-error-after-git-was-killed). After a publication settlement, make the database readable and run `submit`; the stored intent or settled record decides what remains. |
+| `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. A negative exit such as `exit -9` means a signal killed Git, and its helpers may still be running. In the delivery checkout this saves a drain item, and `submit` reports `WorkspaceDrainRequired`: follow the [Git steps](#local-git-timeouts). An ordinary exit code, including 128 or 137, creates no item. Some cases still create no item and do not block a retry: Git in another directory, Git run before the lease was held or by a `--plan` command, records saved by older versions, and a [failed marker save](#database-error-after-git-was-killed). So after any negative exit, stop intake and `tick`, then stop helpers using the delivery checkout, prepared or abandoned `*-checkout-*` directories and `*-previous` before any retry. Do not use `unverified` to decide whether a retry is safe: it can survive restoration while a helper is running in the original delivery checkout. Abandoning a prepared directory does not prove that workers elsewhere stopped. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
+| `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). If the command ended in a database error instead, follow [these steps](#database-error-after-git-was-killed). A timed-out new clone or prepared checkout needs no drain: retry `submit`, which clones into a new directory. Leave the abandoned `*-checkout-*` directory alone until its helpers exit. Only writes inside that directory are isolated; if a helper can write to sibling, absolute or shared paths, stop it before retrying. If the replacement is refused, `status` shows the new code: fix that cause, then run `submit`; `tick` does not resume an ordinary delivery. `tick` may keep retrying an Autofix delivery that still qualifies for a source refresh, and each new clone uses more disk space, so stop intake while you fix it. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
 | `EmptyRepair` | Confirmed repair produced no diff. Revisit the finding and implementation before consuming more work. |
 | `PersistentStateRequired` | Operation needs durable SQLite state. Configure a persistent DB and associated workspace, not an ephemeral/in-memory store. |
@@ -341,7 +341,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 ### Local Git timeouts
 
 These steps also cover a coordinator that died during post-author Git, stage-baseline Git or
-receipt-backed checkout verification. They also apply when a signal killed Git in these windows.
+receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
+delivery checkout; the item then names the Git subcommand, or the marked window that contained it.
 
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
    smudge filters, diff drivers and fsmonitor hooks. Killing Git does not stop them.
@@ -403,8 +404,31 @@ dispatch blocked. Draining a replacement `reset`,
 markerless blocks, missing retry checkpoints and a missing finished-author marker have no such
 recovery route. Preserve the checkout and history and do not edit the database to release them.
 
-If a recovery or retry command itself times out, check for helpers again and generate a fresh plan;
-those timeouts are not always recorded. The [plan](git-drain-plan.md#limits) lists other gaps.
+If a recovery or retry command itself times out or its Git is killed, check for helpers again and
+generate a fresh plan; those interruptions are not always recorded. The
+[plan](git-drain-plan.md#limits) lists other gaps.
+
+#### Database error after Git was killed
+
+Outside the marked windows, the drain marker is saved only after Git died. If that first save fails or
+is not confirmed, the factory cannot guarantee that the next `submit` or `tick` is refused. When the
+marker was not stored, a retry can start an agent, push or move the checkout beside a live helper.
+
+Use these steps when `submit`, `tick`, `reconcile-review --manifest` or `retry --manifest` ends in a
+database error or `LeaseLost`, and a signal or timeout may have stopped Git. The last line of the output
+may show only the database error. The Python traceback above it may show the cause, such as
+`git status failed (exit -9)`. If the cause is not visible, assume that Git was killed.
+
+1. Stop intake and `tick`. Do not retry.
+2. Stop every Git process and helper using the checkout. Preserve late output outside it.
+3. Restore database access and read the saved state. Do not edit the database.
+4. If `reconcile-interrupted --plan` lists a Git item, attest the drain, apply the manifest and run
+   `submit`.
+5. If its `items` list is empty, there is nothing to attest and applying it is refused. This is **not**
+   proof that a retry is safe. Record your drain evidence outside the factory and inspect the checkout.
+   Then run `submit`, or generate a new plan if a recovery or retry command failed.
+
+An attestation made before this interruption does not cover it, even if the factory still accepts it.
 
 ## Retained raw evidence
 

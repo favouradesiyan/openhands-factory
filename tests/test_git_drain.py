@@ -128,8 +128,9 @@ def expire(monkeypatch):
     """Time out the next Git command containing one exact argument, before or after it runs.
 
     ``when`` filters by working directory; ``stop`` runs first and can raise another interruption.
+    ``code`` reports that exit instead of a timeout; a negative one means a signal killed Git.
     """
-    def arm(argument, after=False, when=lambda cwd: True, stop=lambda: None):
+    def arm(argument, after=False, when=lambda cwd: True, stop=lambda: None, code=None):
         run, armed = subprocess.run, [True]
 
         def once(command, *args, **kwargs):
@@ -138,6 +139,8 @@ def expire(monkeypatch):
                 if after:
                     run(command, *args, **kwargs)
                 stop()
+                if code is not None:
+                    return subprocess.CompletedProcess(command, code, "", "PRIVATE")
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"], output="PRIVATE")
             return run(command, *args, **kwargs)
         monkeypatch.setattr(subprocess, "run", once)

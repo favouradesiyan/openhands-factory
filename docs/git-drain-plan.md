@@ -18,6 +18,10 @@ The third part closes it for stage-baseline Git. With `partial_work = "reset"`, 
 failed attempt. That reset also ran before the failed attempt's retry or cooldown was saved, so an
 interruption lost both.
 
+The fourth part covers a signal that kills Git itself outside those marked windows. The coordinator
+detected it, but saved an ordinary `GitFailed` with no drain item. `tick` could then push a published
+repair, and `submit` could start the next agent, beside a filter that was still writing.
+
 ## Reuse survey
 
 | Surveyed | Decision |
@@ -29,9 +33,9 @@ interruption lost both.
 | Factory lease, checkout lock, fingerprint, `commit_intent`, repair ledgers | Reused unchanged |
 | Factory interrupted items, recovery gate, `reconcile-interrupted`, receipts | Extended with one item kind |
 
-New code is one typed exception (`GitTimeout`), one attribute on the existing `GitFailed` error that
-records whether a signal killed Git, one marker in the saved delivery, one context
-manager that records timeouts escaping the normal failure path, one that saves the marker before
+New code is one typed exception (`GitTimeout`), attributes on the existing `GitFailed` error that
+record the checkout, the subcommand and whether a signal killed Git, one marker in the saved delivery, one context
+manager that records timeouts and signals escaping the normal failure path, one that saves the marker before
 post-author, stage-baseline or receipt-backed checkout Git, a wrapper that saves an enrolled
 stage's retry proof with the baseline marker, and one field in the existing `checkout_install`
 receipt. The canonical checkout checks reuse that marker and the existing auth recovery flag.
@@ -44,6 +48,9 @@ There is no process manager, dependency, database schema, manifest format or con
 
 - A timeout in the delivery checkout saves `git_timeout` with a run ID, the Git subcommand and the
   time. Arguments and output are not saved. `submit` and `tick` then stop for a drain.
+- A signal that kills Git in the delivery checkout saves the same marker and needs the same drain, but
+  is still reported as `GitFailed`. Ordinary exits, including 128 and 137, save no marker. Neither does
+  a signal in a new clone, a prepared checkout or the temporary publication repository.
 - Post-author Git covers the diff policy, staging, commit and diff steps between the author's return
   and the start of checks. Before any of it runs, the factory saves `git_timeout` with a new run ID,
   the operation `post-author` and `pending: true`. If that save fails, no Git runs.
@@ -62,6 +69,8 @@ There is no process manager, dependency, database schema, manifest format or con
 - A timeout inside a marked step replaces its own pending marker with a new run ID and the exact
   subcommand, so there is one item to reconcile. The pending marker gates until that save. A later
   timeout keeps an earlier crashed marker under `superseded`.
+- A signal inside a marked step keeps that step's own pending marker and run ID. Historical
+  `stage-baseline` recovery accepts only that exact marker.
 - Stage-baseline Git uses the same pending marker with the operation `stage-baseline`, for delivery
   stages and for the feedback verifier, whose marker is saved on the parent delivery. The saved
   `dispatch` stays during Git. A baseline that needs no Git saves no marker.
@@ -83,7 +92,7 @@ There is no process manager, dependency, database schema, manifest format or con
 - Manual jobs now reject `partial_work = "reset"` before dispatch and use
   [manual recovery](usage.md#recover-a-manual-smoke-job). Discovery never resets.
 - If an interrupted stage or check already gates the delivery, no Git item is added.
-- Another Git timeout replaces the run ID, which voids earlier manifests. The old marker is kept
+- Another Git timeout, or a signal outside a marked step, replaces the run ID, which voids earlier manifests. The old marker is kept
   under `superseded`.
 - The manifest item has exactly `git`, `run_id` and `operation`. A dirty checkout is allowed because
   it may hold a finished author's work; the fingerprint binds it.
@@ -158,8 +167,15 @@ restart preflight still have no advance marker.
 - Only post-author Git, stage-baseline Git and the three checks above save advance markers.
   Polling, retry inspection, later checkout reads, checks, publication gates and push bundling
   can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
-- Gate and reconciliation fingerprinting have no advance marker. The gate records timeouts,
-  reconciliation does not.
+- **A failed or unconfirmed first marker save gives no guarantee.** It applies to signals and timeouts.
+  If SQLite rolled the save back, or the ownership read before it failed, saved state is unchanged and
+  has no marker. The next owner can then push, start an agent, move the checkout or accept an older
+  attestation. If the save committed and only its acknowledgement was lost, the marker gates. Receipts,
+  budgets and attempts are unchanged in every case. The operator must
+  [stop and drain](troubleshooting.md#database-error-after-git-was-killed) even if no marker survives.
+  A safe rollback needs a marker saved before each Git command, which is a separate design.
+- Gate and reconciliation fingerprinting have no advance marker. The gate records timeouts and
+  signals, reconciliation does not.
 - For older advanced blocked dispatches, only explicit reconciliation of the sole current pending
   `stage-baseline` item with its exact run ID and the same durable evidence can settle the dispatch.
   A replacement subcommand, archived or superseded marker, absent marker or missing proof cannot
@@ -179,23 +195,23 @@ restart preflight still have no advance marker.
 - A crash after Git finished but before the marker was cleared asks for a drain that was not needed.
 - Only a signal that kills Git itself is detected. If a filter or helper dies and Git exits with an
   ordinary error, its surviving children are not noticed.
-- Restart preflight runs outside failure recording. A signal or crash records nothing. An
-  immediate `submit` or `tick` can move the original beside a live helper.
-- Before the first clone, a crash leaves no evidence and a signal records only `GitFailed`.
-  A retry can clone and move the original beside a helper. A timeout gates, but the delivery
-  can become stranded if `main` advances after reconciliation.
-- Legacy adoption can start agents beside a helper after a signal or crash. Timeouts during
+- A coordinator crash during restart preflight records nothing. An immediate `submit` or `tick` can
+  move the original beside a live helper.
+- Before the first clone, a crash leaves no evidence. A retry can clone and move the original beside a
+  helper. A timeout or signal gates, but the delivery can become stranded if `main` advances after
+  reconciliation.
+- Legacy adoption can start agents beside a helper after a crash. Timeouts and signals during
   adoption and restart preflight are recorded.
 - After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
-- Timeouts before the lease is held are not recorded. This includes polling and the first read that
+- Timeouts and signals before the lease is held are not recorded. This includes polling and the first read that
   `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
   marker already gates the delivery; it starts no successor agent or push.
-- Timeouts during `reconcile-interrupted`, `retry --plan` and `reconcile-review --plan` are not
-  recorded. Check for helpers and generate a fresh plan after any of them.
-- A Git timeout while a stage or check item is open does not change that item's identity. Check for
+- Timeouts and signals during `reconcile-interrupted`, `retry --plan` and `reconcile-review --plan` are
+  not recorded. Check for helpers and generate a fresh plan after any of them.
+- A Git timeout or signal while a stage or check item is open does not change that item's identity. Check for
   Git helpers too before attesting, and discard a manifest generated before the timeout.
-- A timeout caught outside normal failure recording saves the marker but leaves the displayed status
+- A timeout or signal caught outside normal failure recording saves the marker but leaves the displayed status
   unchanged until the next `submit` reaches the recovery gate.
 - Helpers left by a Git command that succeeded are not detected.
 - Abandoning a clone or prepared checkout isolates only writes that stay inside that directory. It is a sibling
@@ -205,10 +221,10 @@ restart preflight still have no advance marker.
   under `tick`, and refused clones that an Autofix delivery retries, use more disk space each time.
 - Receipts saved by older versions have no `unverified` marker, and older versions ignore it. Inspect
   blocked installations before upgrading or downgrading.
-- Timeouts saved by older versions are not converted. Inspect those deliveries before upgrading.
+- Timeouts and `GitFailed` records saved by older versions are not converted. Inspect those deliveries before upgrading.
 
 [#26](https://github.com/favouradesiyan/openhands-factory/issues/26) stays open and unattended
-publication stays blocked. Worker shutdown proof, Docker teardown and live handoff acceptance are
+publication stays blocked: production operation stays paused and this change does not complete #26. Worker shutdown proof, Docker teardown and live handoff acceptance are
 outside this change. These host Git checks preserve delivery identity, artifacts and publication
 ownership evidence. They require an operator to confirm shutdown and cover only part of the work
 that unsupported local executors can leave running.
@@ -232,4 +248,10 @@ feedback verifier, a manual job, atomic blocking and historical reconciliation a
 `tests/test_checkout_install_drain.py` kills the coordinator and Git during each marked
 verification, leaving a real filter alive. Credential-free controls cover auth evidence,
 refresh, rename ordering, GitLab source receipts and failure handling.
+`tests/test_signal_drain.py` kills a real Git with SIGKILL while its clean filter keeps running, for
+`tick` on a published repair and `submit` on an enrolled delivery. No successor runs while the filter is
+alive; after an attested drain, one continuation runs with no agent replay or extra budget use. Injected
+`-9` exits cover the other unmarked boundaries, including the feedback verifier and a GitLab repair on
+fake adapters. Failed marker saves are read back through a new connection. Tests named `known_limitation`
+assert the unsafe retry after a rollback or failed ownership read; they do not show that it is safe.
 None of these files exercises a live provider, tracker or Docker runtime.

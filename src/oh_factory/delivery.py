@@ -954,13 +954,20 @@ class Delivery:
                 self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
                 return {"job_id": job_id, **data}
 
+    @staticmethod
+    def _git_killed(exc):
+        """A timeout or signal stopped Git itself, so its helpers may still be writing."""
+        return isinstance(exc, GitTimeout) or getattr(exc, "signaled", False)
+
     def _mark_git_timeout(self, job_id, data, exc):
-        """Require a drain of the delivery checkout after Git timed out in it."""
-        if (not isinstance(exc, GitTimeout) or exc.workspace != Path(data["workspace"])
+        """Require a drain of the delivery checkout after Git was killed in it."""
+        if (not self._git_killed(exc) or getattr(exc, "workspace", None) != Path(data["workspace"])
                 or any(not item.get("git") for item in self.store.interrupted_items(job_id, data))):
             return False
         marker = {"run_id": uuid.uuid4().hex, "operation": exc.operation, "at": time.time()}
         previous = data.get("git_timeout")
+        if previous and previous["run_id"] == getattr(exc, "retains", None):
+            return False  # Its own pending marker already gates, and baseline recovery needs it unchanged.
         if previous and previous["run_id"] != getattr(exc, "replaces", None):
             # A new run ID voids any attestation made before this timeout.
             marker["superseded"] = previous.pop("superseded", []) + [previous]
@@ -972,7 +979,9 @@ class Delivery:
         """Record owned timeouts that escape _record_failure, leaving other saved state alone."""
         try:
             yield
-        except GitTimeout as exc:
+        except (GitTimeout, StageBlocked) as exc:
+            if not self._git_killed(exc):
+                raise
             lease.check()
             data = self.store.delivery(job_id)
             if data and self._mark_git_timeout(job_id, data, exc):
@@ -1044,7 +1053,9 @@ class Delivery:
         except (StageBlocked, UnicodeDecodeError) as exc:
             # Git returned: its output is decoded only after it exits. A lost lease proves nothing,
             # and Git killed by a signal may have left helpers behind.
-            if getattr(exc, "code", None) != "LeaseLost" and not getattr(exc, "signaled", False):
+            if getattr(exc, "signaled", False):
+                exc.retains = marker["run_id"]
+            elif getattr(exc, "code", None) != "LeaseLost":
                 clear()
             raise
         clear()
