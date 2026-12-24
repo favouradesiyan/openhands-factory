@@ -173,7 +173,7 @@ def _signed_forms(location, url):
     forms = {location.encode(), url.encode(), url.partition("#")[0].encode(), query.encode()}
     for field in query.split("&"):
         name, _, value = field.partition("=")
-        if name.lower() == "sig":
+        if unquote_to_bytes(name).lower() == b"sig":
             forms |= {sig for sig in (value.encode(), unquote_to_bytes(value)) if len(sig) >= 16}
     return forms - {b""}
 

@@ -253,6 +253,15 @@ def test_echoed_signed_url_is_redacted(read):
     assert log == "[REDACTED]|" * 5 + "kept"
 
 
+@pytest.mark.parametrize("key", ["%73ig", "s%69g", "si%67", "%73%69%67", "%53%49%47", "S%69G"])
+def test_encoded_signature_name_is_redacted_with_the_same_minimum(read, key):
+    decoded, short = "c2lnbmF0dXJl+ZmFrZQ==", "x" * 15
+    log = read(moved(BLOB.replace("sig=", key + "=")), ok(f"{SIG}|{decoded}|kept".encode()))
+    assert log == "[REDACTED]|[REDACTED]|kept"
+    log = read(moved(f"https://logs1.blob.core.windows.net/x?{key}={short}"), ok(f"{key}={short}|{short}".encode()))
+    assert log == f"[REDACTED]|{short}"
+
+
 @pytest.mark.parametrize("token", ["x" * 8193, "bad\ntoken"])
 def test_unusable_token_fails_before_connecting(read, relay, token):
     message, code = blocked(read, token=token)
