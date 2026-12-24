@@ -262,10 +262,26 @@ immediately before a push. The adapter then checks the branch for ambiguity, rea
 the numbered draft and updates that number. A missing, replaced, duplicate, ready,
 closed or moved draft is refused with `DraftMismatch` or `HeadMismatch`; the factory
 never creates or adopts another one. The update reply must confirm the same number,
-reviewed SHA, open draft state and requested body, and include a draft link. A GitLab
-update reply without a head SHA is refused rather than re-read. The provider offers no
+reviewed SHA, open draft state and requested body, and link to that exact draft. A GitLab
+update reply without a head SHA is refused rather than re-read. While GitLab is still
+preparing the recorded MR's head, every response must already show the same number,
+project, branches, issue marker and open draft state; otherwise it is refused without
+another read. The provider offers no
 conditional metadata write, so a maintainer change between that last read and the write
 cannot be prevented.
+
+Every PR/MR link the factory accepts must be the provider's canonical link for the
+verified number. GitHub links must be ASCII `https://github.com/<repo>/pull/<number>`, ignoring
+letter case. GitLab links must be the bound numeric project's `web_url` followed by
+`/-/merge_requests/<number>`, so instance prefixes, renames and a numeric `repo` work
+without relying on the configured path. The project `web_url` must be credential-free
+HTTPS on the `gitlab_api_url` origin, with its instance prefix and the bound project’s
+current `path_with_namespace`. This is checked before a first-publication POST too. An instance that reports `http://` links, another
+host, or MR links without `/-/` is therefore refused, including for lookups that only
+check whether an MR merged. A lookup that finds a renamed project refreshes the project
+by number before the final MR read; this needs read access only. A draft that also
+reports a merge, or a GitLab response whose `draft` and `work_in_progress` values
+disagree, is refused.
 
 Refusals and lost replies keep the publication intent, recorded draft and repair
 history. After correcting the draft, `submit` repeats the update on it without another

@@ -155,12 +155,12 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `RequirementsChanged` | Issue/spec changed after intake. For an eligible unpublished standalone delivery, use `retry --plan`, review the updated issue, fill in the manifest reason, then apply with `retry --manifest`. This consumes one remaining initial repair round and rebuilds all approvals/checks. See [requirements recovery](delivery.md#re-plan-changed-requirements). |
 | `RequirementsRetryUnavailable` | Explicit retry does not cover this source/lifecycle: legacy or missing snapshot, feature/Jira, Autofix, published work or remote publication state. Preserve evidence and use the appropriate source/ownership recovery. Do not remove associations or publication intents to qualify. |
 | `RequirementsRetryConflict` | The manifest, issue, saved state, roles or configuration changed, or the reason is missing. Inspect again before authorizing. After an already committed retry, use ordinary `submit` to resume; do not recreate the old revision or reset its budget. |
-| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. |
+| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. It is also reported when a GitLab project's `web_url` is missing or does not match its current namespace and the configured HTTPS instance prefix; correct the instance's external URL or the configured API root, restart the factory, then retry. |
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. This also applies to MR description updates that need no push. |
 | `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
 | `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
-| `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
+| `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
 | `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. |
@@ -187,9 +187,14 @@ are kept. Compare `draft_number` in the delivery record with the PR/MR on the pr
 - **Missing or invalid saved number:** there is no automatic repair. Keep the database
   and establish ownership from historical evidence; do not copy a number from whichever
   draft currently uses the branch.
+- **Link to a different PR/MR:** compare the provider's link with `draft_number` and the
+  bound repository or project. If a GitLab project was renamed during publication,
+  `submit` refreshes its address and continues. Otherwise correct the instance's external
+  URL, or a GitHub `repo` that no longer names the repository.
 - **Unconfirmed update reply:** run `submit`. It repeats the same update on the recorded
-  draft and checks the returned body. A malformed reply, including a blank draft link or a
-  null or absent GitLab head SHA, is reported as `SCMFailed` and keeps the same saved link and intent.
+  draft and checks the returned body. A malformed reply, including a blank draft link, a
+  null or absent GitLab head SHA, or conflicting GitLab draft flags, is reported as
+  `SCMFailed` and keeps the same saved link and intent.
 
 Once the exact draft is available, `submit` finishes without rerunning completed roles,
 pushing the same SHA again or charging another repair. Do not delete the intent or

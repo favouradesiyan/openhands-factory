@@ -70,7 +70,7 @@ def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue
     marker = f"<!-- oh-factory issue: {issue.url} -->"
     if (draft.repo != repo or draft.head_repo != repo or draft.base != base
             or draft.branch != branch or marker not in draft.body
-            or not draft.draft or not draft.open):
+            or not draft.draft or not draft.open or draft.merged):
         raise StageBlocked("existing draft does not match this open draft delivery", "DraftMismatch")
 
 
@@ -104,7 +104,9 @@ class SCM(Protocol):
     def eligible_issues(self, label: str) -> list[Issue]: ...
     def get_issue(self, number: int) -> Issue: ...
     def checkout(self, workspace: Path, base: str, branch: str) -> dict | None: ...
-    def find_draft(self, branch: str) -> Draft | None: ...
+    def find_draft(self, branch: str, *, recorded: tuple[int, str, str, str, Issue] | None = None) -> Draft | None:
+        """Pass validate_recorded_draft's (number, repo, base, branch, issue) to refuse any other draft."""
+        ...
     def remote_head(self, branch: str) -> str | None: ...
     def push(self, workspace: Path, branch: str, sha: str, expected: str | None) -> None: ...
     def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str,
@@ -355,8 +357,12 @@ class GitHub(GitRemote):
         if data["head"].get("repo") is not None:
             self._fields(data["head"]["repo"], resource, required=(("full_name", str),))
         if (data["number"] < 1 or not data["html_url"].strip() or "body" not in data
-                or "repo" not in data["head"]):
+                or "repo" not in data["head"]
+                or ("merged" in data and type(data["merged"]) is not bool)):
             raise self._malformed(resource)
+        expected = f"https://github.com/{self.repo}/pull/{data['number']}"
+        if not data["html_url"].isascii() or data["html_url"].casefold() != expected.casefold():
+            raise StageBlocked("GitHub returned a link to a different pull request", "DraftMismatch")
         return self._draft(data)
 
     def _feedback_record(self, record, resource):
@@ -486,15 +492,19 @@ class GitHub(GitRemote):
         return Draft(p["number"], p["html_url"], p["base"]["repo"]["full_name"],
                      p["head"]["repo"]["full_name"] if p["head"]["repo"] else "",
                      p["base"]["ref"], p["head"]["ref"], p["head"]["sha"],
-                     p["body"] or "", p["draft"], p["state"] == "open", bool(p.get("merged_at")))
+                     p["body"] or "", p["draft"], p["state"] == "open",
+                     p.get("merged") is True or bool(p.get("merged_at")))
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         records = self._list(f"repos/{self.repo}/pulls", "pulls",
                              {"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}", "per_page": 100})
         drafts = [self._read_draft(p, "pulls") for p in records]
         if len(drafts) > 1:
             raise StageBlocked("multiple PRs match the delivery branch", "DraftMismatch")
-        return drafts[0] if drafts else None
+        draft = drafts[0] if drafts else None
+        if recorded is not None:
+            validate_recorded_draft(draft, *recorded)
+        return draft
 
     def _git_env(self):
         env = dict(self.agent_env)

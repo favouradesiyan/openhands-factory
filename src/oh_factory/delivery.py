@@ -1606,11 +1606,12 @@ class Delivery:
         self.store.run_phase(job_id, "publication", lease=lease)
         # None means a first publication; anything else must name the exact recorded draft.
         number = require_draft_number(data.get("draft_number")) if self._was_published(data) else None
-        existing = self.scm.find_draft(data["branch"])
         if number is not None:
-            validate_recorded_draft(existing, number, p.repo, p.base_branch, data["branch"], issue)
-        elif existing:
-            validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
+            existing = self._recorded_draft(issue, data)
+        else:
+            existing = self.scm.find_draft(data["branch"])
+            if existing:
+                validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
         remote = self.scm.remote_head(data["branch"])
         expected = repair["from_sha"] if repair else data.get("restart_remote_sha")
         intent = data.get("publication_intent")
@@ -1790,10 +1791,15 @@ class Delivery:
         intent = data.get("publication_intent")
         return {original, intent["sha"]} if intent and intent["expected"] == original else {original}
 
+    def _recorded_draft(self, issue, data):
+        recorded = (require_draft_number(data.get("draft_number")), self.project.repo,
+                    self.project.base_branch, data["branch"], issue)
+        draft = self.scm.find_draft(data["branch"], recorded=recorded)
+        validate_recorded_draft(draft, *recorded)
+        return draft
+
     def _owned_remote(self, issue, data, allowed):
-        draft = self.scm.find_draft(data["branch"])
-        validate_recorded_draft(draft, data.get("draft_number"), self.project.repo,
-                                self.project.base_branch, data["branch"], issue)
+        draft = self._recorded_draft(issue, data)
         if draft.sha not in allowed or self.scm.remote_head(data["branch"]) != draft.sha:
             raise StageBlocked("remote head differs from the owned delivery", "HeadMismatch")
         return draft

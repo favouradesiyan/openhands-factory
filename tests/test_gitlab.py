@@ -28,6 +28,7 @@ BRANCH = "factory/issue-3"
 SOURCE = "https://gitlab.example/prefix/group/team/repo/-/issues/3"
 BODY = f"<!-- oh-factory issue: {SOURCE} -->\nCloses {SOURCE}"
 PROJECT = {"id": 42, "path_with_namespace": REPO,
+           "web_url": "https://gitlab.example/prefix/group/team/repo",
            "http_url_to_repo": "https://gitlab.example/prefix/group/team/repo.git"}
 
 

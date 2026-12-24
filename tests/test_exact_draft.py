@@ -1,5 +1,6 @@
 """Republication stays bound to the recorded draft, on the wire and across Delivery settlement."""
 from dataclasses import replace
+from types import SimpleNamespace
 from urllib.error import URLError
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from oh_factory._vendor import github_client
 from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.gitlab import GitLab
-from oh_factory.scm import GitHub
+from oh_factory.scm import Draft, GitHub, validate_draft
 from test_delivery import FakeSCM, delivery, submit  # noqa: F401
 from test_feedback import finding, publish, repair, restart
 from test_gitlab import API, PROJECT
@@ -32,6 +33,7 @@ class Wire:
         self.listed, self.detail, self.reply = None, {}, {}
         self.reads = []  # Overrides for the next numbered reads; later reads use detail.
         self.token = dict(TOKEN)
+        self.project = dict(PROJECT)  # What GitLab currently reports for the bound numeric project.
         if provider == "github":
             self.scm = GitHub("owner/repo", "TOKEN", env={"TOKEN": "fixture"})
             monkeypatch.setattr(github_client, "github_request", lambda token, method, path, body=None, **kw:
@@ -55,7 +57,7 @@ class Wire:
                              "ref": BRANCH, "sha": sha},
                     "body": body, "draft": not ready, "state": "closed" if closed else "open"}
         else:
-            data = {"iid": number, "web_url": f"https://gitlab.example/owner/repo/-/merge_requests/{number}",
+            data = {"iid": number, "web_url": f"{self.project['web_url']}/-/merge_requests/{number}",
                     "source_project_id": 99 if foreign else 42, "target_project_id": 42, "target_branch": base,
                     "source_branch": BRANCH, "sha": sha, "description": body, "draft": not ready,
                     "state": "closed" if closed else "opened"}
@@ -69,6 +71,8 @@ class Wire:
             return {**self.token, "access_level": 40}
         if method == "GET" and path == self.collection:
             return [self.draft()] if self.listed is None else self.listed
+        if method == "GET" and path == "/projects/42":
+            return self.project
         if method == "GET":
             assert path == self.numbered, "followed an unverified number"
             return self.draft(**(self.reads.pop(0) if self.reads else self.detail))
@@ -187,7 +191,8 @@ def test_unprepared_write_reply_cannot_redirect_the_reread(gitlab_wire, monkeypa
 @pytest.fixture
 def waits(monkeypatch):
     waits = []
-    monkeypatch.setattr("oh_factory.gitlab.time.sleep", waits.append)
+    # Replace only the adapter's clock: subprocess also polls Git through the global time.sleep.
+    monkeypatch.setattr("oh_factory.gitlab.time", SimpleNamespace(sleep=waits.append))
     return waits
 
 
@@ -210,6 +215,21 @@ def test_malformed_head_read_is_not_polled_into_a_write(gitlab_wire, waits, sha,
 def test_each_pending_read_is_validated_before_the_next(gitlab_wire, waits, pending, change, code):
     gitlab_wire.reads = [{"sha": None}] * pending + [{"sha": None, **change}]
     refused(gitlab_wire, code)
+    assert gitlab_wire.calls.count(("GET", gitlab_wire.numbered)) == pending + 1
+    assert gitlab_wire.writes == [] and len(waits) == pending
+
+
+UNOWNED = [{"ready": True}, {"closed": True}, {"state": "merged"}, {"source_branch": "other"},
+           {"base": "other"}, {"body": "foreign"}, {"body": None}]
+
+
+@pytest.mark.parametrize("change", UNOWNED)
+@pytest.mark.parametrize("sha", [None, "", ABSENT])
+@pytest.mark.parametrize("pending", [0, 1])
+def test_unowned_pending_read_is_not_polled_into_a_write(gitlab_wire, waits, pending, sha, change):
+    # Every later read is valid, so only the unowned response itself can stop the write.
+    gitlab_wire.reads = [{"sha": None}] * pending + [{"sha": sha, **change}]
+    refused(gitlab_wire)
     assert gitlab_wire.calls.count(("GET", gitlab_wire.numbered)) == pending + 1
     assert gitlab_wire.writes == [] and len(waits) == pending
 
@@ -264,8 +284,214 @@ def test_blank_draft_url_is_refused_at_every_boundary(wire, url):
     assert wire.writes == [wire.update, ("POST", wire.collection)]
 
 
-@pytest.mark.parametrize("url", BLANK_URLS)
-def test_blank_update_url_keeps_the_saved_link_and_intent_until_retry(delivery, wire, url):
+WRONG_LINKS = {
+    "number": lambda link: link[:-1] + "8",
+    "number-prefix": lambda link: link + "7",
+    "repository": lambda link: link.replace("/repo/", "/other/"),
+    "namespace": lambda link: link.replace("/repo/", "/repo/fork/"),
+    "origin": lambda link: link.replace("https://", "https://foreign."),
+    "port": lambda link: link.replace(".example/", ".example:444/").replace(".com/", ".com:444/"),
+    "scheme": lambda link: link.replace("https:", "http:"),
+    "credentials": lambda link: link.replace("https://", "https://user@"),
+    "resource": lambda link: link.replace("/pull/", "/issues/").replace("/merge_requests/", "/issues/"),
+    "subpage": lambda link: link + "/files",
+    "query": lambda link: link + "?view=8",
+    "fragment": lambda link: link + "#8",
+    "space": lambda link: link + " ",
+}
+
+
+def wrong_link(wire, kind):
+    link = wire.draft()[wire.link]
+    changed = WRONG_LINKS[kind](link)
+    assert changed != link
+    return {wire.link: changed}
+
+
+@pytest.mark.parametrize("kind", WRONG_LINKS)
+def test_link_to_anything_but_the_verified_draft_is_refused_at_every_boundary(wire, kind):
+    wire.reads = [wrong_link(wire, kind)]
+    refused(wire)
+    assert wire.calls[-1] == ("GET", wire.numbered) and wire.writes == []
+    wire.reply = wrong_link(wire, kind)
+    refused(wire)
+    assert wire.calls[-1] == wire.update and wire.writes == [wire.update]
+    wire.listed = []
+    refused(wire, expected=None)
+    assert wire.writes == [wire.update, ("POST", wire.collection)]
+
+
+@pytest.mark.parametrize("kind", ["number", "repository", "origin"])
+def test_wrong_listed_github_link_is_refused_before_the_numbered_read(monkeypatch, kind):
+    wire = Wire("github", monkeypatch)
+    wire.listed = [wire.draft(**wrong_link(wire, kind))]
+    refused(wire)
+    assert wire.calls == [("GET", wire.collection)]
+
+
+def test_github_link_rejects_unicode_casefold_aliases(monkeypatch):
+    wire = Wire("github", monkeypatch)
+    malformed = {"html_url": "httpſ://github.com/owner/repo/pull/7"}
+    wire.reads = [malformed]
+    refused(wire)
+    assert wire.writes == []
+    wire.reply = malformed
+    refused(wire)
+    assert wire.writes == [wire.update]
+
+
+def test_github_link_ignores_only_letter_case(monkeypatch):
+    wire = Wire("github", monkeypatch)
+    wire.detail = wire.reply = {"html_url": "https://github.com/Owner/Repo/pull/7"}
+    assert wire.publish().number == 7
+
+
+@pytest.mark.parametrize("root", ["https://gitlab.example", "https://gitlab.example/prefix"])
+@pytest.mark.parametrize("repo", ["owner/repo", "42"])
+def test_gitlab_link_follows_project_metadata_not_the_configured_alias(gitlab_wire, repo, root):
+    gitlab_wire.scm.repo = repo
+    gitlab_wire.scm.api_url = root + "/api/v4"
+    gitlab_wire.project["web_url"] = root + "/group/team/repo"
+    gitlab_wire.scm._project_data = dict(gitlab_wire.project)
+    draft = gitlab_wire.publish()
+    assert (draft.number, draft.repo, draft.url) == (7, repo, root + "/group/team/repo/-/merge_requests/7")
+    gitlab_wire.calls.clear()
+    gitlab_wire.detail = {"web_url": f"{root}/{repo}/-/merge_requests/7"}
+    refused(gitlab_wire)
+    assert gitlab_wire.writes == []
+
+
+def test_gitlab_rename_refreshes_the_bound_project_before_the_final_read(gitlab_wire):
+    gitlab_wire.project.update(web_url="https://gitlab.example/prefix/renamed/repo",
+                               path_with_namespace="renamed/repo")
+    assert gitlab_wire.publish().url == "https://gitlab.example/prefix/renamed/repo/-/merge_requests/7"
+    assert gitlab_wire.calls[-4:] == [("GET", gitlab_wire.collection), ("GET", "/projects/42"),
+                                      ("GET", gitlab_wire.numbered), gitlab_wire.update]
+    gitlab_wire.calls.clear()
+    gitlab_wire.publish()
+    assert ("GET", "/projects/42") not in gitlab_wire.calls
+
+
+def test_gitlab_rename_during_the_update_is_confirmed_on_retry(gitlab_wire):
+    renamed = "https://gitlab.example/prefix/renamed/repo"
+    gitlab_wire.reply = {"web_url": renamed + "/-/merge_requests/7"}
+    refused(gitlab_wire)
+    gitlab_wire.project.update(web_url=renamed, path_with_namespace="renamed/repo")
+    gitlab_wire.reply = {}
+    assert gitlab_wire.publish().url == renamed + "/-/merge_requests/7"
+    assert gitlab_wire.writes == [gitlab_wire.update] * 2
+
+
+@pytest.mark.parametrize("project", [82, None, True, "42"])
+def test_refreshed_project_must_keep_the_bound_numeric_identity(gitlab_wire, project):
+    gitlab_wire.project.update(id=project, web_url="https://gitlab.example/prefix/renamed/repo")
+    refused(gitlab_wire, "SourceMismatch")
+    assert gitlab_wire.calls[-1] == ("GET", "/projects/42") and gitlab_wire.writes == []
+
+
+@pytest.mark.parametrize("url", [ABSENT, None, 7, "", "https://foreign.example/prefix/group/team/repo",
+                                 "http://gitlab.example/prefix/group/team/repo",
+                                 "https://gitlab.example:444/prefix/group/team/repo",
+                                 "https://user@gitlab.example/prefix/group/team/repo",
+                                 "https://gitlab.example/prefix/group/team/repo?x", "https://[bad"])
+def test_untrusted_project_web_url_cannot_confirm_a_link(gitlab_wire, url):
+    data = {**PROJECT, "web_url": url}
+    if url is ABSENT:
+        del data["web_url"]
+    gitlab_wire.scm._project_data = data
+    gitlab_wire.detail = {"web_url": f"{url}/-/merge_requests/7"}
+    refused(gitlab_wire, "SourceMismatch")
+    assert gitlab_wire.writes == []
+
+
+@pytest.mark.parametrize("expected", [7, None])
+@pytest.mark.parametrize("path", ["group/team/repo/../other", "group/team/other",
+                                  "group/team/repo/%2e%2e/other", "group/team/repo\\other"])
+def test_gitlab_project_link_must_match_the_canonical_namespace_before_writes(gitlab_wire, expected, path):
+    gitlab_wire.project["web_url"] = "https://gitlab.example/prefix/" + path
+    gitlab_wire.scm._project_data = dict(gitlab_wire.project)
+    if expected is None:
+        gitlab_wire.listed = []
+    refused(gitlab_wire, "SourceMismatch", expected=expected)
+    assert gitlab_wire.writes == []
+
+
+def test_gitlab_first_publication_refuses_http_project_url_before_post(gitlab_wire):
+    gitlab_wire.project["web_url"] = "http://gitlab.example/prefix/group/team/repo"
+    gitlab_wire.scm._project_data = dict(gitlab_wire.project)
+    gitlab_wire.listed = []
+    refused(gitlab_wire, "SourceMismatch", expected=None)
+    assert gitlab_wire.writes == []
+
+
+def test_gitlab_draft_lookup_needs_no_write_credentials(gitlab_wire):
+    gitlab_wire.token["revoked"] = True
+    assert gitlab_wire.scm.find_draft(BRANCH).number == 7
+    assert gitlab_wire.calls == [("GET", gitlab_wire.collection), ("GET", gitlab_wire.numbered)]
+
+
+GITLAB_READINESS = [{"draft": True, "work_in_progress": False}, {"draft": False, "work_in_progress": True},
+                    *({"draft": True, "work_in_progress": value} for value in (None, "true", 1, [], {})),
+                    {"draft": None, "work_in_progress": True}, {"draft": ABSENT},
+                    {"draft": ABSENT, "work_in_progress": 1}]
+
+
+@pytest.mark.parametrize("change", GITLAB_READINESS)
+def test_conflicting_or_untyped_gitlab_readiness_is_refused(gitlab_wire, waits, change):
+    for sha in ("reviewed", None):
+        gitlab_wire.calls.clear()
+        gitlab_wire.reads = [{"sha": sha, **change}]
+        refused(gitlab_wire, "SCMFailed")
+        assert gitlab_wire.calls[-1] == ("GET", gitlab_wire.numbered)
+        assert gitlab_wire.writes == [] and waits == []
+    gitlab_wire.reply = change
+    refused(gitlab_wire, "SCMFailed")
+    assert gitlab_wire.calls[-1] == gitlab_wire.update
+
+
+@pytest.mark.parametrize("change", [{}, {"work_in_progress": True}, {"draft": ABSENT, "work_in_progress": True}])
+def test_consistent_gitlab_readiness_is_accepted(gitlab_wire, change):
+    gitlab_wire.detail = gitlab_wire.reply = change
+    assert gitlab_wire.publish().draft is True
+
+
+def test_open_github_draft_with_a_merge_time_is_refused(monkeypatch):
+    wire = Wire("github", monkeypatch)
+    merged = {"merged_at": "2026-12-10T00:00:00Z"}
+    wire.reads = [merged]
+    refused(wire)
+    assert wire.calls[-1] == ("GET", wire.numbered) and wire.writes == []
+    wire.reply = merged
+    refused(wire)
+    assert wire.writes == [wire.update]
+    wire.detail = wire.reply = {"merged_at": None}
+    assert wire.publish().number == 7
+
+
+@pytest.mark.parametrize("merged,code", [(True, "DraftMismatch"), (None, "SCMFailed"),
+                                        (1, "SCMFailed"), ("true", "SCMFailed")])
+def test_github_explicit_merge_flag_is_validated(monkeypatch, merged, code):
+    wire = Wire("github", monkeypatch)
+    wire.reads = [{"merged": merged, "merged_at": None}]
+    refused(wire, code)
+    assert wire.writes == []
+    wire.reply = {"merged": merged, "merged_at": None}
+    refused(wire, code)
+    assert wire.writes == [wire.update]
+    wire.detail = wire.reply = {"merged": False, "merged_at": None}
+    assert wire.publish().number == 7
+
+
+def test_shared_ownership_check_refuses_a_merged_open_draft():
+    draft = Draft(7, "link", "owner/repo", "owner/repo", "main", BRANCH, "reviewed", BODY)
+    validate_draft(draft, "owner/repo", "main", BRANCH, ISSUE)
+    with pytest.raises(StageBlocked) as error:
+        validate_draft(replace(draft, merged=True), "owner/repo", "main", BRANCH, ISSUE)
+    assert error.value.code == "DraftMismatch"
+
+
+@pytest.mark.parametrize("reply", [*BLANK_URLS, *WRONG_LINKS, "readiness"])
+def test_unconfirmed_update_reply_keeps_the_saved_link_and_intent_until_retry(delivery, wire, reply):
     cfg, store, scm, agents, _ = delivery
     if wire.provider == "gitlab":
         cfg.projects["demo"].scm = "gitlab"
@@ -274,7 +500,14 @@ def test_blank_update_url_keeps_the_saved_link_and_intent_until_retry(delivery, 
     old = publish(delivery)
     scm.findings = [finding(delivery)]
     repair(delivery)
-    wire.reply = {wire.link: url}
+    if reply == "readiness":
+        wire.reply = ({"merged_at": "2026-12-10T00:00:00Z"} if wire.provider == "github" else
+                      {"work_in_progress": False})
+        code = "DraftMismatch" if wire.provider == "github" else "SCMFailed"
+    elif reply in WRONG_LINKS:
+        wire.reply, code = wrong_link(wire, reply), "DraftMismatch"
+    else:
+        wire.reply, code = {wire.link: reply}, "SCMFailed"
 
     def real_publish(issue, base, branch, sha, body, **kwargs):
         wire.sha = sha
@@ -282,7 +515,7 @@ def test_blank_update_url_keeps_the_saved_link_and_intent_until_retry(delivery, 
 
     scm.publish = real_publish
     result = submit(delivery)
-    assert result["error_code"] == "SCMFailed", result
+    assert result["error_code"] == code, result
     saved = store.delivery(old["job_id"])
     assert old["draft_url"] and (saved["draft_number"], saved["draft_url"]) == (7, old["draft_url"])
     assert saved["publication_intent"] == {"expected": old["reviewed_sha"], "sha": scm.remote}
@@ -355,6 +588,50 @@ def test_gitlab_feedback_repair_never_creates_or_adopts_another_draft(delivery, 
     assert set(gitlab_wire.writes) == {gitlab_wire.update}
 
 
+@pytest.mark.parametrize("change", [None, *UNOWNED])
+@pytest.mark.parametrize("lookup", [5, 6], ids=["publication-check", "push-guard"])
+def test_delivery_never_polls_past_an_unowned_pending_draft(delivery, gitlab_wire, waits, lookup, change):
+    cfg, store, scm, agents, _ = delivery
+    cfg.projects["demo"].scm = "gitlab"
+    scm.canonical_repo = API + "/projects/42"
+    scm.repo_aliases = {"owner/repo", scm.canonical_repo}
+    old = publish(delivery)
+    scm.findings = [finding(delivery)]
+    repair(delivery)
+    lookups = []
+
+    def real_find(branch, **kwargs):
+        gitlab_wire.sha = scm.remote
+        lookups.append(branch)
+        if len(lookups) == lookup:
+            # The intent is saved between the publication check and the push guard.
+            assert ("publication_intent" in store.delivery(old["job_id"])) is (lookup == 6)
+            assert scm.pushes == 1
+            gitlab_wire.calls.clear()
+            gitlab_wire.reads = [{"sha": None, **(change or {})}]
+        return gitlab_wire.scm.find_draft(branch, **kwargs)
+
+    def real_publish(issue, base, branch, sha, body, **kwargs):
+        gitlab_wire.sha = sha
+        return gitlab_wire.scm.publish(issue, base, branch, sha, body, **kwargs)
+
+    scm.find_draft, scm.publish = real_find, real_publish
+    result = submit(delivery)
+    if change is None:
+        assert result["status"] == "published" and len(lookups) == 6, result
+        assert len(waits) == 1 and scm.pushes == 2 and gitlab_wire.writes == [gitlab_wire.update]
+        return
+    assert result["error_code"] == "DraftMismatch", result
+    assert gitlab_wire.calls == [("GET", gitlab_wire.collection), ("GET", gitlab_wire.numbered)]
+    assert len(lookups) == lookup and waits == [] and scm.pushes == 1
+    calls = list(agents.calls)
+    delivery = restart(delivery)
+    resumed = submit(delivery)
+    assert resumed["status"] == "published" and resumed["draft_number"] == 7, resumed
+    assert agents.calls == calls and len(resumed["repairs"]) == 1
+    assert scm.pushes == 2 and gitlab_wire.writes == [gitlab_wire.update]
+
+
 @pytest.mark.parametrize("number", ["absent", None, 0, True, "7"])
 @pytest.mark.parametrize("remote_draft", [True, False])
 def test_published_record_without_a_valid_number_blocks_all_writes(delivery, number, remote_draft):
@@ -378,7 +655,7 @@ def test_published_record_without_a_valid_number_blocks_all_writes(delivery, num
     assert (scm.pushes, scm.creates, scm.updates) == (1, 1, 0) and agents.calls == calls
 
 
-@pytest.mark.parametrize("change", [{"number": 8}, {"draft": False}, {"open": False}])
+@pytest.mark.parametrize("change", [{"number": 8}, {"draft": False}, {"open": False}, {"merged": True}])
 @pytest.mark.parametrize("boundary", ["before-push", "after-push"])
 def test_draft_change_around_push_keeps_the_recorded_draft_and_resumes(delivery, monkeypatch, boundary, change):
     _, store, scm, agents, _ = delivery
@@ -413,7 +690,7 @@ def test_draft_change_around_push_keeps_the_recorded_draft_and_resumes(delivery,
     assert (saved["draft_number"], saved["draft_url"]) == (7, old["draft_url"])
 
     monkeypatch.undo()
-    scm.draft = replace(scm.draft, number=7, draft=True, open=True)
+    scm.draft = replace(scm.draft, number=7, draft=True, open=True, merged=False)
     calls = list(agents.calls)
     delivery = restart(delivery)
     resumed = submit(delivery)

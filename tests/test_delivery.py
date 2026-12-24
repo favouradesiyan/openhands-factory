@@ -65,7 +65,7 @@ class FakeSCM:
             return {"destination": self.canonical_repo, "base": base,
                     "sha": git(workspace, "rev-parse", "HEAD")}
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         return self.draft
 
     def remote_head(self, branch):
