@@ -9,7 +9,7 @@ from oh_factory.feedback import DIAGNOSTIC_LIMIT, diagnostic_text
 from oh_factory.errors import StageBlocked
 
 from test_scm import github, draft_json as base_gh_draft
-from test_gitlab import gitlab, draft_json as gl_draft, PROJECT
+from test_gitlab import gitlab, draft_json as gl_draft, PROJECT, Trace
 from test_delivery import delivery
 
 
@@ -204,10 +204,10 @@ def gitlab_records(gitlab, monkeypatch, *, discussions=(), pipelines=(), jobs=()
             return next(p for p in pipelines if str(p["id"]) == path.rsplit("/", 1)[-1])
         pytest.fail(f"Unexpected API read: {path}")
     monkeypatch.setattr(gitlab, "_api", api)
-    def trace(method, path, *, raw_limit):
-        assert method == "GET" and raw_limit == DIAGNOSTIC_LIMIT + 1
+    def trace(method, path, *, read, handlers):
+        assert method == "GET" and handlers
         calls.append(path)
-        return (traces or {}).get(int(path.split("/")[-2]), b"")[-raw_limit:]
+        return read(Trace((traces or {}).get(int(path.split("/")[-2]), b"")))
     monkeypatch.setattr(gitlab.transport, "request", trace)
     return calls
 

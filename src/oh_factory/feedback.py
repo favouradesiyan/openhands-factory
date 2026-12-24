@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import re
 
 
 DIAGNOSTIC_LIMIT = 16_384
@@ -15,6 +16,29 @@ def diagnostic_text(text, token, *, truncated=False):
     truncated = truncated or len(text) > DIAGNOSTIC_LIMIT
     notice = "[truncated; showing diagnostic tail]\n"
     return notice + text[-(DIAGNOSTIC_LIMIT - len(notice)):] if truncated else text
+
+
+def redact(chunks, secrets):
+    """Replace every exact secret, merging overlapping ones, even when they span chunks."""
+    pattern = re.compile(b"|".join(re.escape(s) for s in sorted(secrets, key=len, reverse=True)))
+    hold = max(map(len, secrets)) - 1
+    carry, covered = b"", 0  # covered: leading carry bytes that an emitted marker already replaced
+
+    def process(data, limit, done):
+        # A match may start only where the longest secret would be fully visible.
+        parts, position = [], 0
+        while (match := pattern.search(data, position)) and match.start() < limit:
+            if match.start() >= done:
+                parts += data[done:match.start()], b"[REDACTED]"
+            done = max(done, match.end())
+            position = match.start() + 1  # another secret may start inside this one
+        return b"".join(parts) + data[done:limit], data[limit:], max(0, done - limit)
+
+    for chunk in chunks:
+        data = carry + chunk
+        output, carry, covered = process(data, max(0, len(data) - hold), covered)
+        yield output
+    yield process(carry, len(carry), covered)[0]
 
 
 @dataclass(frozen=True)

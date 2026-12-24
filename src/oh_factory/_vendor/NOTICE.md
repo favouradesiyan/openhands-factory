@@ -14,8 +14,10 @@ self-identity requests also reject same-origin redirects before forwarding crede
 urllib state is changed. No automation setup, discovery, or agent runtime is
 vendored.
 
-The request helper also supports streaming a bounded plain-text tail for verified
-failed job traces, using the same authentication, timeout and redirect policy.
+Optional `read` and `handlers` arguments let a caller stream one response and add
+urllib handlers to that request's opener, with the same authentication, timeout and
+redirect policy. Only failed-job traces use them. The trace header and framing checks,
+completeness check and redaction are local code in `oh_factory/gitlab.py`, not upstream behavior.
 
 `feedback_checks.py` extracts unchanged methods from two scripts at the same
 extensions pin `c40a36f7ee8e11f5ad6b3011356b895a2b1d25f8` (MIT; see LICENSE):

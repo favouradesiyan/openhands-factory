@@ -75,6 +75,19 @@ class Response(io.BytesIO):
         self.close()
 
 
+class Trace(Response):
+    """A complete close-delimited 200, with the fields the trace reader checks."""
+    status, chunked, length = 200, False, None
+
+    def __init__(self, body):
+        super().__init__(body)
+        self.headers = Message()
+
+    def read(self, size=-1):
+        assert size == 8192  # Plain-text logs must never be read wholesale.
+        return super().read(size)
+
+
 def test_upstream_transport_url_encoding_pagination_and_credentials(gitlab, monkeypatch):
     calls = []
     class Opener:
@@ -97,10 +110,6 @@ def test_upstream_transport_url_encoding_pagination_and_credentials(gitlab, monk
 def test_job_trace_uses_hardened_transport_with_bounded_redacted_tail(gitlab, monkeypatch):
     from oh_factory.feedback import DIAGNOSTIC_LIMIT
 
-    class Trace(Response):
-        def read(self, size=-1):
-            assert size == 8192  # Plain-text logs must never be read wholesale.
-            return super().read(size)
     class Opener:
         def open(self, req, timeout):
             assert req.full_url == API + "/projects/42/jobs/9/trace"

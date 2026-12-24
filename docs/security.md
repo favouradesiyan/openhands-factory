@@ -143,6 +143,41 @@ are never passed.
 - Proxies set only in macOS System Settings are not used for logs. Export a CA found only
   in the macOS Keychain to a file and set `SSL_CERT_FILE`.
 
+### GitLab job traces
+
+Failed-job traces are read in the coordinator with the publisher token, from the configured
+GitLab origin only. Every redirect of a trace request is refused.
+
+**Redaction**
+- Every exact copy of the publisher token is replaced before the tail is cut, including
+  copies that overlap or span reads. No part of a matched token survives the cut.
+- Job metadata is redacted inside each decoded string and object key, so escaped tokens
+  match too. Numbers, booleans and nulls keep their type and are never redacted.
+- Encoded, line-wrapped or color-split copies, fragments already in GitLab's log and other
+  secrets are not detected. Treat trace text as untrusted.
+
+**Accepted responses**
+- Only a complete, uncompressed `200` is accepted. It may use one `Content-Length`, chunked
+  encoding, or neither, in which case the closed connection ends the trace.
+- Status and header lines follow the same CRLF and three-digit rules as GitHub job logs.
+  Each header block, including one from a skipped `100` reply, must also be well formed
+  before its status is used. A malformed `401` or `403` is therefore `SCMFailed`, not a token error.
+- Chunk sizes, delimiters, the final chunk and trailers are checked. Folded trailer lines are
+  refused, which is stricter than RFC 9112; folded headers are accepted.
+- A refused trace gives a fixed `SCMFailed` message with no response text and no partial evidence.
+
+These checks apply only to traces. Other GitLab requests, and a proxy's reply to `CONNECT`,
+keep Python's standard parsing.
+
+**Limits**
+- A trace with neither `Content-Length` nor chunked encoding looks complete if the connection
+  drops cleanly. So does a wrong length that matches the bytes received.
+- Memory use is bounded, but total time is not. The 30-second timeout covers inactivity, so a
+  server that keeps sending data can hold a poll open.
+- The checks use private attributes of CPython's `http.client`. Run
+  `tests/test_gitlab_trace.py` before using a new Python version.
+- Verification is credential-free. Live GitLab acceptance is separate and has not been done.
+
 Global Git URL rewrites, credential helpers, signing defaults and settings such as
 `http.sslCAInfo` are intentionally ignored. Configure repository-local non-secret
 settings where needed and provision the publisher's trusted system CA store.

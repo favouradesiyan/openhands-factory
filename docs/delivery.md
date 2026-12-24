@@ -464,6 +464,17 @@ first 100 annotations per check. Truncation is marked and the publisher token
 is redacted. Diagnostic read errors block before receipt admission and can be
 retried; GitHub credentials need Actions and Checks read access.
 
+GitLab traces are redacted before the tail is cut, so a token split by the cut leaves
+no fragment. An incomplete, damaged or unsupported trace is refused and never saved as
+evidence. That stops feedback for the delivery until a later poll succeeds. See
+[the GitLab job-trace boundary](security.md#gitlab-job-traces).
+
+**When upgrading:** a finding is identified by its exact content. If the new redaction
+changes a trace or its job metadata, the next poll records a new finding, which can cause
+another verification and possibly a repair. It counts against the saved repair limit,
+which is not reset. Evidence saved earlier is not rewritten; rotate the publisher token if
+it may contain a fragment.
+
 An independent diff-reviewer conversation verifies a concrete repairable finding
 before the coordinator consumes one attempt. Noise, resolved findings and CI
 infrastructure problems should be rejected by that verifier. A confirmed finding
