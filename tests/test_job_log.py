@@ -283,7 +283,7 @@ def test_percent_encoded_proxy_credentials_reach_only_the_proxy(read, relay):
     assert all("proxy-authorization" not in head for _, head in relay.requests)
 
 
-# Raw status and header line endings, before the header parser normalizes them
+# Raw status and header lines, before http.client normalizes them
 
 MALFORMED_HEADS = [
     b"HTTP/1.1 302 Found\r\nX: x\rLocation: /next\r\nContent-Length: 0\r\n\r\n",
@@ -303,11 +303,23 @@ CUT_HEADS = [
     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r",
     b"HTTP/1.1 302 Found\r\nLocation: /next\r\n", b"HTTP/1.1 100 Continue\r\n\r\n",
 ]
+# http.client alone reads each of these as the 100, 200, 302, 401, 403 or 429 it resembles.
+MALFORMED_STATUSES = [
+    *(b"HTTP/1.1 %s X\r\nLocation: /next\r\nContent-Length: 3\r\n\r\n" % status for status in (
+        b"2_00", b"+200", b"0200", b"3_02", b"+302", b"0302", b"4_01", b"+401", b"0401", b"+403", b"4_29")),
+    *(b"HTTP/1.1 %s Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n" % status
+      for status in (b"1_00", b"+100", b"0100")),
+    *(b"HTTP/1.1 100 Continue\r\nX: y\r\n\r\nHTTP/1.1 %s X\r\nLocation: /next\r\nContent-Length: 3\r\n\r\n" % status
+      for status in (b"1_00", b"2_00", b"+302", b"+401")),
+    # It also splits on these bytes, so the token it reads is not the well-formed one.
+    b"HTTP/1.1\xa02_00 200 OK\r\nContent-Length: 3\r\n\r\n",
+    b"HTTP/1.1\x1c+302 200 OK\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+]
 
 
 @pytest.mark.parametrize("on_api", [True, False])
-@pytest.mark.parametrize("head", MALFORMED_HEADS)
-def test_malformed_line_endings_fail_without_waiting_for_a_body_or_following(read, relay, head, on_api):
+@pytest.mark.parametrize("head", [*MALFORMED_HEADS, *MALFORMED_STATUSES])
+def test_malformed_heads_fail_without_waiting_for_a_body_or_following(read, relay, head, on_api):
     done, waited = threading.Event(), []
 
     def stalled():
@@ -334,6 +346,16 @@ def test_no_response_at_all_is_still_a_connection_failure(read):
 def test_valid_headers_survive_interim_replies_and_split_writes(read):
     wire = b"HTTP/1.1 100 Continue\r\nX: y\r\n\r\n" + ok(b"a\rb\nc\r\n", ("X-Empty", ""))
     assert read(moved(BLOB), (wire[i:i + 1] for i in range(len(wire)))) == "a\rb\nc\r\n"
+
+
+@pytest.mark.parametrize("line", [b"HTTP/1.1 %s", b"HTTP/1.1 %s ", b"HTTP/1.1  \t%s\t OK", b"HTTP/1.0 %s 2_00 +401", b"HTTP/1.1 %s \xa0"])
+def test_three_digit_statuses_keep_their_meaning_with_any_spacing_or_reason(read, relay, line):
+    def head(status, fields):
+        return line % status + b"\r\nX: HTTP/1.1 2_00 OK\r\n" + fields + b"\r\n"
+    interim, log = head(b"100", b""), head(b"200", b"Content-Length: 3\r\n") + b"abc"
+    assert read(head(b"302", b"Location: /next\r\nContent-Length: 0\r\n"), interim * 2 + log) == "abc"
+    assert len(relay.requests) == 2
+    assert blocked(read, head(b"401", b"Content-Length: 0\r\n")) == failure(job_log.UNAUTHORIZED)
 
 
 class Socket:
@@ -383,7 +405,7 @@ def test_header_guard_hands_the_original_stream_back_for_the_body(open_wire):
     assert sock.stream.closed and sock.closed
 
 
-@pytest.mark.parametrize("head", [*MALFORMED_HEADS, *CUT_HEADS, b"", b"HTTQ/1.1 200 OK\r\n\r\n", b"HTTP/1.1 2x0 OK\r\n\r\n",
+@pytest.mark.parametrize("head", [*MALFORMED_HEADS, *MALFORMED_STATUSES, *CUT_HEADS, b"", b"HTTQ/1.1 200 OK\r\n\r\n", b"HTTP/1.1 2x0 OK\r\n\r\n",
                                   b"HTTP/2 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\r\nX: " + b"x" * 70_000 + b"\r\n\r\n"])
 def test_failed_header_reads_close_everything_and_never_read_a_body(open_wire, head):
     sock, open_ = open_wire(head)

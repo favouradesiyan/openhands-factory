@@ -197,17 +197,22 @@ def _proxies():
 
 
 class _HeaderLines:
-    """Response stream for http.client's header reads: every line must end in CRLF and hold no other CR or LF."""
+    """Response stream for http.client's header reads: every line must end in CRLF and hold no other CR or LF,
+    and every status must be exactly three ASCII digits, which int() alone does not require."""
 
     def __init__(self, fp):
-        self._fp, self._started, self.close = fp, False, fp.close
+        self._fp, self._last, self.close = fp, b"", fp.close
 
     def readline(self, limit):
         line = self._fp.readline(limit)
+        # A status line comes first, and again after the blank line that ends a skipped 100 reply.
+        # http.client also splits it on bytes such as \xa0, so only spaces and tabs may precede the status.
+        status = rb"[ \t]*[!-~]+[ \t]+[0-9]{3}(?:[ \t][^\r\n]*)?\r\n"
+        expected = status if self._last in (b"", b"\r\n") else rb"[^\r\n]*\r\n"
         # http.client itself reports a connection that closed before sending anything.
-        if (line or self._started) and not re.fullmatch(rb"[^\r\n]*\r\n", line):
-            raise HTTPException("malformed header line")
-        self._started = True
+        if (line or self._last) and not re.fullmatch(expected, line):
+            raise HTTPException("malformed status or header line")
+        self._last = line
         return line
 
 

@@ -116,9 +116,11 @@ interrupt the operating system while it creates or reaps a process.
 - Every status and header line from GitHub or a download host, including those of a skipped
   `100` reply, must end in CRLF and contain no other CR or LF. A bare CR, a bare LF or
   headers cut off before the blank line fail before parsing, so nothing is followed or read
-  as a log. This applies only to job logs. Python's HTTP parser still accepts unusual spacing
-  or digits in the status line, folded lines in headers Factory does not use, and any line
-  endings in a proxy's reply to `CONNECT`. Factory uses only the status code of that reply.
+  as a log. Each status code must be exactly three ASCII digits: `+302` or `2_00` fails the
+  same way and is never a redirect, a log or a token error. This applies only to job logs.
+  Python's HTTP parser still accepts extra spaces or tabs in the status line, folded lines in
+  headers Factory does not use, and unusual status digits or line endings in a proxy's reply
+  to `CONNECT`. Factory uses only the status code of that reply.
 - The publisher token and the signed download URL, its query and its `sig` value are redacted
   before the log is shortened, including where they overlap. A `sig` value under 16 bytes is
   redacted only as part of its URL or query. Re-encoded or line-wrapped copies and other
