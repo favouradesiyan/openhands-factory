@@ -77,15 +77,19 @@ class RedirectRefused(ValueError):
     pass
 
 
+def same_api_origin(url):
+    target = urlsplit(url)
+    return (target.scheme == "https" and target.hostname == "api.github.com"
+            and target.port in (None, 443) and target.username is None
+            and target.password is None)
+
+
 class _SameOriginRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Never change a mutation into a GET or replay its body at a redirected endpoint.
         if req.get_method() not in ("GET", "HEAD"):
             raise RedirectRefused("GitHub write redirect refused")
-        target = urlsplit(urljoin(req.full_url, newurl))
-        if (target.scheme != "https" or target.hostname != "api.github.com"
-                or target.port not in (None, 443) or target.username is not None
-                or target.password is not None):
+        if not same_api_origin(urljoin(req.full_url, newurl)):
             raise RedirectRefused("GitHub redirect refused")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -104,6 +108,8 @@ def github_request(
     body: dict | None = None,
     accept: str = "application/vnd.github+json",
     expected_status: int | None = None,
+    opener=None,
+    read=None,
 ) -> tuple:
     url = f"https://api.github.com{path}"
     if params:
@@ -116,9 +122,11 @@ def github_request(
     }
     data = json.dumps(body).encode() if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
-    with build_opener(_SameOriginRedirect()).open(req, timeout=90) as r:
+    with (opener or build_opener(_SameOriginRedirect())).open(req, timeout=90) as r:
         if expected_status is not None and r.status != expected_status:
             raise ValueError("Unexpected GitHub response status")
+        if read is not None:
+            return read(r)
         raw = r.read()
         headers = {k: v for k, v in r.headers.items() if k.lower() != "link"}
         links = [v for k, v in r.headers.items() if k.lower() == "link"]

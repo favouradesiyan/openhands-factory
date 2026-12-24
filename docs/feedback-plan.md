@@ -48,7 +48,8 @@ The verifier cannot contact SCM, so selected CI failures must include diagnostic
 evidence before receipt admission. Retain the pinned watchdog/reviewer selection
 and existing SDK conversations; neither supplies diagnostics to this coordinator's
 credential-free verifier. Reuse the pinned GitHub JSON transport for check annotations and failed-job
-inventories from the selected workflow attempt, retaining `gh api` for raw job logs,
+inventories from the selected workflow attempt, the isolated
+[job-log reader](security.md#github-job-log-downloads) for raw GitHub job logs,
 and the hardened extensions
 GitLab transport for the verified job's
 [trace](https://docs.gitlab.com/api/jobs/#retrieve-a-log-file-for-a-job).

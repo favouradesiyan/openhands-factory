@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from http.client import HTTPException
@@ -17,9 +18,12 @@ from urllib.parse import parse_qsl, urlsplit
 
 from .errors import StageBlocked
 from .environment import git_environment
+from . import job_log
 from ._vendor import github_client
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 from ._vendor.feedback_checks import DeliveryWatchdog, ReviewChecks
+
+LOG_TIMEOUT = 120
 
 
 @dataclass(frozen=True)
@@ -202,8 +206,6 @@ class GitHub(GitRemote):
             and v != self.token
         }
         self.agent_env = git_environment(self.agent_env)
-        self.env["GH_TOKEN"] = self.token
-        self.env["GH_PROMPT_DISABLED"] = "1"
         self.remote = f"https://github.com/{repo}.git"
 
     def _api(self, path, method="GET", data=None, raw=False, issue_create=False):
@@ -219,35 +221,38 @@ class GitHub(GitRemote):
             except (OSError, HTTPException, ValueError, TypeError, RuntimeError):
                 pass
             raise StageBlocked("GitHub issue create outcome is uncertain", "MirrorCreateUncertain") from None
-        if not raw:
-            try:
-                return github_client.github_request(self.token, method, "/" + path, body=data)[0]
-            except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
-                self._request_error(error, "pull request", method)
-        command = ["gh", "api", "--hostname", "github.com", path, "--method", method]
-        if data is not None:
-            command += ["--input", "-"]
+        if raw:
+            return self._job_log("/" + path)
         try:
-            # Raw job logs may be large; spool gh output instead of retaining it in memory.
+            return github_client.github_request(self.token, method, "/" + path, body=data)[0]
+        except (OSError, HTTPException, ValueError, TypeError, RuntimeError) as error:
+            self._request_error(error, "pull request", method)
+
+    def _job_log(self, path):
+        """Download in an isolated child so one deadline covers DNS, redirects and the whole body."""
+        # Trust only operator CA and proxy settings; never pass loader, Python or TLS key-log variables.
+        env = {k: self.env[k] for k in job_log.ENV_NAMES if k in self.env and self.env[k] != self.token}
+        boot = "import sys; sys.path.append(sys.argv[1]); from oh_factory.job_log import main; main(sys.argv[2])"
+        command = [sys.executable, "-I", "-S", "-B", "-c", boot, str(Path(__file__).resolve().parents[1]), path]
+        try:
             with tempfile.TemporaryFile() as output:
-                result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
-                                        text=True, stdout=output if raw else subprocess.PIPE,
-                                        stderr=subprocess.PIPE, env=self.env, timeout=120)
-                if raw and result.returncode == 0:
-                    size = output.tell()
-                    output.seek(max(0, size - DIAGNOSTIC_LIMIT - 1))
-                    return diagnostic_text(output.read().decode("utf-8", errors="replace"), self.token,
-                                           truncated=size > DIAGNOSTIC_LIMIT)
-        except (OSError, subprocess.TimeoutExpired, UnicodeError):
-            raise StageBlocked("GitHub request could not run; check gh and connectivity", "SCMFailed") from None
-        if result.returncode:
-            stderr = result.stderr or ""
-            status = re.search(r"\(HTTP (401|403)\)", stderr)
-            denied = (result.returncode == 4 or status and (status[1] == "401"
-                      or not re.search(r"rate[ -]?limit", stderr, re.IGNORECASE)))
-            raise StageBlocked(f"GitHub {method} failed (exit {result.returncode})",
-                               "SCMAuthRequired" if denied else "SCMFailed")
-        return json.loads(result.stdout)
+                result = subprocess.run(command, input=self.token.encode(), stdout=output,
+                                        stderr=subprocess.DEVNULL, env=env, timeout=LOG_TIMEOUT)
+                output.seek(0)
+                record = output.read(job_log.RECORD_LIMIT + 1)
+        except subprocess.TimeoutExpired:
+            raise StageBlocked(f"GitHub job log download exceeded {LOG_TIMEOUT} seconds; retry later",
+                               "SCMFailed") from None
+        except (OSError, UnicodeError):
+            result, record = None, b""
+        if result and not record and result.returncode in job_log.FAILURES:
+            raise StageBlocked(*job_log.FAILURES[result.returncode])
+        # A truncated log always has a tail, so a lone "1" is a partial record.
+        if (not result or result.returncode or record[:1] not in (b"0", b"1") or record == b"1"
+                or len(record) > job_log.RECORD_LIMIT):
+            raise StageBlocked("GitHub job log reader failed; check the Factory installation", "SCMFailed")
+        return diagnostic_text(record[1:].decode("utf-8", errors="replace"), self.token,
+                               truncated=record[:1] == b"1" or len(record) > DIAGNOSTIC_LIMIT + 1)
 
     @staticmethod
     def _malformed(resource):
@@ -257,12 +262,11 @@ class GitHub(GitRemote):
         code = "SCMFailed"
         if isinstance(error, HTTPError):
             status = error.code
-            headers = {k.lower(): v for k, v in (error.headers or {}).items()}
-            limited = headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
+            limited = job_log.rate_limited(error.headers)
             try:
                 if status in (403, 429):
                     try:
-                        limited |= bool(re.search(rb"rate[ -]?limit", error.read(4096), re.IGNORECASE))
+                        limited |= bool(job_log.RATE_LIMIT.search(error.read(4096)))
                     except (OSError, HTTPException, ValueError):
                         pass
             finally:

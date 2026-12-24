@@ -35,34 +35,6 @@ def test_api_uses_explicit_publisher_environment(github, monkeypatch, github_rou
     assert "sentinel" not in github.agent_env.values()
 
 
-def test_job_logs_use_existing_transport_and_retain_a_bounded_redacted_tail(github, monkeypatch):
-    from oh_factory.feedback import DIAGNOSTIC_LIMIT
-
-    def run(command, **kwargs):
-        assert command == ["gh", "api", "--hostname", "github.com",
-                           "repos/owner/repo/actions/jobs/9/logs", "--method", "GET"]
-        assert kwargs["env"]["GH_TOKEN"] == "sentinel" and kwargs["timeout"] == 120
-        kwargs["stdout"].write(b"setup\n" * DIAGNOSTIC_LIMIT + b"\xff\nAssertionError: broken sentinel\n")
-        return subprocess.CompletedProcess(command, 0, None, "")
-    monkeypatch.setattr(subprocess, "run", run)
-    log = github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
-    assert len(log) <= DIAGNOSTIC_LIMIT and log.startswith("[truncated;")
-    assert log.endswith("AssertionError: broken [REDACTED]\n") and "sentinel" not in log
-
-
-@pytest.mark.parametrize("failure", ["exit", "timeout"])
-def test_log_transport_failures_never_return_error_output(github, monkeypatch, failure):
-    def run(command, **kwargs):
-        kwargs["stdout"].write(b"sentinel")
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired(command, 120, output="sentinel")
-        return subprocess.CompletedProcess(command, 1, None, "sentinel")
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(StageBlocked) as error:
-        github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
-    assert "sentinel" not in str(error.value)
-
-
 def test_intake_paginates_and_excludes_pull_requests(github, github_router):
     params = {"state": "open", "labels": "factory:ready", "per_page": 100}
     github_router.add("/repos/owner/repo/issues", [issue_json(), issue_json(4, pull_request={})],
@@ -161,14 +133,6 @@ def test_bundle_staging_contains_reviewed_commit_without_pushing(github, monkeyp
     monkeypatch.setattr(github, "_push", local_git)
     github.push(workspace, "factory/issue-3", sha, None)
     assert len(called) == 1
-
-
-def test_missing_gh_is_an_actionable_log_block(github, monkeypatch):
-    def missing(*args, **kwargs):
-        raise FileNotFoundError("gh")
-    monkeypatch.setattr(subprocess, "run", missing)
-    with pytest.raises(StageBlocked, match="check gh"):
-        github._api("repos/owner/repo/actions/jobs/9/logs", raw=True)
 
 
 def test_merge_evidence_comes_from_pull_request_not_issue_state(github, github_router):

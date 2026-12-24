@@ -28,7 +28,7 @@ Register the plugin in an OpenHands Automation with these plugin-spec values:
 | --- | --- |
 | `source` | `https://github.com/favouradesiyan/openhands-factory.git` |
 | `repo_path` | `plugins/oh-factory` |
-| `ref` | `521e5c2eb0a87aa599aa083b41b2e5c97b683064` |
+| `ref` | `f594380afa54520b85d72b39667892d9fc7651db` |
 
 The `ref` must be a reviewed, full 40-character commit SHA, and the runner below
 must be installed from the same commit. Changing the pin is itself a reviewed change.
@@ -45,8 +45,8 @@ for registration, preflight and smoke evidence.
 
 Use a dedicated trusted Mac or Linux account with Python 3.12+, Git and the tools
 needed to test your target repository. SDK-default ACP adapters also need Node.js
-and `npx`. GitHub job-log reads need `gh`; Git handles publication pushes and the
-pinned in-process HTTP transport handles JSON reads and writes. Docker and a compatible Agent Server
+and `npx`. Git handles publication pushes; pinned HTTP helpers handle GitHub JSON
+reads, writes and job logs, so `gh` is not needed. Docker and a compatible Agent Server
 image are additional requirements for Autofix discovery.
 
 Install the runner from a pinned, reviewed commit. Operators do not need to clone
@@ -57,7 +57,7 @@ this repository.
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=521e5c2eb0a87aa599aa083b41b2e5c97b683064   # reviewed pin
+PLUGIN_SHA=f594380afa54520b85d72b39667892d9fc7651db   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
