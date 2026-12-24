@@ -137,7 +137,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
-| `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. |
+| `StateReconciliationError` | Owned state adoption failed. Do not write a replacement terminal status. Inspect DB lock/owner and preserved receipts, then retry safe adoption. After a publication settlement, make the database readable and run `submit`; the stored intent or settled record decides what remains. |
 | `GitFailed` | Git operation failed. Read command diagnostics, repository state and credential-free environment; retain unknown work. If it stopped the commit of finished author work, fix the cause and run `submit`; the author is not replayed. If that `submit` reports `WorkspaceDrainRequired` with a `post-author`, `stage-baseline` or `checkout-install` item, a signal killed Git and its helpers may still be running: follow the [Git steps](#local-git-timeouts). Stop intake and `tick` first after a negative Git exit: some deliveries retry without `submit`. A negative exit such as `exit -9` means a signal killed Git, so look for surviving helpers before any retry: stop those using the delivery checkout, prepared or abandoned `*-checkout-*` directories and `*-previous`. The factory may create no drain item and may not block a retry. Do not use `unverified` to decide whether a retry is safe: it can survive restoration while a helper is running in the original delivery checkout. Abandoning a prepared directory does not prove that workers elsewhere stopped. Authenticated Git accepts HTTPS without redirects: after a GitHub rename/transfer, update `repo` to its current name. Global/system Git config is ignored; see [environment compatibility](security.md#credentials-and-environment) for repository-local settings and remaining ignore/attribute-file limits. |
 | `GitTimeout` | A local Git command exceeded 120 seconds. Git was killed, but its filters or other helpers may still be writing. If the delivery then reports `WorkspaceDrainRequired`, follow the [Git timeout steps](#local-git-timeouts). A timed-out new clone or prepared checkout needs no drain: retry `submit`, which clones into a new directory. Leave the abandoned `*-checkout-*` directory alone until its helpers exit. Only writes inside that directory are isolated; if a helper can write to sibling, absolute or shared paths, stop it before retrying. If the replacement is refused, `status` shows the new code: fix that cause, then run `submit`; `tick` does not resume an ordinary delivery. `tick` may keep retrying an Autofix delivery that still qualifies for a source refresh, and each new clone uses more disk space, so stop intake while you fix it. |
 | `EmptyDiff` | Implementation made no deliverable code change. Check task/checkout and ask the implementation to satisfy its acceptance criteria. |
@@ -155,12 +155,12 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `RequirementsChanged` | Issue/spec changed after intake. For an eligible unpublished standalone delivery, use `retry --plan`, review the updated issue, fill in the manifest reason, then apply with `retry --manifest`. This consumes one remaining initial repair round and rebuilds all approvals/checks. See [requirements recovery](delivery.md#re-plan-changed-requirements). |
 | `RequirementsRetryUnavailable` | Explicit retry does not cover this source/lifecycle: legacy or missing snapshot, feature/Jira, Autofix, published work or remote publication state. Preserve evidence and use the appropriate source/ownership recovery. Do not remove associations or publication intents to qualify. |
 | `RequirementsRetryConflict` | The manifest, issue, saved state, roles or configuration changed, or the reason is missing. Inspect again before authorizing. After an already committed retry, use ordinary `submit` to resume; do not recreate the old revision or reset its budget. |
-| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. |
+| `SourceMismatch` | Saved source/project binding differs or legacy identity is missing, including a Feature parent or unmaterialized child. Preserve the graph and mirror receipts; reimport does not backfill them. Use trusted historical numeric evidence; never infer ownership from a reused path. It is also reported when a GitLab project's `web_url` is missing or does not match its current namespace and the configured HTTPS instance prefix; correct the instance's external URL or the configured API root, restart the factory, then retry. |
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
-| `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. |
+| `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. This also applies to MR description updates that need no push. |
 | `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
 | `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
-| `DraftMismatch` | Existing draft differs in source, base, branch, state or SHA. Inspect the remote artifact and reconcile ownership explicitly. |
+| `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
 | `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. |
@@ -171,6 +171,34 @@ CLI execution. Fixing credentials does not remove the #26/live-pilot gate. Wrapp
 exit **2** can indicate a blocked CLI delivery; inspect the returned evidence.
 CLI status/validate/doctor have their own exit meanings; do not treat every nonzero
 result as a code defect or automatically restart all jobs.
+
+### Recorded draft refusals
+
+`DraftMismatch` or `HeadMismatch` during republication means the recorded draft could
+not be confirmed. The saved number, publication intent, pushed head and repair budget
+are kept. Compare `draft_number` in the delivery record with the PR/MR on the provider:
+
+- **Ready or closed:** if the factory should continue, return that same PR/MR to an open
+  draft, then run `submit`.
+- **Duplicate or replacement:** decide which one is owned. The lookup includes closed
+  PRs/MRs, so closing a duplicate on the reserved branch does not remove the ambiguity.
+  If the recorded draft cannot be the only match, stop and reconcile manually.
+- **Moved head:** inspect the unexpected commits. The factory does not adopt them.
+- **Missing or invalid saved number:** there is no automatic repair. Keep the database
+  and establish ownership from historical evidence; do not copy a number from whichever
+  draft currently uses the branch.
+- **Link to a different PR/MR:** compare the provider's link with `draft_number` and the
+  bound repository or project. If a GitLab project was renamed during publication,
+  `submit` refreshes its address and continues. Otherwise correct the instance's external
+  URL, or a GitHub `repo` that no longer names the repository.
+- **Unconfirmed update reply:** run `submit`. It repeats the same update on the recorded
+  draft and checks the returned body. A malformed reply, including a blank draft link, a
+  null or absent GitLab head SHA, or conflicting GitLab draft flags, is reported as
+  `SCMFailed` and keeps the same saved link and intent.
+
+Once the exact draft is available, `submit` finishes without rerunning completed roles,
+pushing the same SHA again or charging another repair. Do not delete the intent or
+create a new draft to get past the refusal.
 
 ## Features, dependencies and Jira
 

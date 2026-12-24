@@ -70,8 +70,26 @@ def validate_draft(draft: Draft, repo: str, base: str, branch: str, issue: Issue
     marker = f"<!-- oh-factory issue: {issue.url} -->"
     if (draft.repo != repo or draft.head_repo != repo or draft.base != base
             or draft.branch != branch or marker not in draft.body
-            or not draft.draft or not draft.open):
+            or not draft.draft or not draft.open or draft.merged):
         raise StageBlocked("existing draft does not match this open draft delivery", "DraftMismatch")
+
+
+def require_draft_number(number):
+    if type(number) is not int or number < 1:
+        raise StageBlocked("recorded draft number is missing or invalid; reconcile it explicitly", "DraftMismatch")
+    return number
+
+
+def validate_recorded_draft(draft, number, repo, base, branch, issue, sha=None):
+    """Accept only the recorded draft: a missing or replacement draft is never adopted."""
+    require_draft_number(number)
+    if not draft:
+        raise StageBlocked("recorded draft is missing", "DraftMismatch")
+    if type(draft.number) is not int or draft.number != number:
+        raise StageBlocked("draft identity differs from the recorded draft", "DraftMismatch")
+    validate_draft(draft, repo, base, branch, issue)
+    if sha is not None and draft.sha != sha:
+        raise StageBlocked("draft head differs from reviewed SHA", "HeadMismatch")
 
 
 def merged_delivery(draft, repo, base, branch, issue, sha=None):
@@ -86,10 +104,13 @@ class SCM(Protocol):
     def eligible_issues(self, label: str) -> list[Issue]: ...
     def get_issue(self, number: int) -> Issue: ...
     def checkout(self, workspace: Path, base: str, branch: str) -> dict | None: ...
-    def find_draft(self, branch: str) -> Draft | None: ...
+    def find_draft(self, branch: str, *, recorded: tuple[int, str, str, str, Issue] | None = None) -> Draft | None:
+        """Pass validate_recorded_draft's (number, repo, base, branch, issue) to refuse any other draft."""
+        ...
     def remote_head(self, branch: str) -> str | None: ...
     def push(self, workspace: Path, branch: str, sha: str, expected: str | None) -> None: ...
-    def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str) -> Draft: ...
+    def publish(self, issue: Issue, base: str, branch: str, sha: str, body: str,
+                *, expected_number: int | None = None) -> Draft: ...
     def find_issue(self, marker: str) -> Issue | None: ...
     def create_issue(self, title: str, body: str) -> Issue: ...
     def feedback(self, draft: Draft, bots: dict[str, int]) -> FeedbackSnapshot: ...
@@ -335,8 +356,13 @@ class GitHub(GitRemote):
         self._fields(data["head"], resource, required=(("ref", str), ("sha", str)), optional=(("repo", dict),))
         if data["head"].get("repo") is not None:
             self._fields(data["head"]["repo"], resource, required=(("full_name", str),))
-        if "body" not in data or "repo" not in data["head"]:
+        if (data["number"] < 1 or not data["html_url"].strip() or "body" not in data
+                or "repo" not in data["head"]
+                or ("merged" in data and type(data["merged"]) is not bool)):
             raise self._malformed(resource)
+        expected = f"https://github.com/{self.repo}/pull/{data['number']}"
+        if not data["html_url"].isascii() or data["html_url"].casefold() != expected.casefold():
+            raise StageBlocked("GitHub returned a link to a different pull request", "DraftMismatch")
         return self._draft(data)
 
     def _feedback_record(self, record, resource):
@@ -466,15 +492,19 @@ class GitHub(GitRemote):
         return Draft(p["number"], p["html_url"], p["base"]["repo"]["full_name"],
                      p["head"]["repo"]["full_name"] if p["head"]["repo"] else "",
                      p["base"]["ref"], p["head"]["ref"], p["head"]["sha"],
-                     p["body"] or "", p["draft"], p["state"] == "open", bool(p.get("merged_at")))
+                     p["body"] or "", p["draft"], p["state"] == "open",
+                     p.get("merged") is True or bool(p.get("merged_at")))
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         records = self._list(f"repos/{self.repo}/pulls", "pulls",
                              {"state": "all", "head": f"{self.repo.split('/')[0]}:{branch}", "per_page": 100})
         drafts = [self._read_draft(p, "pulls") for p in records]
         if len(drafts) > 1:
             raise StageBlocked("multiple PRs match the delivery branch", "DraftMismatch")
-        return drafts[0] if drafts else None
+        draft = drafts[0] if drafts else None
+        if recorded is not None:
+            validate_recorded_draft(draft, *recorded)
+        return draft
 
     def _git_env(self):
         env = dict(self.agent_env)
@@ -614,8 +644,16 @@ class GitHub(GitRemote):
                                "and retry the handoff", "WatchdogStatusFailed") from None
         return data["id"]
 
-    def publish(self, issue, base, branch, sha, body):
+    def publish(self, issue, base, branch, sha, body, *, expected_number=None):
+        if expected_number is not None:
+            require_draft_number(expected_number)
         existing = self.find_draft(branch)
+        if expected_number is not None:
+            identity = expected_number, self.repo, base, branch, issue, sha
+            validate_recorded_draft(existing, *identity)
+            # The branch inventory rules out ambiguity; the numbered PR is the last read before the write.
+            existing = self._read_draft(self._api(f"repos/{self.repo}/pulls/{expected_number}"), "pull request")
+            validate_recorded_draft(existing, *identity)
         if existing:
             validate_draft(existing, self.repo, base, branch, issue)
             if existing.sha != sha:
@@ -626,7 +664,8 @@ class GitHub(GitRemote):
                 "title": issue.title, "body": body, "head": branch, "base": base, "draft": True,
             })
         draft = self._read_draft(data, "pull request")
-        validate_draft(draft, self.repo, base, branch, issue)
-        if draft.sha != sha:
-            raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")
+        validate_recorded_draft(draft, existing.number if existing else draft.number,
+                                self.repo, base, branch, issue, sha)
+        if existing and draft.body != body:
+            raise StageBlocked("draft update did not confirm the requested body; retry submit", "DraftMismatch")
         return draft

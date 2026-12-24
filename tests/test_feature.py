@@ -37,7 +37,7 @@ class Tracker(FakeSCM):
         self.issues[n] = Issue(n, "Add answer", body, f"https://github.com/{self.repo}/issues/{n}", labels)
         return self.issues[n]
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         return self.drafts.get(branch)
 
     def merge(self, n, base="main", **changes):
@@ -705,7 +705,7 @@ def test_unprepared_merge_request_recovers_on_next_tick_after_restart(feature, m
 
 class RepairTracker(Tracker):
     """Keep fake branch and PR reads coherent across a repair push."""
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         return self.draft if self.draft and self.draft.branch == branch else super().find_draft(branch)
 
 
@@ -859,8 +859,9 @@ def test_feature_worker_reconciles_unprepared_publication_on_next_tick(feature, 
                         lambda max_workers, mp_context: ThreadPoolExecutor(max_workers=max_workers))
     original_publish = scm.publish
     first = [True]
-    def publish(issue, base, branch, sha, body):
-        draft = original_publish(issue, base, branch, sha, body)
+    def publish(*args, **kwargs):
+        draft = original_publish(*args, **kwargs)
+        branch = args[2]
         scm.drafts[branch] = draft
         if first[0]:
             first[0] = False

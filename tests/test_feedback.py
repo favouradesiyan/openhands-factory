@@ -564,8 +564,8 @@ def test_repair_publication_preparation_recovers_without_rebuilding(delivery, mo
     repair(delivery)
     original = scm.publish
     first = [True]
-    def publish_then_wait(*args):
-        draft = original(*args)
+    def publish_then_wait(*args, **kwargs):
+        draft = original(*args, **kwargs)
         if first[0]:
             first[0] = False
             raise StageBlocked("MR head is being prepared", "MRNotReady")

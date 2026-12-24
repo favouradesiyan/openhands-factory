@@ -19,7 +19,7 @@ from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import approved
 from oh_factory.errors import StageBlocked
 from oh_factory.executors import StageResult
-from oh_factory.scm import Draft, Issue, git, validate_draft
+from oh_factory.scm import Draft, Issue, git, validate_draft, validate_recorded_draft
 from oh_factory.state import StateStore
 from oh_factory.feedback import FeedbackSnapshot
 
@@ -65,7 +65,7 @@ class FakeSCM:
             return {"destination": self.canonical_repo, "base": base,
                     "sha": git(workspace, "rev-parse", "HEAD")}
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         return self.draft
 
     def remote_head(self, branch):
@@ -85,9 +85,11 @@ class FakeSCM:
         if self.draft:
             self.draft = replace(self.draft, sha=sha)
 
-    def publish(self, issue, base, branch, sha, body):
+    def publish(self, issue, base, branch, sha, body, *, expected_number=None):
         self.calls.append(("publish", issue, base, branch, sha, body))
         assert len(body) <= 65_536
+        if expected_number is not None:
+            validate_recorded_draft(self.draft, expected_number, "owner/repo", base, branch, issue, sha)
         if self.draft:
             self.updates += 1
             self.draft = replace(self.draft, body=body)

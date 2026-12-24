@@ -63,7 +63,7 @@ def autofix(delivery, tmp_path, monkeypatch):
     git(base, "commit", "-m", "test: seed arithmetic defect")
 
     class SCM(Tracker):
-        def find_draft(self, branch):
+        def find_draft(self, branch, *, recorded=None):
             return self.draft if self.draft and self.draft.branch == branch else None
 
         def remote_head(self, branch):

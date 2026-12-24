@@ -702,7 +702,7 @@ def test_delivery_health_checkout_retry_and_publication_boundaries(monkeypatch, 
     cfg.projects['demo'].publication = 'enabled'
     publish = scm.publish
 
-    def checked_publish(*args):
+    def checked_publish(*args, **kwargs):
         run = dash.snapshot(result['job_id'])[0]
         assert all(s['status'] == 'completed' for s in run['stages'])
         assert run['status'] == 'running'
@@ -715,7 +715,7 @@ def test_delivery_health_checkout_retry_and_publication_boundaries(monkeypatch, 
             clock.setattr('oh_factory.dashboard.time.time', lambda: run['updated_at'] + 35)
             notices.poll()
             assert notices_seen[-1] == 'stale'
-        return publish(*args)
+        return publish(*args, **kwargs)
 
     def retry_is_active(workspace):
         run = dash.snapshot(result['job_id'])[0]

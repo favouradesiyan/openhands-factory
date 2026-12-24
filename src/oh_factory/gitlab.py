@@ -14,7 +14,8 @@ from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
 from .environment import git_environment
 from .config import validate_gitlab_api_url
-from .scm import Draft, GitRemote, Issue, WorkItem, git, validate_draft
+from .scm import (Draft, GitRemote, Issue, WorkItem, git, require_draft_number, validate_draft,
+                  validate_recorded_draft)
 from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
 
 
@@ -121,12 +122,15 @@ class GitLab(GitRemote):
     def push(self, workspace, branch, sha, expected):
         self.require_safe_publication()
         # Refresh a renamed URL by numeric identity; the token prevents writes after path reuse.
+        self._refresh_project()
+        super().push(workspace, branch, sha, expected)
+
+    def _refresh_project(self):
         project = self._api(self._path())
         if not isinstance(project, dict):
             raise StageBlocked("GitLab project identity response is invalid", "SourceMismatch")
         self._require_owner(project, "id")
         self._project_data = project
-        super().push(workspace, branch, sha, expected)
 
     def checkout(self, workspace, base, branch):
         expected = self.remote_head(base)
@@ -149,18 +153,37 @@ class GitLab(GitRemote):
         data = self._project()
         return {self.repo, str(data['id']), data['path_with_namespace'], self.canonical_repo}
 
+    def _on_instance(self, url):
+        """Accept only a credential-free HTTPS URL on the configured instance origin."""
+        try:
+            parts = urlsplit(url)
+            return (parts.scheme == "https" and origin(url) == origin(self.api_url)
+                    and parts.username is None and parts.password is None
+                    and not parts.query and not parts.fragment
+                    and not any(c.isspace() or ord(c) < 32 for c in url))
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _project_web_url(self):
+        # Bind the browser address to the numeric project's current namespace, never an old configured alias.
+        project = self._project()
+        url, namespace = project.get("web_url"), project.get("path_with_namespace")
+        if (not isinstance(namespace, str) or len(namespace.split("/")) < 2
+                or any(part in ("", ".", "..") for part in namespace.split("/"))
+                or any(c in "\\%?#" or c.isspace() or ord(c) < 32 for c in namespace)
+                or not self._on_instance(url)
+                or url != self.api_url.removesuffix("/api/v4") + "/" + quote(namespace, safe="/")):
+            raise StageBlocked("GitLab project web URL does not match its canonical namespace and "
+                               "configured instance prefix", "SourceMismatch")
+        return url
+
+    def _mr_url(self, number):
+        return f"{self._project_web_url()}/-/merge_requests/{number}"
+
     @property
     def remote(self):
         url = self._project()["http_url_to_repo"]
-        try:
-            parts = urlsplit(url)
-            safe = (parts.scheme == "https" and origin(url) == origin(self.api_url)
-                    and parts.username is None and parts.password is None
-                    and not parts.query and not parts.fragment and parts.path.endswith(".git")
-                    and not any(c.isspace() or ord(c) < 32 for c in url))
-        except (TypeError, ValueError):
-            safe = False
-        if not safe:
+        if not self._on_instance(url) or not urlsplit(url).path.endswith(".git"):
             raise StageBlocked("GitLab clone URL must be credential-free HTTPS on the configured instance origin",
                                "UnsafeCloneURL")
         return url
@@ -199,14 +222,38 @@ class GitLab(GitRemote):
                                "IneligibleIssue")
         return self._issue(data)
 
+    @staticmethod
+    def _malformed_mr():
+        return StageBlocked("GitLab returned a malformed merge request response", "SCMFailed")
+
+    def _mr_number(self, data, expected=None):
+        """Check an MR's wire identity before its number can select another resource."""
+        number = data.get("iid") if isinstance(data, dict) else None
+        if type(number) is not int or number < 1:
+            raise self._malformed_mr()
+        if expected is not None and number != expected:
+            raise StageBlocked("GitLab returned a different merge request than requested", "DraftMismatch")
+        return number
+
     def _draft(self, data):
+        self._mr_number(data)
         self._require_owner(data, "source_project_id", "target_project_id")
+        # work_in_progress is GitLab's deprecated alias of draft; when both are sent they must agree.
+        flags = [data[key] for key in ("draft", "work_in_progress") if key in data]
+        if (any(type(data.get(key)) is not str for key in
+                ("web_url", "target_branch", "source_branch", "sha", "state"))
+                or not flags or any(type(flag) is not bool for flag in flags) or flags[0] != flags[-1]
+                or type(data.get("description")) not in (str, type(None))
+                or not data["web_url"].strip()):
+            raise self._malformed_mr()
+        if data["web_url"] != self._mr_url(data["iid"]):
+            raise StageBlocked("GitLab returned a link to a different merge request", "DraftMismatch")
         project_id = self._project()["id"]
         return Draft(data["iid"], data["web_url"],
                      self.repo if data["target_project_id"] == project_id else str(data["target_project_id"]),
                      self.repo if data["source_project_id"] == project_id else str(data["source_project_id"]),
                      data["target_branch"], data["source_branch"], data["sha"], data.get("description") or "",
-                     data.get("draft", data.get("work_in_progress", False)), data["state"] == "opened",
+                     flags[0], data["state"] == "opened",
                      data["state"] == "merged")
 
     def find_issue(self, marker):
@@ -224,48 +271,73 @@ class GitLab(GitRemote):
         self._require_owner(data, "project_id")
         return self._issue(data)
 
-    def _prepared_draft(self, data):
-        self._require_owner(data, "source_project_id", "target_project_id")
+    def _prepared_draft(self, data, expected=None, recorded=None):
+        number = self._mr_number(data, expected)
         # GitLab can return a newly created MR before its head SHA is populated.
-        for _ in range(3):
-            if data.get("sha"):
-                break
-            time.sleep(0.5)
-            data = self._api(self._path(f"merge_requests/{data['iid']}"))
-        if not data.get("sha"):
-            raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
-                               "MRNotReady")
-        return self._draft(data)
+        for retries in range(3, -1, -1):
+            self._mr_number(data, number)
+            if data.get("sha") not in (None, ""):
+                return self._draft(data)
+            # Only the head may be pending: validate the rest before following this response.
+            pending = self._draft({**data, "sha": ""})
+            if recorded is not None:
+                validate_recorded_draft(pending, *recorded)
+            if retries:
+                time.sleep(0.5)
+                data = self._api(self._path(f"merge_requests/{number}"))
+        raise StageBlocked("GitLab is still preparing the MR head; retry publication shortly",
+                           "MRNotReady")
 
-    def find_draft(self, branch):
+    def find_draft(self, branch, *, recorded=None):
         data = self._api(self._path("merge_requests"), params={"state": "all", "scope": "all",
                          "source_branch": branch}, pages=True)
         if len(data) > 1:
             raise StageBlocked("multiple MRs match the delivery branch", "DraftMismatch")
+        if not data:
+            return None
+        number = self._mr_number(data[0], recorded[0] if recorded else None)
+        if "web_url" in data[0] and data[0]["web_url"] != self._mr_url(number):
+            # The project may have been renamed; refresh it here so the numbered MR stays the last read.
+            self._refresh_project()
         # Fetch the full MR to obtain its authoritative current SHA/draft state.
-        return self._prepared_draft(self._api(self._path(f"merge_requests/{data[0]['iid']}"))) if data else None
+        return self._prepared_draft(self._api(self._path(f"merge_requests/{number}")), number, recorded)
 
     def remote_head(self, branch):
         # A filtered list distinguishes an absent branch from an inaccessible project.
         data = self._api(self._path("repository/branches"), params={"search": branch}, pages=True)
         return next((b["commit"]["id"] for b in data if b["name"] == branch), None)
 
-    def publish(self, issue, base, branch, sha, body):
-        existing = self.find_draft(branch)
+    def publish(self, issue, base, branch, sha, body, *, expected_number=None):
+        if expected_number is not None:
+            require_draft_number(expected_number)
+        # An unchanged SHA skips push and its token check, so authorize metadata writes here too.
+        # The lookup then ends with the numbered MR read, the last one before an update.
+        self.require_safe_publication()
+        if expected_number is None:
+            existing = self.find_draft(branch)
+        else:
+            recorded = expected_number, self.repo, base, branch, issue
+            existing = self.find_draft(branch, recorded=recorded)
+            validate_recorded_draft(existing, *recorded, sha)
         if existing:
             validate_draft(existing, self.repo, base, branch, issue)
             if existing.sha != sha:
                 raise StageBlocked("draft head changed before update", "HeadMismatch")
             data = self._api(self._path(f"merge_requests/{existing.number}"), "PUT", {"description": body})
+            # The reply itself must confirm the update; a reread could mask a contradiction.
+            self._mr_number(data, existing.number)
+            draft = self._draft(data)
         else:
+            self._project_web_url()
             data = self._api(self._path("merge_requests"), "POST", {
                 "title": ("Draft: " + issue.title)[:255], "description": body,
                 "source_branch": branch, "target_branch": base,
             })
-        draft = self._prepared_draft(data)
-        validate_draft(draft, self.repo, base, branch, issue)
-        if draft.sha != sha:
-            raise StageBlocked("published draft head differs from reviewed SHA", "HeadMismatch")
+            draft = self._prepared_draft(data)
+        validate_recorded_draft(draft, existing.number if existing else draft.number,
+                                self.repo, base, branch, issue, sha)
+        if existing and draft.body != body:
+            raise StageBlocked("draft update did not confirm the requested body; retry submit", "DraftMismatch")
         return draft
 
     def pipelines(self, number):

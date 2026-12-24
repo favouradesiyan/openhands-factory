@@ -39,8 +39,8 @@ class RecordedSCM(FakeSCM):
         super().push(*args)
         self.save()
 
-    def publish(self, *args):
-        draft = super().publish(*args)
+    def publish(self, *args, **kwargs):
+        draft = super().publish(*args, **kwargs)
         self.save()
         return draft
 

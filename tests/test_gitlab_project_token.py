@@ -159,7 +159,7 @@ def test_verified_token_admits_delivery_through_existing_gates(scoped_token, del
 
     monkeypatch.setattr(adapter, "push", trusted_push)
     monkeypatch.setattr(adapter, "find_draft", lambda _: None)
-    monkeypatch.setattr(adapter, "publish", lambda issue, base, branch, sha, body: Draft(
+    monkeypatch.setattr(adapter, "publish", lambda issue, base, branch, sha, body, **kwargs: Draft(
         7, "https://gitlab.example/prefix/group/team/repo/-/merge_requests/7",
         REPO, REPO, base, branch, sha, body))
     coordinator = Coordinator(cfg, store, agents.factory, skip_preflight=True)

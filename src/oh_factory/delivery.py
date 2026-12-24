@@ -21,7 +21,7 @@ from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationE
 from .lease import Lease
 from .feedback import Finding
 from . import review_progress
-from .scm import GitTimeout, git, validate_draft
+from .scm import GitTimeout, git, require_draft_number, validate_draft, validate_recorded_draft
 
 
 RESTART_WITH_FRESH_EVIDENCE = ("CheckFailed", *AUTH_ERRORS)
@@ -82,7 +82,7 @@ class Delivery:
     def can_refresh_finding(self, data, job_id=None):
         if data is None:
             return True
-        if not data.get("autofix_fingerprint") or data.get("draft_url"):
+        if not data.get("autofix_fingerprint") or self._was_published(data):
             return False
         if not data.get("base_sha") and data.get("checkout_install"):
             return True
@@ -94,6 +94,12 @@ class Delivery:
                         and self._review_checkpoint(data, job_id))
         return data["status"] in ("pending", "dry-run") or data.get("error_code") in (
             "StaleVerification", "IneligibleIssue", *RESTART_WITH_FRESH_EVIDENCE)
+
+    @staticmethod
+    def _was_published(data):
+        """Any trace of an earlier publication binds later writes to its recorded draft."""
+        return "draft_number" in data or any(data.get(key) for key in (
+            "draft_url", "repair", "repairs", "feedback_receipts", "feedback_pending", "watchdog_statuses"))
 
     def _delivery_job(self, data):
         finding = self.store.finding(data.get("autofix_fingerprint", ""))
@@ -1598,9 +1604,14 @@ class Delivery:
             self.store.save_delivery(job_id, data, owner=lease.owner)
             return
         self.store.run_phase(job_id, "publication", lease=lease)
-        existing = self.scm.find_draft(data["branch"])
-        if existing:
-            validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
+        # None means a first publication; anything else must name the exact recorded draft.
+        number = require_draft_number(data.get("draft_number")) if self._was_published(data) else None
+        if number is not None:
+            existing = self._recorded_draft(issue, data)
+        else:
+            existing = self.scm.find_draft(data["branch"])
+            if existing:
+                validate_draft(existing, p.repo, p.base_branch, data["branch"], issue)
         remote = self.scm.remote_head(data["branch"])
         expected = repair["from_sha"] if repair else data.get("restart_remote_sha")
         intent = data.get("publication_intent")
@@ -1609,8 +1620,7 @@ class Delivery:
         recovering = data.get("auth_recovery", False) or data.get("error_code") == "SCMAuthRequired"
         if intent == {"expected": expected, "sha": sha} or (not repair and not recovering):
             allowed.add(sha)
-        if (remote not in allowed or (existing and existing.sha != remote)
-                or (repair and (not existing or existing.number != data["draft_number"]))):
+        if remote not in allowed or (existing and existing.sha != remote):
             raise StageBlocked("remote branch differs from reviewed SHA", "HeadMismatch")
         results = checks["results"]
         redactor = self._draft_redactor()
@@ -1653,32 +1663,44 @@ class Delivery:
         lease.check()
         if remote != sha:
             with self._publication_guard(issue, data, workspace, sha, review, checks, lease):
+                if number is not None:
+                    self._owned_remote(issue, data, {remote})
                 lease.check()
                 self.scm.push(workspace, data["branch"], sha, remote)
         with self._publication_guard(issue, data, workspace, sha, review, checks, lease) as fresh:
             lease.check()
-            draft = self.scm.publish(fresh, p.base_branch, data["branch"], sha, body)
+            draft = self.scm.publish(fresh, p.base_branch, data["branch"], sha, body, expected_number=number)
         lease.check()
-        validate_draft(draft, p.repo, p.base_branch, data["branch"], issue)
-        if draft.sha != sha:
-            raise StageBlocked("published draft differs from reviewed SHA", "HeadMismatch")
-        data.update(status="published", reviewed_sha=sha, draft_url=draft.url,
-                    draft_number=draft.number, error=None, error_code=None)
+        validate_recorded_draft(draft, draft.number if number is None else number,
+                                p.repo, p.base_branch, data["branch"], issue, sha)
+        # Settle a copy: until its save is confirmed, the working record keeps the active intent and repair.
+        settled = copy.deepcopy(data)
+        settled.update(status="published", reviewed_sha=sha, draft_url=draft.url,
+                       draft_number=draft.number, error=None, error_code=None)
         if repair:
-            data["repairs"][-1].update(status="published", sha=sha,
+            settled["repairs"][-1].update(status="published", sha=sha,
                 checks=checks, review_evidence=review.evidence_id, model=implementation.model,
                 review_model=review.model)
-            data["feedback_receipts"][repair["receipt"]]["status"] = "repaired"
-            for receipt in data["feedback_receipts"].values():
+            settled["feedback_receipts"][repair["receipt"]]["status"] = "repaired"
+            for receipt in settled["feedback_receipts"].values():
                 if receipt["status"] == "verifying" and receipt["finding"]["sha"] != sha:
                     receipt["status"] = "obsolete"
-            data.pop("feedback_pending", None)
-            data.pop("repair")
-        data.pop("interrupted_error", None)
-        data.pop("publication_intent", None)
-        data.pop("restart_remote_sha", None)
-        data.pop("auth_recovery", None)
-        self.store.save_delivery(job_id, data, owner=lease.owner)
+            settled.pop("feedback_pending", None)
+            settled.pop("repair")
+        settled.pop("interrupted_error", None)
+        settled.pop("publication_intent", None)
+        settled.pop("restart_remote_sha", None)
+        settled.pop("auth_recovery", None)
+        try:
+            self.store.save_delivery(job_id, settled, owner=lease.owner)
+        except (StageBlocked, StateReconciliationError):
+            raise
+        except Exception:
+            # The save may have committed: record the failure on whichever state is durable.
+            self._reload(job_id, data, "cannot reconcile publication settlement")
+            raise
+        data.clear()
+        data.update(settled)
         self._watchdog_statuses(job_id, issue, data, lease)
 
     def _watchdog_statuses(self, job_id, issue, data, lease):
@@ -1748,16 +1770,20 @@ class Delivery:
             raise
         except Exception:
             # The save may have committed: never let failure handling restore an older acknowledgement.
-            try:
-                saved = self.store.delivery(job_id)
-                if saved is None:
-                    raise ValueError("missing delivery")
-            except Exception as exc:
-                raise StateReconciliationError("cannot reconcile watchdog status receipt") from exc
-            data.clear()
-            data.update(saved)
+            self._reload(job_id, data, "cannot reconcile watchdog status receipt")
             raise StageBlocked("watchdog receipt save was interrupted; retry the handoff",
                                "WatchdogStatusFailed") from None
+
+    def _reload(self, job_id, data, message):
+        """Replace the working record with durable state after a save with an unknown outcome."""
+        try:
+            saved = self.store.delivery(job_id)
+            if saved is None:
+                raise ValueError("missing delivery")
+        except Exception as exc:
+            raise StateReconciliationError(message) from exc
+        data.clear()
+        data.update(saved)
 
     @staticmethod
     def _repair_heads(data):
@@ -1765,13 +1791,15 @@ class Delivery:
         intent = data.get("publication_intent")
         return {original, intent["sha"]} if intent and intent["expected"] == original else {original}
 
+    def _recorded_draft(self, issue, data):
+        recorded = (require_draft_number(data.get("draft_number")), self.project.repo,
+                    self.project.base_branch, data["branch"], issue)
+        draft = self.scm.find_draft(data["branch"], recorded=recorded)
+        validate_recorded_draft(draft, *recorded)
+        return draft
+
     def _owned_remote(self, issue, data, allowed):
-        draft = self.scm.find_draft(data["branch"])
-        if not draft:
-            raise StageBlocked("saved draft is missing", "DraftMismatch")
-        validate_draft(draft, self.project.repo, self.project.base_branch, data["branch"], issue)
-        if draft.number != data["draft_number"]:
-            raise StageBlocked("draft identity differs from saved delivery", "DraftMismatch")
+        draft = self._recorded_draft(issue, data)
         if draft.sha not in allowed or self.scm.remote_head(data["branch"]) != draft.sha:
             raise StageBlocked("remote head differs from the owned delivery", "HeadMismatch")
         return draft

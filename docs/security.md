@@ -84,7 +84,8 @@ GitHub JSON reads, draft PR writes and issue creation use the pinned upstream HT
 an explicit publisher token. Reads allow same-origin HTTPS redirects; POST/PATCH
 requests refuse every redirect before forwarding credentials or bodies. PR
 responses must pass the same structural validation as reads, then the existing
-ownership and reviewed-SHA checks. Issue creates require HTTP 201 and an exact
+ownership and reviewed-SHA checks. An update must also confirm the recorded draft
+number and requested body. Issue creates require HTTP 201 and an exact
 match to the frozen request; ambiguous outcomes retain their durable write receipt.
 See [interop](interop.md) for the remaining
 `gh` transport paths.
@@ -172,7 +173,9 @@ Only the trusted publisher should perform SCM writes. GitHub pushes use a tempor
 trusted repository, explicit expected remote SHA and owned-draft checks. GitLab
 uses bound numeric project API reads, verified source receipts, same-origin HTTPS
 clone URLs and verified project access tokens for writes. A personal/group token
-cannot authorize a GitLab push through this boundary. See [GitLab contract](delivery.md#gitlab-issue-to-draft-mr)
+cannot authorize a GitLab push or MR write through this boundary. Returned MR numbers
+are validated before use, so a malformed or different number cannot redirect a later
+request. See [GitLab contract](delivery.md#gitlab-issue-to-draft-mr)
 for token scopes and live reassignment acceptance.
 
 Feature graphs retain the same numeric GitLab destination before any parent or

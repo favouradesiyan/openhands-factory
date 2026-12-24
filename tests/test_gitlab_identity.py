@@ -23,9 +23,13 @@ def adapter():
 
 def test_resolution_then_reassignment_never_routes_rest_to_alias(monkeypatch):
     scm, calls = adapter(), []
+    token = {"id": 91, "user_id": 72, "active": True, "revoked": False,
+             "expires_at": None, "scopes": ["api", "write_repository"], "access_level": 40}
 
     def request(method, path, params=None, body=None):
         calls.append((method, path))
+        if path in ("/personal_access_tokens/self", "/projects/42/access_tokens/91"):
+            return token
         if path == "/projects/group%2Fteam%2Frepo":
             assert len(calls) == 1
             return PROJECT
@@ -56,6 +60,7 @@ def test_resolution_then_reassignment_never_routes_rest_to_alias(monkeypatch):
 def test_created_and_updated_mr_response_requires_bound_ownership(monkeypatch, field, wrong, existing):
     scm = adapter()
     scm._project_data = PROJECT
+    monkeypatch.setattr(scm, "require_safe_publication", lambda: None)
     monkeypatch.setattr(scm, "find_draft", lambda _: scm._draft(draft_json()) if existing else None)
     writes = []
 

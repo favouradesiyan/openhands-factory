@@ -261,8 +261,8 @@ def test_revoked_admission_between_posts_prevents_review(handoff):
 def test_lost_lease_before_handoff_never_writes(handoff):
     scm, store = handoff[2], handoff[1]
     publish = scm.publish
-    def expire(*args):
-        draft = publish(*args)
+    def expire(*args, **kwargs):
+        draft = publish(*args, **kwargs)
         store.db.execute('UPDATE leases SET expires=0')
         store.db.commit()
         return draft
