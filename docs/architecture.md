@@ -92,6 +92,20 @@ For Git between the author's return and the start of checks, and for the stage-b
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
 enrolled author's saved dispatch, so an ordinary refusal can resume.
 
+An unpublished ordinary delivery enrolled in initial repairs also saves a pending `source-check`
+before checking the branch, HEAD and clean tree for each incomplete stage. Dispatch waits for
+the clearing save. The caller must match durable state apart from the timestamp and boolean
+auth recovery after `SCMAuthRequired`. A conflict or uncertain opening stops before Git.
+This excludes Autofix and any publication history, including retained rows without a URL.
+Feedback, publication, finished-commit resume, repair admission and retry inspection still lack
+this protection. A local drain cannot confirm remote writes.
+
+When failure recording is uncertain, `StateReconciliationError` carries the original diagnostic
+through lease cleanup and stops polling. A feature scheduler collects outstanding worker results
+and saves the feature as blocked. If that write also fails the stop is unconfirmed.
+Operators must [inspect the saved state](troubleshooting.md#database-error-after-git-was-killed)
+before retrying.
+
 Before a reset, the coordinator saves retry or fallback history, any cooldown and the enrolled
 attempt's no-contribution proof together. If the reset fails between attempts, the lease owner
 can remove the matching initial dispatch in the transaction that blocks the stage and run.

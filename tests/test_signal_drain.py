@@ -17,7 +17,7 @@ import pytest
 
 from conftest import reconcile_delivery
 from oh_factory.delivery import Delivery
-from oh_factory.errors import ConfigError, StageBlocked
+from oh_factory.errors import ConfigError, StageBlocked, StateReconciliationError
 from oh_factory.lease import Lease
 from oh_factory.scm import git
 from test_autofix import autofix  # noqa: F401
@@ -105,7 +105,7 @@ def test_live_helper_of_killed_git_refuses_every_successor_until_drained(deliver
     delivery[1].close()
 
 
-# --- Every unmarked boundary, with an injected signal. ---
+# --- Injected signals, including the two newly marked source checks. ---
 
 @dataclass
 class Case:
@@ -119,6 +119,7 @@ class Case:
     submissions: int = 1
     job: str = JOB
     recorder: str = "_record_failure"
+    source_check: bool = False
 
     def submit(self, env):
         return env[-1].submit("demo", int(self.job.rsplit("-", 1)[1]), env[2])
@@ -166,7 +167,7 @@ def enrolled(role):
         agents, count = env[3], ROLES.index(role) + 1
         agents.hooks[role] = lambda ws: expire("status", code=-9) if len(agents.calls) == count else None
         return Case(env, lambda: submit(env), submit, lambda new: len(agents.calls) > count,
-                    turns=tuple(ROLES[count:]))
+                    turns=tuple(ROLES[count:]), source_check=True)
     return arm
 
 
@@ -249,7 +250,11 @@ def test_signal_in_unmarked_git_needs_one_drain(request, expire, arm):  # noqa: 
     assert not case.harm(env), "the next owner acted without a drain"
     assert case.submit(env)["error_code"] == DRAIN and agents.calls == calls
     marker = env[1].delivery(case.job)["git_timeout"]
-    assert marker == saved["git_timeout"] and "pending" not in marker and "PRIVATE" not in json.dumps(saved)
+    assert marker == saved["git_timeout"] and "PRIVATE" not in json.dumps(saved)
+    if case.source_check:
+        assert pending(saved, "source-check")
+    else:
+        assert "pending" not in marker
 
     drained = reconcile_delivery(env, case.job)
     assert drained["recovery"]["git_timeout"] == marker and budgets(drained) == spent
@@ -472,12 +477,13 @@ def break_marker_save(monkeypatch, case, fault):
 def lose_marker_save(monkeypatch, case, fault):
     """Run until the save breaks; return the delivery saved before and after it."""
     seen = break_marker_save(monkeypatch, case, fault)
-    with pytest.raises(sqlite3.Error) as raised:
+    recorded = case.recorder == "_record_failure"
+    with pytest.raises(StateReconciliationError if recorded else sqlite3.Error) as raised:
         case.run()
     assert seen["recorder"] == case.recorder
-    # The last line names only the database error. The signal is visible in the chained traceback.
+    assert ("exit -9" in str(raised.value)) == recorded
     shown = "".join(traceback.format_exception(raised.value))
-    assert "exit -9" in shown and "exit -9" not in str(raised.value) and "PRIVATE" not in shown
+    assert "exit -9" in shown and "PRIVATE" not in shown
     (tables, before), (tables_after, after) = seen["before"], durable(case.env[0])
     assert tables_after == tables
     assert without_failure_fields(after[case.job]) == without_failure_fields(before[case.job])
@@ -492,7 +498,10 @@ def test_lost_acknowledgement_keeps_the_saved_marker(request, expire, monkeypatc
     case = arm(request, expire)
     before, after = lose_marker_save(monkeypatch, case, "lost-acknowledgement")
     marker = after["git_timeout"]
-    assert marker != before.get("git_timeout") and "pending" not in marker
+    if case.source_check:
+        assert pending(before, "source-check") and marker == before["git_timeout"]
+    else:
+        assert marker != before.get("git_timeout") and "pending" not in marker
     env = successor(case)
     calls = list(env[3].calls)
     outcome(lambda: case.retry(env))
@@ -508,8 +517,14 @@ def test_known_limitation_unsaved_marker_admits_an_unsafe_retry(request, expire,
     """NOT a safety property: with no stored marker, only the operator can stop the next owner."""
     case = arm(request, expire)
     before, after = lose_marker_save(monkeypatch, case, fault)
-    assert after == before and "git_timeout" not in after
+    assert after == before
     env = successor(case)
+    if case.source_check:
+        assert pending(after, "source-check")
+        assert case.retry(env)["error_code"] == DRAIN and not case.harm(env)
+        env[1].close()
+        return
+    assert "git_timeout" not in after
     factory = Delivery(env[-1], "demo", env[2])
     manifest = factory.reconcile_interrupted(case.job)
     assert manifest["items"] == []

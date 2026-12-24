@@ -371,7 +371,7 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
-These steps also cover a coordinator that died during post-author Git, stage-baseline Git or
+These steps also cover a coordinator that died during an enrolled source check, post-author Git, stage-baseline Git or
 receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
 delivery checkout; the item then names the Git subcommand, or the marked window that contained it.
 
@@ -383,6 +383,17 @@ delivery checkout; the item then names the Git subcommand, or the marked window 
 4. Generate a `reconcile-interrupted --plan`, attest the drain and apply it. Leave the item's `git`,
    `run_id` and `operation` unchanged; it takes no findings field.
 5. Run `submit`. Do not rely on `tick` to resume it. Do not edit the checkout after planning.
+
+A `source-check` item means the coordinator was checking the checkout before an incomplete
+ordinary enrolled stage, or could not confirm the clear. Wait for the owner to exit and its lease
+to expire. Follow the steps above, restore the expected branch and clean owned HEAD before
+planning, and preserve the exact run ID. A timeout may instead name a subcommand such as
+`status`. This item cannot release a historical baseline dispatch. If the check returned an
+ordinary refusal and the clear was confirmed, fix the refusal before resubmitting.
+
+A source check that reports a conflicting saved delivery ran no checkout Git. Inspect ownership,
+saved review inputs and the recovery record. Do not overwrite a newer record with an older copy.
+After restoring access, reload the delivery and drain any pending item before `submit`.
 
 A `checkout-install` item means Git was verifying the restored original, the original before
 moving it aside or the installed checkout at the saved path. A timeout names the exact command
@@ -446,9 +457,23 @@ is not confirmed, the factory cannot guarantee that the next `submit` or `tick` 
 marker was not stored, a retry can start an agent, push or move the checkout beside a live helper.
 
 Use these steps when `submit`, `tick`, `reconcile-review --manifest` or `retry --manifest` ends in a
-database error or `LeaseLost`, and a signal or timeout may have stopped Git. The last line of the output
-may show only the database error. The Python traceback above it may show the cause, such as
-`git status failed (exit -9)`. If the cause is not visible, assume that Git was killed.
+database error, `StateReconciliationError` or `LeaseLost`, and a signal or timeout may have stopped Git.
+If the cause is unclear, assume Git may have been killed.
+
+“Cannot confirm failure recording” includes the original error code and message, including a
+killed Git or failed marker clear, and the persistence failure class. Keep that diagnostic.
+The saved delivery may contain only a pending marker, a refusal with a still-running run, or
+neither after a committed clear. A lost acknowledgement can also leave a completed write.
+Errors outside the delivery failure recorder can still show only a database failure.
+
+A feature with this worker error stays blocked on subsequent ticks. Inspect both the feature and
+child records. If the scheduler could not confirm the feature stop, pause scheduling externally
+before any further tick. Preserve the records for maintainer reconciliation. Re-importing the
+same feature does not clear the block.
+
+Publication and feedback gates, Autofix source checks, finished-commit resume, repair admission
+and retry inspection remain exposed. Remote writes require separate publication reconciliation.
+Unattended retries remain unsafe.
 
 1. Stop intake and `tick`. Do not retry.
 2. Stop every Git process and helper using the checkout. Preserve late output outside it.

@@ -237,6 +237,7 @@ class Delivery:
             if data and data["status"] == "dry-run" and self.project.publication == "dry-run":
                 continue
             reservation = None
+            reconciliation_failed = False
             try:
                 if (data and data["status"] == "published" and not data.get("error_code")
                         and not data.get("feedback_pending") and not self.project.watchdog_statuses):
@@ -266,13 +267,21 @@ class Delivery:
                     result = self.submit(issue.number, reservation=reservation)
                 else:
                     result = self.submit(issue.number)
+            except StateReconciliationError:
+                reconciliation_failed = True
+                raise
             except StageBlocked as exc:
                 if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS | {"JobOwnershipConflict"}:
                     failure = issue.number, exc
                 continue
             finally:
-                if reservation and self.store.owns(*reservation):
-                    self.store.release(*reservation)
+                if reservation:
+                    try:
+                        if self.store.owns(*reservation):
+                            self.store.release(*reservation)
+                    except Exception:
+                        if not reconciliation_failed:
+                            raise
             if result is not None:
                 previous = {"job_id": job_id, **data} if data else {}
                 fields = (result.keys() | previous.keys()) - {"created_at", "updated_at", "phase"}
@@ -1024,6 +1033,8 @@ class Delivery:
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
         except BaseException as exc:
+            if operation == "source-check" and isinstance(exc, Exception) and not isinstance(exc, StageBlocked):
+                raise StateReconciliationError("cannot confirm source-check marker") from exc
             if (operation == "stage-baseline" and policy.get("version") == 2
                     and not data.get("repair") and isinstance(exc, Exception)):
                 if getattr(exc, "code", None) == "LeaseLost":
@@ -1032,15 +1043,22 @@ class Delivery:
             settle()  # No Git ran.
             raise
 
-        def clear():
+        def clear(refusal=None):
             dispatch = settle()
             try:
                 lease.check()
                 self.store.save_delivery(lease.job_id, data, owner=lease.owner)
-            except BaseException:
+            except BaseException as failure:
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
                 if dispatch:
                     policy["dispatch"] = dispatch
+                if (operation == "source-check" and isinstance(failure, Exception)
+                        and not isinstance(failure, StageBlocked)):
+                    detail = f"clearing its drain marker failed ({type(failure).__name__})"
+                    if refusal is not None:
+                        raise StageBlocked(f"{refusal}. {detail}",
+                                           getattr(refusal, "code", type(refusal).__name__)) from failure
+                    raise StageBlocked(f"Source check finished but {detail}", type(failure).__name__) from failure
                 raise
 
         try:
@@ -1056,7 +1074,7 @@ class Delivery:
             if getattr(exc, "signaled", False):
                 exc.retains = marker["run_id"]
             elif getattr(exc, "code", None) != "LeaseLost":
-                clear()
+                clear(exc)
             raise
         clear()
 
@@ -1064,30 +1082,39 @@ class Delivery:
         # Failed reconciliation has no established state outcome to persist.
         if isinstance(exc, StateReconciliationError):
             raise exc
-        # A former owner must not overwrite a new owner's state or evidence.
-        lease.check()
         code = getattr(exc, "code", type(exc).__name__)
-        running = [r for r in self.store.stages(job_id) if r.status == "running"]
-        policy = data.get("initial_repair")
-        git_timeout = self._mark_git_timeout(job_id, data, exc)
-        if policy and (running or git_timeout or code == "WorkspaceDrainRequired"):
-            policy["drain_required"] = True
-        data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
-                    error=str(exc), error_code=code)
-        data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
-        if data.get("repair"):
-            data["repairs"][-1].update(status=data["status"], error_code=code,
-                                      error=data["error"])
-        # A stage still running here never proved non-contribution; only reconciliation settles it.
-        interrupted = self.store.interrupted_items(job_id, data)
-        if interrupted:
-            data["interrupted_items"] = interrupted
-        else:
-            data.pop("interrupted_items", None)
-        self.store.save_delivery(job_id, data, owner=lease.owner)
-        lease.check()
-        self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
-        return {"job_id": job_id, **data}
+        try:
+            # A former owner must not overwrite a new owner's state or evidence.
+            lease.check()
+            running = [r for r in self.store.stages(job_id) if r.status == "running"]
+            policy = data.get("initial_repair")
+            git_timeout = self._mark_git_timeout(job_id, data, exc)
+            if policy and (running or git_timeout or code == "WorkspaceDrainRequired"):
+                policy["drain_required"] = True
+            data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
+                        error=str(exc), error_code=code)
+            data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
+            if data.get("repair"):
+                data["repairs"][-1].update(status=data["status"], error_code=code,
+                                          error=data["error"])
+            # A stage still running here never proved non-contribution; only reconciliation settles it.
+            interrupted = self.store.interrupted_items(job_id, data)
+            if interrupted:
+                data["interrupted_items"] = interrupted
+            else:
+                data.pop("interrupted_items", None)
+            self.store.save_delivery(job_id, data, owner=lease.owner)
+            lease.check()
+            self.store.finish_run(job_id, data["status"], data.get("error_code"), data.get("error"), lease=lease)
+            return {"job_id": job_id, **data}
+        except StageBlocked:
+            raise  # Ownership or association changed.
+        except Exception as failure:
+            raise StateReconciliationError(
+                f"Cannot confirm failure recording for {code}: {exc}. "
+                f"Persistence failed ({type(failure).__name__}). "
+                "Restore state access and inspect the durable record before retrying."
+            ) from failure
 
     def _clear_unverified(self, data, lease):
         install = data["checkout_install"]
@@ -1259,6 +1286,24 @@ class Delivery:
             raise StageBlocked("checkout differs from the owned initial revision", "HeadMismatch")
         self._clean(workspace)
 
+    def _source_check(self, data, lease):
+        """Opening the marker must not overwrite evidence saved since the caller's read."""
+        try:
+            saved = self.store.delivery(lease.job_id)
+        except Exception as exc:
+            raise StateReconciliationError("cannot read the saved delivery") from exc
+        if saved is None:
+            raise StateReconciliationError("missing saved delivery before source check")
+        saved["updated_at"] = data.get("updated_at")
+        if (saved.get("error_code") == "SCMAuthRequired" and data.get("auth_recovery") is True
+                and saved.get("auth_recovery", False) is False):
+            saved["auth_recovery"] = True
+        # Compare persisted JSON types too. Python equality accepts 1 in place of True.
+        if json.dumps(saved, sort_keys=True) != json.dumps(data, sort_keys=True):
+            raise StateReconciliationError("saved delivery differs from the source check input")
+        with self._marked_git(data, lease, "source-check"):
+            self._initial_workspace(data)
+
     def _draft_redactor(self):
         from .redaction import outbound_redactor
         return outbound_redactor(self.store.db.execute("SELECT length,digest FROM prompt_redactions"))
@@ -1426,7 +1471,10 @@ class Delivery:
             policy = data.get("initial_repair") if not data.get("draft_url") else None
             row = next(r for r in self.store.stages(job_id) if r.stage == stage)
             if policy and row.status != "completed":
-                self._initial_workspace(data)
+                if data.get("autofix_fingerprint") or self._was_published(data):
+                    self._initial_workspace(data)
+                else:
+                    self._source_check(data, lease)
                 if row.status == "blocked" and policy.get("clean_retry") != {"proof_version": 1, "stage": stage, "attempt": row.attempts}:
                     raise StageBlocked("blocked stage lacks a no-contribution retry checkpoint",
                                        "WorkspaceDrainRequired")

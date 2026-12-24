@@ -536,9 +536,23 @@ matches, delivery resumes without replaying the author or changing repair budget
 network push keeps its existing publication-intent recovery. See the
 [Git timeout plan](git-drain-plan.md) for the boundary and limits.
 
-This depends on the marker being saved after Git died. If the command ends in a database error or
+Outside marked windows this depends on a save after Git died. If the command ends in a database error or
 loses its lease instead, stop intake and drain before any retry, even when the saved state shows no
 marker. See [database error after Git was killed](troubleshooting.md#database-error-after-git-was-killed).
+
+A `source-check` item covers the branch, owned HEAD and cleanliness check before an incomplete
+stage of an ordinary unpublished delivery enrolled in initial repairs. After a drain, run
+`submit` with the attested checkout unchanged. The pinned base, completed stages, contributors,
+attempts and repair receipts remain in force even if the remote base advanced. Requirements,
+remote branch and publication permissions are checked as usual. A conflicting or unreadable
+delivery record stops the check before Git. Restore state access and inspect the saved evidence
+before retrying. A feature worker reporting uncertainty blocks further feature ticks when the
+scheduler can save that stop.
+
+This protection excludes zero-budget work, Autofix, retained draft or repair history, publication
+and feedback gates, finished-commit resume, repair admission and retry inspection. Helpers can
+still outlive those commands. Local attestation cannot resolve remote publication uncertainty.
+Keep unattended recovery paused.
 
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before

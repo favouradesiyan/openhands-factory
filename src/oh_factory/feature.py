@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .dependencies import dependency_numbers
 from .delivery import Delivery, approved, issue_snapshot
-from .errors import ConfigError, StageBlocked
+from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .lease import Lease
 from .scm import merged_delivery
 
@@ -542,16 +542,36 @@ class FeatureFactory:
                         for task, future in futures:
                             try:
                                 result = future.result()
+                            except StateReconciliationError as exc:
+                                task.update(status="blocked", error_code="StateReconciliationError", error=str(exc))
+                                data.update(status="blocked", error_code=task["error_code"], error=str(exc))
+                                continue
                             except Exception as exc:
                                 task.update(status="blocked", error_code=type(exc).__name__,
                                             error="delivery worker failed; inspect saved stage evidence")
                                 continue
-                            lease.check()
+                            if data.get("error_code") != "StateReconciliationError":
+                                lease.check()
                             task["status"] = result["status"] if result else "waiting"
                             if result:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
+                        if data.get("error_code") == "StateReconciliationError":
+                            # Collect every child before releasing reservations or reporting the stop.
+                            try:
+                                lease.check()
+                                self.store.save_feature(feature_id, data, lease=lease)
+                            except StageBlocked:
+                                raise
+                            except Exception as failure:
+                                raise StateReconciliationError(
+                                    f"{data['error']} Cannot confirm feature stop ({type(failure).__name__}). "
+                                    "Inspect feature state before retrying."
+                                ) from failure
+                            return data
                 data["status"] = "completed" if all(t["status"] == "merged" for t in data["tasks"].values()) else "waiting"
             except StageBlocked as exc:
+                if data.get("error_code") == "StateReconciliationError":
+                    raise  # Do not overwrite a refused feature stop.
                 # Jira source blocks are projected separately from scheduler progress.
                 source = data["spec"].get("jira")
                 row = self.store.jira_source(source["site"], source["root_id"]) if source else None
