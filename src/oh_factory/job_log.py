@@ -48,7 +48,7 @@ _REFERENCE = re.compile(
     r"(?:#(?:[a-z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-f]{2})*)?",
     re.IGNORECASE | re.ASCII)
 _PROXY = re.compile(
-    r"http://((?:[^\s@/?#\\\x00-\x1f\x7f]*@)?"
+    r"http://((?:(?:[^\s@/?#\\%\x00-\x1f\x7f\ud800-\udfff]|%[0-9a-f]{2})*@)?"
     r"(?:[a-z0-9_-]{1,63}(?:\.[a-z0-9_-]{1,63})*|\[([0-9a-f:.]+)\]))(?::([0-9]{1,5}))?/?",
     re.IGNORECASE | re.ASCII)
 
@@ -65,12 +65,23 @@ def rate_limited(headers):
     return headers.get("x-ratelimit-remaining") == "0" or "retry-after" in headers
 
 
+def _malformed(headers):
+    """The email parser drops an envelope line, and leaves lines it stopped before as a payload."""
+    return bool(headers.defects or headers.get_unixfrom() or headers.get_payload())
+
+
+def _limit_unclear(headers):
+    """Repeated fields may disagree; only one positive count rules out a rate limit."""
+    values = {v.strip(" \t") for v in headers.get_all("X-RateLimit-Remaining", [])}
+    return len(values) > 1 or not all(re.fullmatch(r"0*[1-9][0-9]*", v) for v in values)
+
+
 def _chunks(response, limit=None):
     """Yield a fixed-length body; http.client reports early EOF and odd framing as success."""
     headers = response.headers
     lengths = headers.get_all("Content-Length", [])
-    if (headers.defects or headers.get_all("Transfer-Encoding")
-            or any(v.strip().lower() != "identity" for v in headers.get_all("Content-Encoding", []))
+    if (_malformed(headers) or headers.get_all("Transfer-Encoding")
+            or any(v.strip(" \t").lower() != "identity" for v in headers.get_all("Content-Encoding", []))
             or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,18}", lengths[0].strip(" \t"))):
         raise Failure(INCOMPLETE)
     remaining = int(lengths[0])
@@ -113,8 +124,8 @@ def _receive(on_api, secrets, response):
     if 300 <= status < 400:
         locations = response.headers.get_all("Location", [])
         location = locations[0].strip(" \t") if len(locations) == 1 else ""
-        # A defect means parsing stopped early and may have hidden another Location.
-        if (response.headers.defects or status not in (301, 302, 303, 307, 308)
+        # Malformed headers may have hidden another Location.
+        if (_malformed(response.headers) or status not in (301, 302, 303, 307, 308)
                 or not re.fullmatch(r"[!-~]{1,%d}" % SECRET_LIMIT, location)):
             raise Failure(REDIRECT)
         return location, None
@@ -123,7 +134,8 @@ def _receive(on_api, secrets, response):
             raise Failure(DOWNLOAD_ERROR)
         if status == 401:
             raise Failure(UNAUTHORIZED)
-        if status == 429 or status == 403 and rate_limited(response.headers):
+        if status == 429 or status == 403 and (
+                rate_limited(response.headers) or _limit_unclear(response.headers)):
             raise Failure(RATE_LIMITED)
         if status == 403:
             limited = RATE_LIMIT.search(b"".join(_chunks(response, 4096)))

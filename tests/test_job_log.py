@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from base64 import b64decode
 from http.client import parse_headers
 from pathlib import Path
 from random import Random
@@ -56,6 +57,7 @@ class Relay(socketserver.ThreadingTCPServer):
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.load_cert_chain(TLS / "server.pem")
         self.connects, self.requests, self.replies, self.refusal = [], [], [], None
+        self.proxy_auth = []
         self.url = f"http://127.0.0.1:{self.server_address[1]}"
 
 
@@ -63,8 +65,9 @@ class Tunnel(socketserver.StreamRequestHandler):
     def handle(self):
         relay = self.server
         relay.connects.append(self.rfile.readline().decode().split()[1])
-        while self.rfile.readline().strip():
-            pass
+        while line := self.rfile.readline().strip():
+            if line.lower().startswith(b"proxy-authorization:"):
+                relay.proxy_auth.append(line.split()[-1])
         if relay.refusal:
             self.wfile.write(sized(relay.refusal))
             return
@@ -256,11 +259,25 @@ def test_unusable_token_fails_before_connecting(read, relay, token):
     assert "reader failed" in message and code == "SCMFailed" and relay.requests == []
 
 
+@pytest.mark.parametrize("fields", [b"From x\r\nLocation: /next", b"Location: /next\r\nFrom x"])
+def test_malformed_redirect_headers_cause_no_second_request(read, relay, fields):
+    wire = b"HTTP/1.1 302 Found\r\n" + fields + b"\r\n\r\n"
+    assert blocked(read, wire, ok(b"sentinel")) == failure(job_log.REDIRECT)
+    assert len(relay.connects) == len(relay.requests) == 1
+
+
+def test_percent_encoded_proxy_credentials_reach_only_the_proxy(read, relay):
+    proxy = relay.url.replace("//", "//us%3Aer:p%40s%25s%2F@")
+    assert read(moved(BLOB), ok(b"log"), HTTPS_PROXY=proxy) == "log"
+    assert [b64decode(value) for value in relay.proxy_auth] == [b"us:er:p@s%s/"] * 2
+    assert all("proxy-authorization" not in head for _, head in relay.requests)
+
+
 # Parent handling of a misbehaving child
 
 @pytest.mark.parametrize("script", [
     "exit 0", "printf 2sentinel", "printf sentinel; exit 10", "exit 1", "exit 99", "echo sentinel >&2; exit 3",
-    "kill -9 $$", "printf '0%020000d' 0", None,
+    "kill -9 $$", "printf '0%020000d' 0", "printf 1", None,
 ])
 def test_invalid_child_output_is_a_fixed_failure(monkeypatch, tmp_path, script):
     child = tmp_path / "child"
@@ -271,6 +288,16 @@ def test_invalid_child_output_is_a_fixed_failure(monkeypatch, tmp_path, script):
     github = GitHub("owner/repo", "SECRET", env={"SECRET": TOKEN})
     message, code = blocked(lambda: github._api(PATH, raw=True))
     assert "reader failed" in message and code == "SCMFailed"
+
+
+@pytest.mark.parametrize("script,truncated,ending", [("printf 0", False, ""), ("printf 1x", True, "x")])
+def test_smallest_valid_child_records(monkeypatch, tmp_path, script, truncated, ending):
+    child = tmp_path / "child"
+    child.write_text(f"#!/bin/sh\n{script}\n")
+    child.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(child))
+    log = GitHub("owner/repo", "SECRET", env={"SECRET": TOKEN})._api(PATH, raw=True)
+    assert log.startswith("[truncated;") == truncated and log.endswith(ending) and (truncated or not log)
 
 
 def test_kernel_caps_child_output(tmp_path):
@@ -373,7 +400,9 @@ def test_well_formed_api_references_still_resolve(exchange, target, url):
 @pytest.mark.parametrize("fields", [
     b"Location: /next\r\nbroken header\r\nLocation: /hidden", b"broken header\r\nLocation: /next",
     b" folded\r\nLocation: /next", b": nameless\r\nLocation: /next", b"Location: /next\r\nLocation : /hidden",
-    b"Location: /next\r\n /folded",
+    b"Location: /next\r\n /folded", b"Location: /next\r\n ", b"Location: /ne\x00xt",
+    b"From x\r\nLocation: /next", b"Location: /next\r\nFrom x", b"A: b\r\nFrom x\r\nLocation: /next",
+    b"Location: /next\r\nA: b\r\rLocation: /hidden", b"Location: /next\r\nA: b\rLocation: /hidden",
 ])
 def test_defective_redirect_headers_are_refused_unread(exchange, fields):
     code, opened = exchange(Response(b"HTTP/1.1 302 Found\r\n" + fields + b"\r\n\r\n"))
@@ -396,6 +425,33 @@ def test_unsupported_framing_is_never_read(exchange, headers):
     # An API 403 with such a body cannot prove an auth failure; confirming headers still can.
     assert exchange(Response(reply(403, headers)))[0] == job_log.INCOMPLETE
     assert exchange(Response(reply(403, [("Retry-After", 1), *headers])))[0] == job_log.RATE_LIMITED
+
+
+@pytest.mark.parametrize("fields", [
+    b"From x\r\nContent-Length: 3", b"Content-Length: 3\r\nFrom x", b"broken\r\nContent-Length: 3",
+    b"Content-Length: 3\r\nA: b\r\rTransfer-Encoding: chunked", b"Content-Length: 3\r\n 3",
+    b"Content-Length: 3\r\nContent-Encoding: identity\r\n gzip", b"Content-Length: 3\r\nContent-Encoding: identity\xa0",
+])
+def test_malformed_framing_headers_are_never_read(exchange, fields):
+    head = b" Fixture\r\n" + fields + b"\r\n\r\n"
+    code, opened = exchange(Response(moved(BLOB)), Response(b"HTTP/1.1 200" + head))
+    assert code == job_log.INCOMPLETE and len(opened) == 2
+    code, opened = exchange(Response(b"HTTP/1.1 403" + head))
+    assert code == job_log.INCOMPLETE and len(opened) == 1
+
+
+@pytest.mark.parametrize("values", [
+    ("0", "1"), ("1", "0"), ("1", "0", "1"), ("1", "2"), ("0, 1",), ("0 ",), ("00",), ("",), ("-1",), ("x",), ("1\r\n 0",),
+])
+def test_unclear_rate_limit_headers_never_request_credentials(exchange, values):
+    fields = [("X-RateLimit-Remaining", value) for value in values]
+    assert exchange(Response(sized(403, b"", *fields)))[0] == job_log.RATE_LIMITED
+
+
+@pytest.mark.parametrize("values", [("4999",), ("10 ",), ("7", "7")])
+def test_a_clear_remaining_quota_still_reports_missing_access(exchange, values):
+    fields = [("x-ratelimit-remaining", value) for value in values]
+    assert exchange(Response(sized(403, b"no", *fields), b"no"))[0] == job_log.FORBIDDEN
 
 
 @pytest.mark.parametrize("status,code", [(401, job_log.UNAUTHORIZED), (429, job_log.RATE_LIMITED), (500, job_log.API_ERROR)])
@@ -534,6 +590,8 @@ def test_proxy_selection_uses_only_the_environment(proxy_env, env, expected):
     "http://proxy:x", "http://proxy:1/path", "http://proxy:1?q", "http://proxy:1#f", "http://pro\nxy:1", "http://proxy:1\n",
     "http://a..b:1", "http://a@b@proxy:1", "http://[::::]:3128", "http://u:p@[1::2::3]:1", "http://[12345::]:1",
     "http://[1.2.3.4]:1", "http://[:]", "http://[::ffff:1.2.3.999]:1", "http://[::1:1", "http://::1:1",
+    "http://u:%ZZ@proxy:1", "http://u:%@proxy:1", "http://u:%1@proxy:1", "http://%4x:p@proxy:1", "http://u:%%41@proxy:1",
+    "http://u:p%2@[::1]:1", "http://u:\udcff@proxy:1", "http://pro%78y:1",
 ])
 def test_unsupported_proxies_fail_even_when_bypassed(proxy_env, proxy, bypass):
     with pytest.raises(job_log.Failure) as raised:

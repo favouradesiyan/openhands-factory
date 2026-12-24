@@ -106,6 +106,7 @@ interrupt the operating system while it creates or reaps a process.
   `api.github.com`, `results-receiver.actions.githubusercontent.com` or
   `<account>.blob.core.windows.net`. A download host cannot redirect back to the API.
   A malformed redirect, such as `https:next`, an empty port or a broken header line, is refused.
+  A `403` with conflicting or unreadable rate-limit headers counts as rate limited, not as a bad token.
 - These are [GitHub's documented runner log hosts](https://docs.github.com/en/actions/reference/runners/self-hosted-runners).
   A new host fails closed until Factory is updated; there is no override.
 - Any Azure customer can own a blob hostname, and Azure Private Link can give one a private
@@ -124,8 +125,9 @@ lowercase value disables the uppercase one. `SSLKEYLOGFILE`, `PYTHON*` and loade
 are never passed.
 
 - `HTTPS_PROXY` must look like `http://[user:password@]host[:port]`; the port defaults to 80.
-  Any other form, including `https://`, SOCKS, a missing scheme or an invalid IPv6 address,
-  fails even when `NO_PROXY` would bypass it. `ALL_PROXY` is ignored.
+  Percent-encode special characters in the user and password, including `%` as `%25`.
+  Any other form, including `https://`, SOCKS, a missing scheme, an invalid IPv6 address or a
+  broken percent escape, fails even when `NO_PROXY` would bypass it. `ALL_PROXY` is ignored.
 - Proxies set only in macOS System Settings are not used for logs. Export a CA found only
   in the macOS Keychain to a file and set `SSL_CERT_FILE`.
 

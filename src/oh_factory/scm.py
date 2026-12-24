@@ -246,7 +246,8 @@ class GitHub(GitRemote):
             result, record = None, b""
         if result and not record and result.returncode in job_log.FAILURES:
             raise StageBlocked(*job_log.FAILURES[result.returncode])
-        if (not result or result.returncode or record[:1] not in (b"0", b"1")
+        # A truncated log always has a tail, so a lone "1" is a partial record.
+        if (not result or result.returncode or record[:1] not in (b"0", b"1") or record == b"1"
                 or len(record) > job_log.RECORD_LIMIT):
             raise StageBlocked("GitHub job log reader failed; check the Factory installation", "SCMFailed")
         return diagnostic_text(record[1:].decode("utf-8", errors="replace"), self.token,
