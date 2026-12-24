@@ -1,5 +1,6 @@
 """GitHub job logs through the real isolated child, against a loopback CONNECT proxy."""
 
+import http.client
 import io
 import os
 import re
@@ -280,6 +281,121 @@ def test_percent_encoded_proxy_credentials_reach_only_the_proxy(read, relay):
     assert read(moved(BLOB), ok(b"log"), HTTPS_PROXY=proxy) == "log"
     assert [b64decode(value) for value in relay.proxy_auth] == [b"us:er:p@s%s/"] * 2
     assert all("proxy-authorization" not in head for _, head in relay.requests)
+
+
+# Raw status and header line endings, before the header parser normalizes them
+
+MALFORMED_HEADS = [
+    b"HTTP/1.1 302 Found\r\nX: x\rLocation: /next\r\nContent-Length: 0\r\n\r\n",
+    b"HTTP/1.1 302 Found\r\nX: x\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+    b"HTTP/1.1 302 Found\r\nLocation: /next\r\r\n\r\n",
+    b"HTTP/1.1 302 Found\nLocation: /next\r\n\r\n",
+    b"HTTP/1.1 302 Found\rX: x\r\nLocation: /next\r\n\r\n",
+    b"HTTP/1.1 302 Found\r\nLocation: /next\r\n\n",
+    b"HTTP/1.1 200 OK\r\nX: x\rContent-Length: 3\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 3\n\r\n",
+    b"HTTP/1.1 403 Forbidden\r\nX: x\rContent-Length: 0\r\n\r\n",
+    b"HTTP/1.1 401 Unauthorized\n\r\n",
+    b"HTTP/1.1 100 Continue\r\nX: x\ry\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+]
+CUT_HEADS = [
+    b"HTTP/1.1 200 OK", b"HTTP/1.1 200 OK\r", b"HTTP/1.1 200 OK\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0",
+    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r",
+    b"HTTP/1.1 302 Found\r\nLocation: /next\r\n", b"HTTP/1.1 100 Continue\r\n\r\n",
+]
+
+
+@pytest.mark.parametrize("on_api", [True, False])
+@pytest.mark.parametrize("head", MALFORMED_HEADS)
+def test_malformed_line_endings_fail_without_waiting_for_a_body_or_following(read, relay, head, on_api):
+    done, waited = threading.Event(), []
+
+    def stalled():
+        yield head
+        waited.append(not done.wait(4))  # no body comes, so a child that wants one outlasts this
+    before = [] if on_api else [moved(BLOB)]
+    try:
+        assert blocked(read, *before, stalled(), ok(b"sentinel")) == failure(job_log.INCOMPLETE)
+    finally:
+        done.set()
+    assert True not in waited and len(relay.requests) == len(relay.connects) == len(before) + 1
+
+
+@pytest.mark.parametrize("head", CUT_HEADS)
+def test_headers_cut_by_eof_are_incomplete(read, relay, head):
+    assert blocked(read, head, ok(b"sentinel")) == failure(job_log.INCOMPLETE)
+    assert len(relay.requests) == 1
+
+
+def test_no_response_at_all_is_still_a_connection_failure(read):
+    assert blocked(read, b"") == failure(job_log.CONNECTION)
+
+
+def test_valid_headers_survive_interim_replies_and_split_writes(read):
+    wire = b"HTTP/1.1 100 Continue\r\nX: y\r\n\r\n" + ok(b"a\rb\nc\r\n", ("X-Empty", ""))
+    assert read(moved(BLOB), (wire[i:i + 1] for i in range(len(wire)))) == "a\rb\nc\r\n"
+
+
+class Socket:
+    """Stands in for a connected TLS socket and records how its response stream is used."""
+
+    def __init__(self, wire):
+        outer, self.calls, self.closed = self, [], False
+
+        class Stream(io.BytesIO):
+            def readline(self, *args):
+                outer.calls.append("readline")
+                return super().readline(*args)
+
+            def read(self, *args):
+                outer.calls.append("read")
+                return super().read(*args)
+        self.stream = Stream(wire)
+
+    def makefile(self, mode):
+        return self.stream
+
+    def sendall(self, data):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def open_wire(monkeypatch):
+    def run(wire):
+        sock = Socket(wire)
+
+        def connect(connection):
+            assert connection._context.check_hostname and connection._context.verify_mode == ssl.CERT_REQUIRED
+            connection.sock = sock
+        monkeypatch.setattr(http.client.HTTPSConnection, "connect", connect)
+        return sock, lambda: job_log._opener({}).open(urllib.request.Request(BLOB), timeout=5)
+    return run
+
+
+def test_header_guard_hands_the_original_stream_back_for_the_body(open_wire):
+    sock, open_ = open_wire(ok(b"a\rb\nc"))
+    with open_() as response:
+        assert response.fp is sock.stream and sock.calls == ["readline"] * 3
+        assert response.read(5) == b"a\rb\nc"
+    assert sock.stream.closed and sock.closed
+
+
+@pytest.mark.parametrize("head", [*MALFORMED_HEADS, *CUT_HEADS, b"", b"HTTQ/1.1 200 OK\r\n\r\n", b"HTTP/1.1 2x0 OK\r\n\r\n",
+                                  b"HTTP/2 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\r\nX: " + b"x" * 70_000 + b"\r\n\r\n"])
+def test_failed_header_reads_close_everything_and_never_read_a_body(open_wire, head):
+    sock, open_ = open_wire(head)
+    with pytest.raises(http.client.HTTPException):
+        open_()
+    assert set(sock.calls) == {"readline"} and sock.stream.closed and sock.closed
+
+
+def test_header_guard_is_limited_to_job_logs():
+    assert http.client.HTTPSConnection.response_class is http.client.HTTPResponse
+    handlers = urllib.request.build_opener().handlers
+    assert not any(type(handler).__module__ == job_log.__name__ for handler in handlers)
 
 
 # Parent handling of a misbehaving child

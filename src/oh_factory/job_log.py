@@ -8,7 +8,7 @@ import re
 import resource
 import sys
 from functools import partial
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse, HTTPSConnection
 from ipaddress import IPv6Address
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit
 from urllib.request import (HTTPSHandler, OpenerDirector, ProxyHandler, Request,
@@ -196,13 +196,49 @@ def _proxies():
     return proxies
 
 
+class _HeaderLines:
+    """Response stream for http.client's header reads: every line must end in CRLF and hold no other CR or LF."""
+
+    def __init__(self, fp):
+        self._fp, self._started, self.close = fp, False, fp.close
+
+    def readline(self, limit):
+        line = self._fp.readline(limit)
+        # http.client itself reports a connection that closed before sending anything.
+        if (line or self._started) and not re.fullmatch(rb"[^\r\n]*\r\n", line):
+            raise HTTPException("malformed header line")
+        self._started = True
+        return line
+
+
+class _Response(HTTPResponse):
+    def begin(self):
+        fp = self.fp
+        self.fp = _HeaderLines(fp)
+        try:
+            super().begin()
+        finally:
+            if self.fp is not None:  # http.client clears it after closing the stream
+                self.fp = fp
+
+
+class _Connection(HTTPSConnection):
+    response_class = _Response
+
+
+class _Handler(HTTPSHandler):
+    # The inherited https_open still supplies the default verifying TLS context.
+    def do_open(self, http_class, req, **kwargs):
+        return super().do_open(_Connection, req, **kwargs)
+
+
 def _opener(proxies):
     # With no error or redirect handler, every status returns here with its body unread.
     # ProxyHandler applies NO_PROXY to the host each request really uses. It reads macOS
     # settings only when the environment names no proxy, and then this mapping is empty.
     opener = OpenerDirector()
     opener.add_handler(ProxyHandler({k: v for k, v in proxies.items() if k == "https"}))
-    opener.add_handler(HTTPSHandler())
+    opener.add_handler(_Handler())
     return opener
 
 
