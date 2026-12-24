@@ -592,8 +592,79 @@ def test_proxy_selection_uses_only_the_environment(proxy_env, env, expected):
     "http://[1.2.3.4]:1", "http://[:]", "http://[::ffff:1.2.3.999]:1", "http://[::1:1", "http://::1:1",
     "http://u:%ZZ@proxy:1", "http://u:%@proxy:1", "http://u:%1@proxy:1", "http://%4x:p@proxy:1", "http://u:%%41@proxy:1",
     "http://u:p%2@[::1]:1", "http://u:\udcff@proxy:1", "http://pro%78y:1",
+    "http://u:%FF@proxy:1", "http://u:%C3%28@proxy:1", "http://%FE:p@proxy:1", "http://%FF@proxy:1",
+    "http://%C3:%A9@proxy:1", "http://u:%ED%A0%80@proxy:1", "http://u:%C0%AF@[::1]:1", "http://u:\u00e9%A9@proxy:1",
 ])
 def test_unsupported_proxies_fail_even_when_bypassed(proxy_env, proxy, bypass):
     with pytest.raises(job_log.Failure) as raised:
         proxy_env(HTTPS_PROXY=proxy, NO_PROXY=bypass)
     assert raised.value.code == job_log.CONNECTION and proxy_env.connections == []
+
+
+@pytest.mark.parametrize("bypass,api,blob", [
+    ("", True, True),
+    ("api.github.com:443", True, True),  # API requests never carry a port
+    ("api.github.com", False, True),
+    ("API.GitHub.com", False, True),
+    (".github.com", False, True),
+    ("logs1.blob.core.windows.net", True, False),
+    ("*", False, False),
+])
+@pytest.mark.parametrize("location", [
+    "/next", "//api.github.com:443/next", "https://api.github.com/next", "https://api.github.com:443/next",
+    "https://API.GITHUB.COM/next", "HTTPS://Api.GitHub.com:443/next",
+])
+def test_every_api_hop_takes_the_route_of_the_host_it_requests(proxy_env, monkeypatch, location, bypass, api, blob):
+    routes = []
+    replies = [moved(location), moved("later?a=1"), moved(BLOB), ok(b"")]
+
+    def https_open(handler, request):
+        routes.append((request.host, request._tunnel_host, request.has_header("Authorization")))
+        return Response(replies[len(routes) - 1], b"")
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    proxy_env.connections.append(None)
+    proxy_env(HTTPS_PROXY="http://proxy:1", NO_PROXY=bypass)
+
+    def route(host, proxied, token):
+        return ("proxy:1", host, token) if proxied else (host, None, token)
+    assert routes == [route("api.github.com", api, True)] * 3 + [
+        route("logs1.blob.core.windows.net", blob, False)]
+
+
+@pytest.mark.parametrize("bypass,proxied", [
+    ("logs1.blob.core.windows.net:443", True), ("LOGS1.blob.core.windows.net", False)])
+def test_blob_bypass_uses_the_blob_authority_as_sent(proxy_env, monkeypatch, bypass, proxied):
+    routes = []
+    replies = [moved(BLOB), moved(BLOB.replace(".net/", ".net:443/")), ok(b"")]
+
+    def https_open(handler, request):
+        routes.append(request.host == "proxy:1")
+        return Response(replies[len(routes) - 1], b"")
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    proxy_env.connections.append(None)
+    proxy_env(HTTPS_PROXY="http://proxy:1", NO_PROXY=bypass)
+    # Only the second download hop spells out the port that the first entry names.
+    assert routes == [True, proxied, False]
+
+
+def test_child_keeps_the_proxy_after_an_api_redirect_names_the_port(read, relay):
+    assert read(moved("https://API.github.com:443/next"), moved(BLOB), ok(b"log"), NO_PROXY=API_HOST) == "log"
+    assert relay.connects == [API_HOST, API_HOST, BLOB_HOST]
+
+
+@pytest.mark.parametrize("userinfo,sent", [
+    ("us%C3%A9r:p%C3%A4%25%3A%40ss", "us\u00e9r:p\u00e4%:@ss"),
+    ("%F0%9F%94%91:%E2%82%ac", "\U0001f511:\u20ac"),
+    ("us\u00e9r:p%C3%A4", "us\u00e9r:p\u00e4"),
+    ("u:%25FF", "u:%FF"),
+])
+def test_valid_proxy_credentials_reach_the_proxy_exactly(read, relay, userinfo, sent):
+    assert read(moved(BLOB), ok(b"log"), HTTPS_PROXY=relay.url.replace("//", f"//{userinfo}@")) == "log"
+    assert [b64decode(auth).decode() for auth in relay.proxy_auth] == [sent] * 2
+
+
+@pytest.mark.parametrize("bypass", ["", "*"])
+def test_child_refuses_undecodable_proxy_credentials(read, relay, bypass):
+    proxy = relay.url.replace("//", "//u:%FF@")
+    assert blocked(read, HTTPS_PROXY=proxy, NO_PROXY=bypass) == failure(job_log.CONNECTION)
+    assert relay.connects == []

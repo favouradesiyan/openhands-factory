@@ -12,7 +12,7 @@ from http.client import HTTPException
 from ipaddress import IPv6Address
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit
 from urllib.request import (HTTPSHandler, OpenerDirector, ProxyHandler, Request,
-                            getproxies_environment, proxy_bypass_environment)
+                            getproxies_environment)
 
 from ._vendor.github_client import github_request, same_api_origin
 from .feedback import DIAGNOSTIC_LIMIT
@@ -186,31 +186,32 @@ def _proxies():
         port = int(match[3] or 80) if match else 0
         if not 1 <= port <= 65535:
             raise Failure(CONNECTION)
-        if match[2]:
-            try:
+        try:
+            unquote_to_bytes(match[1]).decode()  # urllib would replace invalid UTF-8 in credentials
+            if match[2]:
                 IPv6Address(match[2])
-            except ValueError:
-                raise Failure(CONNECTION) from None
+        except ValueError:
+            raise Failure(CONNECTION) from None
         proxies["https"] = f"http://{match[1]}:{port}"  # urllib would default to 443 here
     return proxies
 
 
-def _opener(url, proxies):
+def _opener(proxies):
     # With no error or redirect handler, every status returns here with its body unread.
-    # An empty mapping also keeps urllib from consulting macOS proxy settings.
-    direct = "https" not in proxies or proxy_bypass_environment(urlsplit(url).netloc, proxies)
+    # ProxyHandler applies NO_PROXY to the host each request really uses. It reads macOS
+    # settings only when the environment names no proxy, and then this mapping is empty.
     opener = OpenerDirector()
-    opener.add_handler(ProxyHandler({} if direct else {"https": proxies["https"]}))
+    opener.add_handler(ProxyHandler({k: v for k, v in proxies.items() if k == "https"}))
     opener.add_handler(HTTPSHandler())
     return opener
 
 
 def download(token, path):
-    proxies = _proxies()
+    opener = _opener(_proxies())
     secrets = {token.encode()}
     url, on_api = "https://api.github.com" + path, True
     for _ in range(MAX_REDIRECTS + 1):
-        opener, read = _opener(url, proxies), partial(_receive, on_api, secrets)
+        read = partial(_receive, on_api, secrets)
         if on_api:
             parts = urlsplit(url)
             location, record = github_request(

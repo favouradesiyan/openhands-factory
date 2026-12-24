@@ -126,8 +126,12 @@ are never passed.
 
 - `HTTPS_PROXY` must look like `http://[user:password@]host[:port]`; the port defaults to 80.
   Percent-encode special characters in the user and password, including `%` as `%25`.
-  Any other form, including `https://`, SOCKS, a missing scheme, an invalid IPv6 address or a
-  broken percent escape, fails even when `NO_PROXY` would bypass it. `ALL_PROXY` is ignored.
+  Any other form, including `https://`, SOCKS, a missing scheme, an invalid IPv6 address, a
+  broken percent escape or credentials that do not decode to UTF-8, fails even when `NO_PROXY`
+  would bypass it. `ALL_PROXY` is ignored.
+- `NO_PROXY` is matched against the host each request uses. API requests always use
+  `api.github.com` with no port, even after a redirect that spells out `:443`, so list it
+  without a port.
 - Proxies set only in macOS System Settings are not used for logs. Export a CA found only
   in the macOS Keychain to a file and set `SSL_CERT_FILE`.
 
