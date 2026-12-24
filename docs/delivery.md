@@ -516,17 +516,23 @@ repair budgets remain intact. Stopping the process group does not establish that
 descendants exited; operators must independently confirm their shutdown. This is explicit
 recovery, not automatic executor drain or the remaining live handoff acceptance under #26.
 
-A local Git command that times out in the delivery checkout also requires reconciliation,
-because its filters or other helpers can outlive it. The receipt keeps the original timeout
-marker. Finished author work can stay uncommitted during recovery; after the fingerprint
+A local Git command that times out or is killed by a signal in the delivery checkout also requires
+reconciliation, because its filters or other helpers can outlive it. A signal is reported as
+`GitFailed` with a negative exit, such as `exit -9`; an ordinary exit code, including 128 or 137,
+needs no drain. `submit` and `tick` start no agent and push nothing until the drain is attested. The
+factory never drains or stops a helper itself. The receipt keeps the original marker. Finished author work can stay uncommitted during recovery; after the fingerprint
 matches, delivery resumes without replaying the author or changing repair budgets. A timed-out
 network push keeps its existing publication-intent recovery. See the
 [Git timeout plan](git-drain-plan.md) for the boundary and limits.
 
+This depends on the marker being saved after Git died. If the command ends in a database error or
+loses its lease instead, stop intake and drain before any retry, even when the saved state shows no
+marker. See [database error after Git was killed](troubleshooting.md#database-error-after-git-was-killed).
+
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before
-that Git starts. Its manifest item has the operation `post-author`. Git killed by a signal keeps the
-marker too, although the delivery first reports `GitFailed`.
+that Git starts. Its manifest item has the operation `post-author`. Git killed by a signal keeps that
+same marker and run ID, although the delivery first reports `GitFailed`.
 
 If that Git instead returns an ordinary refusal, such as `GitFailed` from a stale `index.lock` or
 `PathNotAllowed`, no drain is needed. Fix the reported cause and run `submit`: it resumes the finished
