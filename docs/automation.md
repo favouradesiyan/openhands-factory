@@ -37,7 +37,7 @@ an existing installation.
 RUNNER_VENV="$HOME/.local/share/oh-factory/venv"
 CONFIG="$HOME/.config/oh-factory/factory.toml"
 PLUGIN_SOURCE=https://github.com/favouradesiyan/openhands-factory.git
-PLUGIN_SHA=f594380afa54520b85d72b39667892d9fc7651db   # reviewed pin
+PLUGIN_SHA=cbbd48eae6ed40fa61f00ce0c34ec3193c36f603   # reviewed pin
 
 python3.12 -m venv "$RUNNER_VENV"
 "$RUNNER_VENV/bin/python" -m pip install "oh-factory @ git+${PLUGIN_SOURCE}@${PLUGIN_SHA}"
