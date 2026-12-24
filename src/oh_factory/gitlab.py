@@ -5,10 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import time
 from datetime import date, datetime, timezone
+from email.parser import HeaderParser
+from http.client import HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
+from urllib.request import HTTPSHandler
 
 from ._vendor.gitlab import GitLab as Transport, _request, origin
 from .errors import StageBlocked
@@ -16,11 +20,139 @@ from .environment import git_environment
 from .config import validate_gitlab_api_url
 from .scm import (Draft, GitRemote, Issue, WorkItem, git, require_draft_number, validate_draft,
                   validate_recorded_draft)
-from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text
+from .feedback import DIAGNOSTIC_LIMIT, FeedbackSnapshot, Finding, bot_matches, diagnostic_text, redact
+from .job_log import _Response
+from .redaction import JSON_STRING
 
 
 _FIELDS = """id iid title description webUrl state workItemType { name }
 namespace { fullPath } project { fullPath }"""
+
+
+class _HeaderBlocks:
+    """Check each header block, including a 100's, before http.client discards or urllib acts on it."""
+
+    def __init__(self, fp):
+        self.fp, self.block = fp, None           # None: the next line is a status line
+
+    def readline(self, limit=-1):
+        line = self.fp.readline(limit)
+        if self.block is None:
+            self.block = []
+            return line
+        self.block.append(line)
+        if line == b"\r\n":
+            parsed = HeaderParser().parsestr(b"".join(self.block).decode("iso-8859-1"))
+            if parsed.defects or parsed.get_unixfrom() or parsed.get_payload():
+                raise HTTPException("malformed response header block")
+            self.block = None
+        return line
+
+    def close(self):
+        self.fp.close()
+
+
+class _TraceResponse(_Response):
+    def begin(self):
+        fp = self.fp
+        self.fp = _HeaderBlocks(fp)              # the shared line guard wraps this one
+        try:
+            super().begin()
+        finally:
+            self.fp = None if fp.closed else fp   # http.client closes it on a bad status line
+
+
+class _TraceConnection(HTTPSConnection):
+    response_class = _TraceResponse
+
+
+class _TraceHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_TraceConnection, req, context=self._context)
+
+
+_SIZE_LINE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n")
+# One field per line or the final blank line; folded trailers are refused.
+_TRAILER_LINE = re.compile(rb"(?:[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\x00-\x08\x0a-\x1f\x7f]*)?\r\n")
+
+
+class _ChunkGuard:
+    """Check framing http.client discards. Relies on CPython's private fp and chunk_left."""
+
+    def __init__(self, response):
+        self.response, self.fp = response, response.fp
+        self.trailers = self.complete = False
+
+    def read(self, size=-1):
+        left = self.response.chunk_left          # 0: the next two bytes end a chunk
+        if not 0 < size <= min(8192, left or 2):
+            raise HTTPException("invalid chunk read")       # nothing has been read
+        data = self.fp.read(size)
+        if not left and data != b"\r\n":
+            raise HTTPException("invalid chunk delimiter")
+        return data
+
+    def readline(self, limit=-1):
+        if not 0 < limit <= 65537:               # http.client's own line limit, plus one
+            raise HTTPException("unbounded chunk line")
+        line = self.fp.readline(limit)
+        valid = (_TRAILER_LINE if self.trailers else _SIZE_LINE).fullmatch(line)
+        if not valid:
+            raise HTTPException("invalid chunk line")
+        if self.trailers:
+            self.complete = line == b"\r\n"
+        else:
+            self.trailers = not valid[1].strip(b"0")
+        return line
+
+    def flush(self):
+        self.fp.flush()
+
+    def close(self):
+        self.fp.close()
+
+
+def _read_trace(response, token):
+    """Return the redacted tail of a complete trace."""
+    headers = response.headers
+    lengths = [v.strip(" \t") for v in headers.get_all("Content-Length", [])]
+    codings = [v.strip(" \t").lower() for v in headers.get_all("Transfer-Encoding", [])]
+    if (response.status != 200 or headers.defects or headers.get_unixfrom() or headers.get_payload()
+            or headers.get_all("Content-Range")
+            or any(v.strip(" \t").lower() != "identity" for v in headers.get_all("Content-Encoding", []))
+            or len(lengths) + len(codings) > 1 or any(v != "chunked" for v in codings)
+            or any(not re.fullmatch(r"[0-9]{1,18}", v) for v in lengths)
+            # The parser must agree: "chunked " is otherwise left undecoded.
+            or bool(response.chunked) != bool(codings)
+            or response.length != (int(lengths[0]) if lengths else None)):
+        raise ValueError("unsupported GitLab trace response")
+    guard = None
+    if codings:
+        response.fp = guard = _ChunkGuard(response)
+    size = 0
+
+    def body():
+        nonlocal size
+        while chunk := response.read(8192):
+            size += len(chunk)
+            yield chunk
+        if lengths and size != int(lengths[0]):
+            raise ValueError("incomplete GitLab trace response")
+        if guard and not (guard.complete and response.isclosed() and response.chunk_left is None):
+            raise ValueError("incomplete GitLab trace response")
+
+    tail = b""
+    for output in redact(body(), {token.encode()}):
+        tail = (tail + output)[-(DIAGNOSTIC_LIMIT + 1):]
+    return diagnostic_text(tail.decode("utf-8", errors="replace"), None,
+                           truncated=size > DIAGNOSTIC_LIMIT or len(tail) > DIAGNOSTIC_LIMIT)
+
+
+def _redact_json(value, token):
+    """Redact inside decoded JSON strings only, so every other value keeps its type."""
+    def clean(match):
+        return json.dumps(json.loads(match[0]).replace(token, "[REDACTED]"))
+    return json.loads(JSON_STRING.sub(clean, json.dumps(value, sort_keys=True)))
 
 
 class GitLab(GitRemote):
@@ -70,10 +202,15 @@ class GitLab(GitRemote):
         return self.transport.path(str(self._project()["id"]), suffix).rstrip("/")
 
     def _job_trace(self, job_id):
-        raw = self._call(self.transport.request, "GET", self._path(f"jobs/{job_id}/trace"),
-                         raw_limit=DIAGNOSTIC_LIMIT + 1)
-        return diagnostic_text(raw.decode("utf-8", errors="replace"), self.token,
-                               truncated=len(raw) > DIAGNOSTIC_LIMIT)
+        path = self._path(f"jobs/{job_id}/trace")
+
+        def fetch():
+            try:
+                return self.transport.request("GET", path, read=lambda r: _read_trace(r, self.token),
+                                              handlers=(_TraceHandler(),))
+            except HTTPException:
+                raise ValueError("invalid GitLab trace response") from None
+        return self._call(fetch)
 
     def _project(self):
         if self._project_data is None:
@@ -388,11 +525,11 @@ class GitLab(GitRemote):
             failed = [j for j in jobs if j.get("status") == "failed" and not j.get("allow_failure")
                       and (j.get("commit") or {}).get("id") == draft.sha]
             for job in failed:
-                body = {k: job.get(k) for k in ("name", "stage", "failure_reason", "web_url")}
+                body = {k: _redact_json(job.get(k), self.token)
+                        for k in ("name", "stage", "failure_reason", "web_url")}
                 body["trace"] = self._job_trace(job["id"])
                 findings.append(Finding(self.repo, draft.number, draft.sha, "gitlab-job",
-                    str(job["id"]), json.dumps(body, sort_keys=True).replace(self.token, "[REDACTED]"),
-                    "gitlab-ci", project_id, True))
+                    str(job["id"]), json.dumps(body, sort_keys=True), "gitlab-ci", project_id, True))
             if not jobs:
                 findings.append(Finding(self.repo, draft.number, draft.sha, "gitlab-pipeline",
                     str(pipeline["id"]), json.dumps({k: pipeline.get(k) for k in (

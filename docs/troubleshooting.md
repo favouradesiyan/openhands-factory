@@ -191,6 +191,18 @@ retry. Messages never include response text or URLs.
 | `exceeded 120 seconds` | `SCMFailed` | Check connection speed and retry. |
 | `reader failed` | `SCMFailed` | Reinstall Factory in its own environment and check that the token is one line of at most 8 KiB. |
 
+### GitLab job-trace failures
+
+A failed trace read blocks feedback polling before a receipt is created, so a later poll can
+retry. Messages never include response text. See
+[the job-trace boundary](security.md#gitlab-job-traces) for what is accepted.
+
+| Message | Code | Recovery |
+| --- | --- | --- |
+| `GitLab access denied` | `SCMAuthRequired` | Check the publisher token's expiry, `api` scope and project role. |
+| `GitLab request failed` | `SCMFailed` | Retry. If it persists, check connectivity, then any proxy between Factory and GitLab: it must not truncate or compress traces, or rewrite their headers or chunk framing. |
+| `GitLab HTTP <status>` | `SCMFailed` | For `404`, check that the job and its trace still exist. Retry server errors later. |
+
 ### Recorded draft refusals
 
 `DraftMismatch` or `HeadMismatch` during republication means the recorded draft could

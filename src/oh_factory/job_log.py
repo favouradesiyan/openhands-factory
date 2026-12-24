@@ -15,7 +15,7 @@ from urllib.request import (HTTPSHandler, OpenerDirector, ProxyHandler, Request,
                             getproxies_environment)
 
 from ._vendor.github_client import github_request, same_api_origin
-from .feedback import DIAGNOSTIC_LIMIT
+from .feedback import DIAGNOSTIC_LIMIT, redact
 
 ENV_NAMES = ("SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
 RECORD_LIMIT = DIAGNOSTIC_LIMIT + 2  # truncation byte, then one byte more than diagnostics keep
@@ -93,29 +93,6 @@ def _chunks(response, limit=None):
             raise Failure(INCOMPLETE)
         remaining -= len(chunk)
         yield chunk
-
-
-def redact(chunks, secrets):
-    """Replace every exact secret, merging overlapping ones, even when they span chunks."""
-    pattern = re.compile(b"|".join(re.escape(s) for s in sorted(secrets, key=len, reverse=True)))
-    hold = max(map(len, secrets)) - 1
-    carry, covered = b"", 0  # covered: leading carry bytes that an emitted marker already replaced
-
-    def process(data, limit, done):
-        # A match may start only where the longest secret would be fully visible.
-        parts, position = [], 0
-        while (match := pattern.search(data, position)) and match.start() < limit:
-            if match.start() >= done:
-                parts += data[done:match.start()], b"[REDACTED]"
-            done = max(done, match.end())
-            position = match.start() + 1  # another secret may start inside this one
-        return b"".join(parts) + data[done:limit], data[limit:], max(0, done - limit)
-
-    for chunk in chunks:
-        data = carry + chunk
-        output, carry, covered = process(data, max(0, len(data) - hold), covered)
-        yield output
-    yield process(carry, len(carry), covered)[0]
 
 
 def _receive(on_api, secrets, response):
