@@ -547,8 +547,9 @@ stage of an ordinary unpublished delivery enrolled in initial repairs. After a d
 `submit` with the attested checkout unchanged. The pinned base, completed stages, contributors,
 attempts and repair receipts remain in force even if the remote base advanced. Requirements,
 remote branch and publication permissions are checked as usual. A conflicting or unreadable
-delivery record stops the check before Git. Restore state access and inspect the saved evidence
-before retrying. A feature worker reporting uncertainty blocks further feature ticks when the
+delivery record stops the check before Git. If the record changes during the check, or clearing the item
+cannot be confirmed, the command ends with `StateReconciliationError` and saves nothing more. Restore state
+access and inspect the saved evidence before retrying. A feature worker reporting uncertainty blocks further feature ticks when the
 scheduler can save that stop.
 
 This protection excludes zero-budget work, Autofix, retained draft or repair history,

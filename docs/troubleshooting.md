@@ -396,23 +396,31 @@ ordinary enrolled stage, or could not confirm the clear. Wait for the owner to e
 to expire. Follow the steps above, restore the expected branch and clean owned HEAD before
 planning, and preserve the exact run ID. A timeout may instead name a subcommand such as
 `status`. This item cannot release a historical baseline dispatch. If the check returned an
-ordinary refusal and the clear was confirmed, fix the refusal before resubmitting.
+ordinary refusal and the clear was confirmed, fix the refusal before resubmitting. If the refusal also says
+`clearing its drain marker failed`, drain the item first, then fix the refusal.
+
+Draining a `source-check` or `delivery-gate` item, or the timeout that replaced it, never releases a finished
+author's dispatch. If `submit` still reports `WorkspaceDrainRequired` with no item left, the author's
+commit was never confirmed and no command recovers it. Preserve the checkout and history; do not edit the database.
 
 A `delivery-gate` item means the coordinator was checking the reviewed commit before approval,
 publication, a watchdog status or a feedback decision, or could not confirm the clear. Follow the same
 steps, then run `submit`. If the gate reported a refusal and also says `clearing its drain marker failed`,
 drain the item first, then fix the refusal.
 
-`StateReconciliationError` from a gate means the saved record could not be confirmed:
+`StateReconciliationError` from a gate or source check means the saved record could not be confirmed:
 
-- `cannot confirm delivery-gate marker`: no gate Git ran. The marker may still have been saved.
+- `cannot confirm delivery-gate marker` or `cannot confirm source-check marker`: none of that Git ran. The
+  marker may still have been saved.
 - `the saved delivery does not confirm the marker`: the clear may have been saved, so a missing marker is
-  possible. The message keeps the gate's own code.
-- `saved delivery differs from the delivery gate input`: no gate Git ran. Keep the newer record.
+  possible. The message keeps the original code. Nothing else was written, so the refusal is not in saved state.
+- `cannot confirm the drain marker after CODE`: Git was killed outside the normal failure path and its marker
+  was not confirmed. Follow [these steps](#database-error-after-git-was-killed) even if no item is saved.
+- `saved delivery differs from the delivery gate input` or `saved delivery differs from the source check input`: no inspection Git ran. Keep the newer record.
 - `saved checks differ from the reviewed checks`: no gate Git ran and nothing was published by that gate. Inspect
   the newer check results before running `submit`.
-- `saved delivery changed after it was read`: something else saved the delivery after the gate's precheck,
-  while its Git ran, or during a feedback read, watchdog status or publication step. The newer record was kept.
+- `saved delivery changed after it was read`: something else saved the delivery after the precheck,
+  while that Git ran, or during a feedback read, watchdog status or publication step. The newer record was kept.
   Find that writer first. After a push, draft write or status write, also inspect the remote.
 - `saved delivery changed before stage baseline`: no baseline Git ran and the agent was not started. Only the
   coordinator's own retry proof may differ there. Inspect the newer record and its dispatch.

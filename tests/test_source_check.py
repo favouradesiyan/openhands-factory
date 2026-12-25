@@ -167,12 +167,15 @@ def test_failed_opening_runs_no_git_and_writes_nothing_else(delivery, monkeypatc
 @pytest.mark.parametrize("recorder", ["saves", "fails"])
 @pytest.mark.parametrize("refused", [True, False], ids=["refusal", "clean"])
 def test_failed_clearing_keeps_the_refusal(delivery, monkeypatch, committed, recorder, refused):
-    env, save, state = enrol(delivery), delivery[1].save_delivery, []
+    """A saved marker keeps gating. A committed clear stays cleared: nothing recreates it or records an outcome."""
+    env, save, state, later = enrol(delivery), delivery[1].save_delivery, [], []
     if refused:
         at_check(monkeypatch, 1, lambda self, data: (Path(data["workspace"]) / "stray.txt").write_text("x"))
 
     def saving(job, data, **kw):
         marker = data.get("git_timeout") or {}
+        if "cleared" in state:
+            later.append(job)
         if marker.get("operation") == "source-check":
             if not (state and state[-1] == "cleared"):
                 state.append(marker["run_id"])
@@ -187,9 +190,10 @@ def test_failed_clearing_keeps_the_refusal(delivery, monkeypatch, committed, rec
         return save(job, data, **kw)
     # The first window's clear has one marker in ``state``; the second has two.
     monkeypatch.setattr(env[1], "save_delivery", saving)
-    if recorder == "fails":
-        with pytest.raises(StateReconciliationError):
+    if committed or recorder == "fails":
+        with pytest.raises(StateReconciliationError) as error:
             submit(env)
+        assert ("DirtyWorkspace" in str(error.value)) == refused and "disk I/O" not in str(error.value)
     else:
         failed = submit(env)
         if refused:
@@ -199,8 +203,8 @@ def test_failed_clearing_keeps_the_refusal(delivery, monkeypatch, committed, rec
             assert failed["error_code"] == "OperationalError"
     saved, calls = durable(env), list(env[3].calls)
     assert calls == ["planner"]
-    gated = recorder == "saves" or not committed
-    assert bool(saved[0].get("git_timeout")) == gated
+    gated = not committed
+    assert bool(saved[0].get("git_timeout")) == gated and len(later) == gated
     monkeypatch.undo()
     env = restart(env)
     workspace = Path(saved[0]["workspace"])
