@@ -51,9 +51,12 @@ another branch can change its workflow. Require a maintainer reviewer and preven
 publish environment. Keep the entire workflow, including Prepare, disabled until both native main-only
 restrictions have been verified against a non-main workflow with its ref condition removed. Leave it
 disabled if either restriction cannot be enforced or verified.
+Publish must also remain disabled if per-run maintainer approval or prevention of self-review cannot
+be enforced.
 
-The maintainer reviews the latest release PR head, the complete readiness record, both version updates
-and the changelog. Require the repository check and both Linux/macOS test jobs to pass on that exact
+The maintainer verifies the selected Action pin and reviews the complete release PR diff at its latest
+head, the complete readiness record, both version updates and the changelog. Require the repository
+check and both Linux/macOS test jobs to pass on that exact
 head, including after a bot update. Use native required checks and reviews where available; recheck
 all three passing checks and approvals immediately before merging. A changed head invalidates the earlier
 approval. Merge with the provider's expected-head condition, such as `gh pr merge --match-head-commit`,
@@ -104,6 +107,7 @@ push event. Keep token grants distinct from the workflow's own
 - Verify candidate selection, tag target and recovery for unrelated main commits, premature merges,
   stale/duplicate dispatches, competing eligible PRs and partial tag/release creation. Unclear candidate
   identity must prevent environment approval and credential access.
+- Change a release PR head after approval and verify the stale approval cannot authorize its merge.
 - Observe real CI on release PR creation and a subsequent bot update; independently review the final
   workflow/configuration/docs and the exact release PR head before merging.
 
