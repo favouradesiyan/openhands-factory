@@ -123,13 +123,13 @@ def stray(self, data):
     (Path(data["workspace"]) / "stray.txt").write_text("x")
 
 
-@CLEAR
 @RECORDER
-def test_source_refusal_survives_both_faults(delivery, monkeypatch, clear, fault):
+def test_source_refusal_survives_both_faults(delivery, monkeypatch, fault):
+    """Only a clear confirmed as rolled back reaches the recorder; see the next test for a lost reply."""
     env = enrol(delivery)
     at_check(monkeypatch, 1, stray)
     seen = break_recorder(monkeypatch, env, fault)
-    ids = break_clear(monkeypatch, env, clear)
+    ids = break_clear(monkeypatch, env, "rollback")
     with pytest.raises(StageBlocked if fault == "lease-lost" else StateReconciliationError) as raised:
         submit(env)
     exc, shown = raised.value, "".join(traceback.format_exception(raised.value))
@@ -142,17 +142,15 @@ def test_source_refusal_survives_both_faults(delivery, monkeypatch, clear, fault
         assert "recorder fault" in str(exc.__cause__)
         assert "clearing fault" not in str(exc) and "recorder fault" not in str(exc)
     data = check_durable(env, seen, fault, "DirtyWorkspace", seen["message"])
-    marked = clear == "rollback" or fault in ("save-lost-ack", "finish-rollback", "finish-lost-ack")
-    assert (data.get("git_timeout") or {}).get("run_id") == (ids[1] if marked else None)
+    assert data["git_timeout"]["run_id"] == ids[1]
     assert env[3].calls == ["planner"]
     saved = durable(env)
     monkeypatch.undo()
     if fault == "lease-lost":
         env[1].release(JOB, "successor")
     env = restart(env)
-    if marked:
-        assert submit(env)["error_code"] == DRAIN and env[3].calls == ["planner"]
-        reconcile_delivery(env)
+    assert submit(env)["error_code"] == DRAIN and env[3].calls == ["planner"]
+    reconcile_delivery(env)
     again = submit(env)
     assert again["error_code"] == "DirtyWorkspace" and env[3].calls == ["planner"]
     (Path(data["workspace"]) / "stray.txt").unlink()
@@ -164,6 +162,15 @@ def test_recorded_refusal_keeps_clear_detail_before_any_successor(delivery, monk
     env = enrol(delivery)
     at_check(monkeypatch, 1, stray)
     ids = break_clear(monkeypatch, env, clear)
+    if clear == "lost-ack":
+        seen = break_recorder(monkeypatch, env, None)
+        with pytest.raises(StateReconciliationError, match="DirtyWorkspace: workspace must be clean") as raised:
+            submit(env)
+        assert "clearing its drain marker failed" in str(raised.value) and "clearing fault" not in str(raised.value)
+        data, run = durable(env)[0], run_row(env)
+        assert seen["original"] is raised.value and tables(env) == seen["before"], "an outcome was saved"
+        assert "git_timeout" not in data and data.get("error_code") is run["error_code"] is None
+        return
     failed = submit(env)
     data, run = durable(env)[0], run_row(env)
     assert data["error_code"] == run["error_code"] == failed["error_code"] == "DirtyWorkspace"

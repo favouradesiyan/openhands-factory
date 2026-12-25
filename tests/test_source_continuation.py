@@ -87,10 +87,10 @@ def test_restored_values_do_not_readmit_an_expired_owner(delivery, monkeypatch, 
     if when == "before-marker":
         marked = Delivery._marked_git
 
-        def opening(self, data, lease, operation, author_finished=False):
+        def opening(self, data, lease, operation, **kwargs):
             if operation == "source-check" and not snapshots:
                 handoff(self)  # The comparison has already passed.
-            return marked(self, data, lease, operation, author_finished)
+            return marked(self, data, lease, operation, **kwargs)
         monkeypatch.setattr(Delivery, "_marked_git", opening)
     else:
         at_check(monkeypatch, 0, lambda self, data: handoff(self))

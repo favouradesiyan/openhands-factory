@@ -100,7 +100,10 @@ Any other saved dispatch stays and still refuses.
 An unpublished ordinary delivery enrolled in initial repairs also saves a pending `source-check`
 before checking the branch, HEAD and clean tree for each incomplete stage. Dispatch waits for
 the clearing save. The caller must match durable state apart from the timestamp and boolean
-auth recovery after `SCMAuthRequired`. A conflict or uncertain opening stops before Git.
+auth recovery after `SCMAuthRequired`. A conflict or uncertain opening stops before Git. Opening,
+clearing and failure recording use the whole-record comparison and failed-clear rule described below for
+the publication gate. Both inspections stamp their marker, and a timeout that replaces it keeps the stamp:
+reconciling an inspection never settles a finished author's dispatch.
 This excludes Autofix and any publication history, including retained rows without a URL.
 Finished-commit resume, repair admission and retry inspection still lack this protection. A local
 drain cannot confirm remote writes.

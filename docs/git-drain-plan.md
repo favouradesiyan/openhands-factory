@@ -174,15 +174,33 @@ the save succeeds. A crash just after Git exits can therefore still require a dr
 The caller must match the durable delivery, including review inputs, contributors and repair
 history. Only the timestamp and promotion of `auth_recovery` to boolean true after a saved
 `SCMAuthRequired` may differ. A read failure, conflict or unconfirmed opening raises
-`StateReconciliationError` before checkout Git or another outcome write. The owned transaction
-still checks the lease even if a successor restored the same values. A source check can never
-supply historical stage-baseline proof.
+`StateReconciliationError` before checkout Git or another outcome write. The opening save compares
+the whole saved delivery again inside its owned transaction, so a change made after that read is
+also kept. The transaction still checks the lease even if a successor restored the same values. A
+source check can never supply historical stage-baseline proof.
 
-If clearing fails after a refusal, the recorder keeps the refusal code and message, the clearing
-failure class and the original marker. If recording also fails, the exception reports uncertainty.
-A rollback can leave only the opening marker. A committed clear followed by a rolled-back recorder
-can leave neither marker nor refusal. A failed run update can leave the run looking active.
+Clearing follows the [publication gate](#publication-gate) rules below, using the same code. If a new owned
+read confirms that the marker is still saved, the recorder keeps the refusal code and message, the clearing
+failure class and the original marker. If the clear may have committed, or the record is missing,
+unreadable or newer, `StateReconciliationError` reports the original code and nothing else is written.
+The coordinator no longer writes back a marker that a committed clear removed, so neither a marker nor
+the refusal may be saved. If recording fails after a confirmed rollback, only the opening marker can
+remain, and a failed run update can leave the run looking active.
 Inspect a fresh read and follow the [drain procedure](troubleshooting.md#local-git-timeouts).
+
+### What an inspection may settle
+
+`source-check` and `delivery-gate` markers also carry `inspection: true`. A signal keeps the marker. A
+timeout passes the flag on only when it replaces that exact run ID; an unrelated timeout does not take it.
+Reconciling a stamped item, or an older item with either operation name, archives the marker but never
+settles a finished author's saved dispatch: reading the checkout does not prove that the author's work
+was committed. Such a delivery stays blocked after the drain. Post-author Git, exact stage-baseline
+proof and older unstamped timeouts keep their rules. The manifest format is unchanged.
+
+A timeout or signal recorded outside the normal failure path, for example during restart preflight or
+review recovery, is now saved only over the record just read, or over the earlier confirmed record if the
+error carries one. If that read or save cannot be confirmed, the command ends with
+`StateReconciliationError` naming the Git failure. This does not add a marker before that Git runs.
 
 ## Publication gate
 
@@ -237,7 +255,7 @@ including for watchdog handoff; a saved `passed` flag alone is insufficient.
   bundling can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
 - **A failed or unconfirmed first marker save after Git dies gives no guarantee.** It applies to signals and timeouts.
   If SQLite rolled the save back, or the ownership read before it failed, saved state is unchanged and
-  has no marker. The next owner can then push, start an agent, move the checkout or accept an older
+  has no new marker. Unless an earlier one is still saved, the next owner can then push, start an agent, move the checkout or accept an older
   attestation. If the save committed and only its acknowledgement was lost, the marker gates. Receipts,
   budgets and attempts are unchanged in every case. The operator must
   [stop and drain](troubleshooting.md#database-error-after-git-was-killed) even if no marker survives.

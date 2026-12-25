@@ -479,13 +479,12 @@ def break_marker_save(monkeypatch, case, fault):
 def lose_marker_save(monkeypatch, case, fault):
     """Run until the save breaks; return the delivery saved before and after it."""
     seen = break_marker_save(monkeypatch, case, fault)
-    recorded = case.recorder == "_record_failure"
-    with pytest.raises(StateReconciliationError if recorded else sqlite3.Error) as raised:
+    with pytest.raises(StateReconciliationError, match="exit -9") as raised:
         case.run()
     assert seen["recorder"] == case.recorder
-    assert ("exit -9" in str(raised.value)) == recorded
+    assert "fixture" not in str(raised.value)
     shown = "".join(traceback.format_exception(raised.value))
-    assert "exit -9" in shown and "PRIVATE" not in shown
+    assert "PRIVATE" not in shown
     (tables, before), (tables_after, after) = seen["before"], durable(case.env[0])
     assert tables_after == tables
     assert without_failure_fields(after[case.job]) == without_failure_fields(before[case.job])

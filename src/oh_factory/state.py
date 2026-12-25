@@ -40,6 +40,9 @@ def _feedback_parent(job_id):
     return match[1] if match else None
 
 
+INSPECTIONS = ("source-check", "delivery-gate")  # Marked Git that only reads the checkout.
+
+
 def same_delivery(saved, expected):
     """Compare persisted JSON types too: Python equality accepts 1 in place of True. Only the save time may differ."""
     saved, expected = (json.dumps({k: v for k, v in record.items() if k != "updated_at"}, sort_keys=True)
@@ -1071,7 +1074,10 @@ class StateStore:
                                 expected_status="blocked")):
                         policy.pop("dispatch")
                     receipt["git_timeout"] = data.pop("git_timeout")
-                    if dispatch and dispatch["stage"] == "implementer" and not policy.get("commit_intent"):
+                    # An inspection, or the timeout that replaced it, is no proof that the author's work was settled.
+                    inspection_only = marker.get("inspection") is True or marker["operation"] in INSPECTIONS
+                    if (dispatch and dispatch["stage"] == "implementer" and not policy.get("commit_intent")
+                            and not inspection_only):
                         row = next(r for r in self.stages(job_id) if r.stage == "implementer")
                         if row.status == "completed" and row.attempts > dispatch["after_attempt"]:
                             # The author finished; only the factory's own Git work was interrupted.

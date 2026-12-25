@@ -188,9 +188,9 @@ def test_no_marker_spans_a_provider_write(handoff):  # noqa: F811
 # --- Saves of the marker itself. ---
 
 class Fault:
-    """Break one gate's opening or clearing save and record what follows it."""
+    """Break one window's opening or clearing save and record what follows it."""
 
-    def __init__(self, env, monkeypatch, number, when, act):
+    def __init__(self, env, monkeypatch, number, when, act, operation="delivery-gate"):
         self.env, self.run = env, subprocess.run
         self.opened, self.fired, self.later, self.git = 0, False, [], []
         store = env[1]
@@ -200,7 +200,7 @@ class Fault:
             if self.fired:
                 self.later.append(job)
                 return save(job, data, **kwargs)
-            marked = (data.get("git_timeout") or {}).get("operation") == "delivery-gate"
+            marked = (data.get("git_timeout") or {}).get("operation") == operation
             self.opened += marked
             if self.opened == number and marked == (when == "opening"):
                 self.before, self.fired = evidence(env), True

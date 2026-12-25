@@ -21,7 +21,7 @@ from .errors import AUTH_ERRORS, ConfigError, StageBlocked, StateReconciliationE
 from .lease import Lease
 from .feedback import Finding
 from . import review_progress
-from .state import same_delivery
+from .state import INSPECTIONS, same_delivery
 from .scm import GitTimeout, git, require_draft_number, validate_draft, validate_recorded_draft
 
 
@@ -1040,6 +1040,9 @@ class Delivery:
         previous = data.get("git_timeout")
         if previous and previous["run_id"] == getattr(exc, "retains", None):
             return False  # Its own pending marker already gates, and baseline recovery needs it unchanged.
+        if (previous and previous["run_id"] == getattr(exc, "replaces", None)
+                and previous.get("pending") is True and previous.get("inspection") is True):
+            marker["inspection"] = True
         if previous and previous["run_id"] != getattr(exc, "replaces", None):
             # A new run ID voids any attestation made before this timeout.
             marker["superseded"] = previous.pop("superseded", []) + [previous]
@@ -1054,10 +1057,22 @@ class Delivery:
         except (GitTimeout, StageBlocked) as exc:
             if not self._git_killed(exc):
                 raise
-            lease.check()
-            data = self.store.delivery(job_id)
-            if data and self._mark_git_timeout(job_id, data, exc):
-                self.store.save_delivery(job_id, data, owner=lease.owner)
+            try:
+                lease.check()
+                data = self.store.delivery(job_id)
+                expected = getattr(exc, "expected", None)
+                if expected is not None and not same_delivery(data or {}, expected):
+                    raise ValueError("saved delivery differs from the confirmed record")
+                admitted = copy.deepcopy(data)  # Marking also edits the marker it supersedes.
+                if data and self._mark_git_timeout(job_id, data, exc):
+                    self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+            except Exception as failure:
+                if getattr(failure, "code", None) == "LeaseLost":
+                    raise
+                raise StateReconciliationError(
+                    f"cannot confirm the drain marker after {exc.code}: {exc}. "
+                    f"Persistence failed ({type(failure).__name__}). "
+                    "Stop Git's helpers and inspect the durable record before retrying.") from failure
             raise
 
     @contextmanager
@@ -1097,6 +1112,9 @@ class Delivery:
         if data.get("git_timeout"):
             raise StageBlocked("interrupted Git needs an explicit drain", "WorkspaceDrainRequired")
         marker = {"run_id": uuid.uuid4().hex, "operation": operation, "at": time.time(), "pending": True}
+        inspection = operation in INSPECTIONS
+        if inspection:
+            marker["inspection"] = True
         data["git_timeout"] = marker
         policy = (data.get("initial_repair") if not data.get("draft_url") else None) or {}
 
@@ -1109,12 +1127,9 @@ class Delivery:
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner, expected=admitted)
         except BaseException as exc:
-            if operation == "delivery-gate" and isinstance(exc, Exception):
+            if inspection and isinstance(exc, Exception):
                 if isinstance(exc, StateReconciliationError) or getattr(exc, "code", None) == "LeaseLost":
                     raise
-                raise StateReconciliationError("cannot confirm delivery-gate marker") from exc
-            if (operation == "source-check" and isinstance(exc, Exception)
-                    and not isinstance(exc, StageBlocked)):
                 raise StateReconciliationError(f"cannot confirm {operation} marker") from exc
             if (operation == "stage-baseline" and policy.get("version") == 2
                     and not data.get("repair") and isinstance(exc, Exception)):
@@ -1139,15 +1154,8 @@ class Delivery:
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
                 if dispatch:
                     policy["dispatch"] = dispatch
-                if operation in ("delivery-gate", "post-author") and isinstance(failure, Exception):
+                if (inspection or operation == "post-author") and isinstance(failure, Exception):
                     self._failed_gate_clear(data, lease, failure, refusal)
-                if (operation == "source-check" and isinstance(failure, Exception)
-                        and not isinstance(failure, StageBlocked)):
-                    detail = f"clearing its drain marker failed ({type(failure).__name__})"
-                    if refusal is not None:
-                        raise StageBlocked(f"{refusal}. {detail}",
-                                           getattr(refusal, "code", type(refusal).__name__)) from failure
-                    raise StageBlocked(f"Source check finished but {detail}", type(failure).__name__) from failure
                 if (marked is not None and isinstance(failure, Exception)
                         and not isinstance(failure, (StageBlocked, StateReconciliationError))):
                     self._bind_uncertain_marker(lease.job_id, operation, failure, marked, cleared)
@@ -1186,7 +1194,8 @@ class Delivery:
         if (getattr(failure, "code", None) == "LeaseLost"
                 or refusal is None and isinstance(failure, StateReconciliationError)):
             raise failure
-        label = "Post-author Git" if data["git_timeout"]["operation"] == "post-author" else "Delivery gate"
+        label = {"post-author": "Post-author Git", "source-check": "Source check",
+                 "delivery-gate": "Delivery gate"}[data["git_timeout"]["operation"]]
         cause = refusal or failure
         code = getattr(cause, "code", type(cause).__name__)
         shown = str(cause) if isinstance(cause, StageBlocked) else code
@@ -1442,8 +1451,8 @@ class Delivery:
         return admitted
 
     def _source_check(self, data, lease):
-        self._check_saved(data, lease, "source check")
-        with self._marked_git(data, lease, "source-check"):
+        admitted = self._check_saved(data, lease, "source check")
+        with self._marked_git(data, lease, "source-check", admitted=admitted):
             self._initial_workspace(data)
 
     def _draft_redactor(self):
