@@ -58,6 +58,13 @@ jobs:
         if: ${{ hashFiles('pyproject.toml') == '' }}
         run: |
           echo "Python tests start when issue #2 adds the package and its test extra."
+      - name: Fetch retained upgrade fixture
+        if: ${{ hashFiles('pyproject.toml') != '' }}
+        env:
+          RETAINED_AUTOFIX_SHA: 2833f33870ed51fed0c0a8f540ba03c3429e4828
+        run: |
+          git fetch --no-tags --depth=1 https://github.com/favouradesiyan/openhands-factory.git "$RETAINED_AUTOFIX_SHA"
+          git cat-file -e 2833f338:src/oh_factory/autofix.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: ${{ hashFiles('pyproject.toml') != '' }}
         with:
