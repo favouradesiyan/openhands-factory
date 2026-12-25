@@ -284,5 +284,5 @@ def test_publication_rechecks_rejected_content_and_captured_identity(initial, mo
     monkeypatch.setattr(Delivery, '_gate', gate)
     result = submit(delivery)
     assert seen
-    assert result['error_code'] == ('ReviewFormat' if tamper == 'disposition' else 'HeadMismatch')
+    assert result['error_code'] == ('PublicationBlocked' if tamper == 'disposition' else 'HeadMismatch')
     assert scm.pushes == scm.creates == 0

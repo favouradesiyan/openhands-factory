@@ -78,7 +78,7 @@ class Delivery:
                         and result.get("command") == command and type(result.get("exit_code")) is int
                         and result["exit_code"] == 0 for command, result in zip(commands, results)))
 
-    def _completed_review(self, row, sha):
+    def _completed_review(self, row, sha, stage="diff_reviewer"):
         """Bind the current review to the attempt and contributors that actually finished."""
         try:
             attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(row.job_id, row.stage)
@@ -87,7 +87,7 @@ class Delivery:
                 "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
                 (row.job_id, row.stage, row.attempts))]
             models = self.store.contributing_models(row.job_id, row.stage)
-            return (row.stage == "diff_reviewer" and row.status == "completed"
+            return (row.stage == stage and row.status == "completed"
                     and row.evidence_id == f"{row.job_id}:{row.stage}:{row.attempts}" == finished["evidence_id"]
                     and row.model == attempt["model"] == finished["model"]
                     and row.input_sha == sha == attempt["input_sha"]
@@ -1651,6 +1651,8 @@ class Delivery:
                    "Reject concrete acceptance failures; label optional suggestions separately.\n"
                    "End with exactly VERDICT: APPROVE or VERDICT: REJECT.\n\n"
                    + task + "\n\nSpec:\n" + (spec.output or ""), self.store.contributing_models(job_id, "planner"))
+        if not self._completed_review(plan, spec_sha, "plan_reviewer"):
+            raise StageBlocked("completed plan review proof is missing or changed", "PublicationBlocked")
         self._record_initial_review(job_id, issue.number, data, lease, plan)
         if not approved(plan.output or ""):
             self._initial_failure(job_id, issue.number, data, lease, "plan_reviewer", plan)
@@ -1753,6 +1755,8 @@ class Delivery:
                      + task + "\n\nSpec:\n" + (spec.output or "") + f"\n\nCommit: {sha}\nDiff:\n{diff}"
                      + "\n\nChecks:\n" + json.dumps(self._check_evidence(checks)),
                      self.store.contributing_models(job_id, "implementer"))
+        if not self._completed_review(review, sha):
+            raise StageBlocked("completed diff review proof is missing or changed", "PublicationBlocked")
         self._record_initial_review(job_id, issue.number, data, lease, review)
         if not approved(review.output or ""):
             self._initial_failure(job_id, issue.number, data, lease, "diff_reviewer", review)
@@ -1983,12 +1987,13 @@ class Delivery:
     def _check_recorded_verifier(self, job_id, data):
         """Validate outstanding receipts before a watchdog write or cached verifier reuse."""
         receipts = data.get("feedback_receipts", {})
-        keys = {key for key, receipt in receipts.items() if receipt.get("status") in ("verifying", "exhausted")}
-        if data.get("feedback_pending"):
-            keys.add(data["feedback_pending"])
         repair = data.get("repair")
         if repair:
-            keys.add(repair["receipt"])
+            keys = {repair["receipt"]}
+        else:
+            keys = {key for key, receipt in receipts.items() if receipt.get("status") in ("verifying", "exhausted")}
+            if data.get("feedback_pending"):
+                keys.add(data["feedback_pending"])
         for key in keys:
             receipt = receipts.get(key, {})
             child = f"{job_id}:feedback:{key}"

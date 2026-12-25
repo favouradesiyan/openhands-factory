@@ -1093,3 +1093,52 @@ def test_resumed_repair_refuses_changed_confirmed_finding(handoff, monkeypatch):
         expected["repairs"][-1].update(status="blocked", error_code="FeedbackConflict",
                                       error="completed feedback verifier evidence is missing or changed; restore it before retrying")
         assert now == expected
+
+
+@pytest.mark.parametrize("stage", ["plan_reviewer", "diff_reviewer"])
+@pytest.mark.parametrize("change", ["legacy-rejection", "altered-verdict"])
+def test_enrolled_verdict_proof_precedes_repair_admission(handoff, monkeypatch, change, stage):
+    env = enrol(handoff)
+    if change == "legacy-rejection":
+        env[3].replies[stage] = "VERDICT: REJECT"
+    record = Delivery._record_initial_review
+    with monkeypatch.context() as patch:
+        def interrupted(self, job, number, data, lease, review):
+            if review.stage == stage:
+                raise KeyboardInterrupt
+            return record(self, job, number, data, lease, review)
+        patch.setattr(Delivery, "_record_initial_review", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            submit(env)
+    with env[1].db:
+        if change == "legacy-rejection":
+            env[1].db.execute("UPDATE attempts SET detail=json_remove(detail,'$.output_sha256') WHERE job_id=? AND stage=? AND outcome='completed'", (JOB, stage))
+        else:
+            env[1].db.execute("UPDATE stages SET output='VERDICT: REJECT' WHERE job_id=? AND stage=?", (JOB, stage))
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    result = submit(restart(env))
+    assert result["error_code"] == "PublicationBlocked", result
+    assert env[3].calls == calls and writes(env) == written
+    assert evidence(env)[0] == before[0]
+    assert history(evidence(env)[1]) == history(before[1])
+
+
+def test_unselected_finding_survives_replacement_push_gate_retry(handoff, monkeypatch):
+    env = handoff
+    arrive(env, "feedback-entry")
+    from dataclasses import asdict
+    extra = finding(env, id="unselected")
+    saved = env[1].delivery(JOB)
+    saved.setdefault("feedback_receipts", {})[extra.key] = {"finding": asdict(extra), "status": "verifying"}
+    env[1].save_delivery(JOB, saved)
+    crash(env, monkeypatch, 7)
+    saved = env[1].delivery(JOB)
+    assert saved["repair"]["from_sha"] != saved["reviewed_sha"]
+    assert saved["publication_intent"] and saved["feedback_receipts"][extra.key]["status"] == "verifying"
+    drain(env)
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls
+    assert result["feedback_receipts"][extra.key]["status"] == "obsolete"
+    assert len(result["repairs"]) == 1 and writes(env)[:3] == (2, 1, 1)

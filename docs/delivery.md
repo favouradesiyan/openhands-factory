@@ -569,13 +569,15 @@ updated again. Feedback retains the check commands recorded at publication; a ne
 current configured commands. Settled delivery evidence must include a successful result for every recorded
 command; missing or contradictory results stop before agents or publication/watchdog writes. Review
 identity and contributors must match the completed attempt and event. The returned review text must also
-match the output digest saved at completion. Feedback verifier completion and
+match the output digest saved at completion. Both initial review decisions are checked before recording
+progress or spending a repair round. Feedback verifier completion and
 its parent receipt commit together, so interruption preserves a reusable checkpoint. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
 committed receipt before recording an error. An admitted repair revalidates its confirmed finding, child
-task and completed approving verifier before any agent can resume. If a published Autofix replay fails, retrying requires the same completed
+task and completed approving verifier before any agent can resume. Unselected findings on the old head
+stay queued until successful publication marks them obsolete. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
 Watchdog handoff and authentication recovery still require evidence for
