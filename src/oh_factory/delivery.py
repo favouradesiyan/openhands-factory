@@ -1123,12 +1123,7 @@ class Delivery:
                 raise StateReconciliationError("cannot confirm baseline marker") from exc
             if (admitted is not None and isinstance(exc, Exception)
                     and not isinstance(exc, (StageBlocked, StateReconciliationError))):
-                # The save may have committed: failure recording may replace only what either outcome left.
-                durable = {}
-                self._reload(lease.job_id, durable, f"cannot confirm {operation} marker", exc)
-                if not (same_delivery(durable, admitted) or same_delivery(durable, data)):
-                    raise StateReconciliationError(
-                        f"saved delivery changed while the {operation} marker was saved; the newer record was kept") from exc
+                self._bind_uncertain_marker(lease.job_id, operation, exc, admitted, data)
             settle()  # No Git ran.
             raise
 
@@ -1140,6 +1135,7 @@ class Delivery:
                 lease.check()
                 self.store.save_delivery(lease.job_id, data, owner=lease.owner, expected=marked)
             except BaseException as failure:
+                cleared = dict(data)
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
                 if dispatch:
                     policy["dispatch"] = dispatch
@@ -1152,8 +1148,9 @@ class Delivery:
                         raise StageBlocked(f"{refusal}. {detail}",
                                            getattr(refusal, "code", type(refusal).__name__)) from failure
                     raise StageBlocked(f"Source check finished but {detail}", type(failure).__name__) from failure
-                if marked is not None:
-                    failure.expected = marked
+                if (marked is not None and isinstance(failure, Exception)
+                        and not isinstance(failure, (StageBlocked, StateReconciliationError))):
+                    self._bind_uncertain_marker(lease.job_id, operation, failure, marked, cleared)
                 raise
 
         try:
@@ -1175,6 +1172,14 @@ class Delivery:
                 exc.expected = copy.deepcopy(data)
             raise
         clear()
+
+    def _bind_uncertain_marker(self, job_id, operation, failure, before, after):
+        """The marker save may have committed: recording ``failure`` may replace only what either outcome left."""
+        durable = {}
+        self._reload(job_id, durable, f"cannot confirm {operation} marker", failure)
+        if not (same_delivery(durable, before) or same_delivery(durable, after)):
+            raise StateReconciliationError(
+                f"saved delivery changed while the {operation} marker was saved; the newer record was kept") from failure
 
     def _failed_gate_clear(self, data, lease, failure, refusal):
         """Report a failed clear only after a fresh read shows whether the marker is still saved."""
@@ -2088,6 +2093,15 @@ class Delivery:
     def _awaits_feedback(receipts, key):
         return key not in receipts or receipts[key]["status"] == "verifying"
 
+    def _save_feedback_receipt(self, job_id, data, lease, admitted):
+        try:
+            self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+        except (StageBlocked, StateReconciliationError):
+            raise
+        except Exception as failure:
+            # Its outcome is unknown; failure recording must not replace the durable receipt.
+            raise StateReconciliationError("cannot confirm feedback receipt save; reload saved delivery before retrying") from failure
+
     def _feedback(self, job_id, issue, data, lease):
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
         workspace, sha = Path(data["workspace"]), data["reviewed_sha"]
@@ -2112,12 +2126,12 @@ class Delivery:
                     data.update(status="feedback", error=None)
             elif data.get("error_code") != "WatchdogStatusFailed":
                 data.update(status="published", error=None, error_code=None)
-            self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+            self._save_feedback_receipt(job_id, data, lease, admitted)
             return False
         data.pop("feedback_preview", None)
         receipts = data.setdefault("feedback_receipts", {})
         # The next gate compares saved state.
-        self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+        self._save_feedback_receipt(job_id, data, lease, admitted)
         self._watchdog_statuses(job_id, issue, data, lease)
         admitted = copy.deepcopy(data)
         key = data.get("feedback_pending")
@@ -2146,13 +2160,13 @@ class Delivery:
             key = next((k for k in candidates if self._awaits_feedback(receipts, k)), None)
             if key is None:
                 data.update(status="published", error=None, error_code=None)
-                self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+                self._save_feedback_receipt(job_id, data, lease, admitted)
                 self._watchdog_statuses(job_id, issue, data, lease)
                 return False
             receipts.setdefault(key, {"finding": asdict(candidates[key]), "status": "verifying"})
             data.update(feedback_pending=key, status="feedback")
             data.setdefault("repair_limit", policy.max_repairs)
-            self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+            self._save_feedback_receipt(job_id, data, lease, admitted)
         self.store.check_recorded_verifier(job_id, data)
         finding = Finding(**receipts[key]["finding"])
         verification_job = f"{job_id}:feedback:{key}"
@@ -2250,7 +2264,7 @@ class Delivery:
         receipts[key]["status"] = "ignored" if present else "obsolete"
         data.pop("feedback_pending")
         data.update(status="published", error=None, error_code=None)
-        self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+        self._save_feedback_receipt(job_id, data, lease, admitted)
         self._watchdog_statuses(job_id, issue, data, lease)
         return False
 

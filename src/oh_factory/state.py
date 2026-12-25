@@ -832,9 +832,9 @@ class StateStore:
                 self._log_attempt(job_id, stage, "reassigned",
                                   f"{row['profile']}/{row['model']} -> {profile}/{model}")
 
-    def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None) -> int:
+    def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None, dispatch=None) -> int:
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             if not isinstance(lease, ManualLease) and self.manual(job_id):
                 raise StageBlocked("manual dispatch requires run_job admission", "LeaseLost")
             self.db.execute(

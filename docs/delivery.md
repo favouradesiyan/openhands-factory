@@ -584,7 +584,7 @@ nonnegative integer, before it resets a stage. Changed proof returns `FeedbackCo
 proof is restored, `submit` reuses the verifier result. An enrolled planner
 or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
 resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
-committed. Completion and the later commit each require their recorded dispatch to remain current. If it changes
+committed. Attempt admission, completion and the later commit each require their recorded dispatch to remain current. If it changes
 after completion, the completed evidence is retained and the commit stops. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
@@ -600,6 +600,8 @@ them, so a repair limit lowered during the replay is kept. A provider refusal wh
 watchdog or publishing is recorded under the same condition. If the saved delivery changed meanwhile, `submit` stops with
 `StateReconciliationError` and keeps the newer record. A finding that disappears before verification closes its
 receipt and its unfinished verifier in one transaction; if that save is refused, neither changes.
+An unconfirmed feedback receipt save stops with `StateReconciliationError` without recording a replacement
+failure over it. Reload the saved delivery before retrying; the save may already have committed.
 Watchdog handoff and authentication recovery still require evidence for
 the current commands. If an enrolled settled draft lost only its URL, `submit` restores it from the
 recorded draft even if the configured commands changed; feedback still keeps the published ones.

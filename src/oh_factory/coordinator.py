@@ -364,7 +364,7 @@ class Coordinator:
                     if isinstance(lease, manual.ManualLease):
                         manual.workspace(self.config, self.store, project_name, lease)
                     dispatching = True
-                    attempt = self.store.start_attempt(job_id, stage, profile=name, lease=lease)
+                    attempt = self.store.start_attempt(job_id, stage, profile=name, lease=lease, dispatch=_dispatch)
                     no_retained_work = False
                     with agent_environment(env):
                         executor = (executor_factory or self.executor_factory)(name, profile, env)

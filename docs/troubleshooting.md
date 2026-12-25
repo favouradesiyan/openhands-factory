@@ -418,6 +418,8 @@ drain the item first, then fix the refusal.
   coordinator's own retry proof may differ there. Inspect the newer record and its dispatch.
 - `cannot reconcile obsolete feedback receipt`: the receipt and its verifier close together, so either both
   were settled or neither was. Restore database access, then run `submit`.
+- `cannot confirm feedback receipt save`: the save may have committed; no replacement failure record was written.
+  Restore database access and read the saved delivery, then run `submit`. Preserve its repair limit and completed verifier.
 - `saved delivery changed before repair admission`: no round was spent and no stage was reset. Inspect the newer
   record, then run `submit`; it reuses the verifier result.
 - `Cannot confirm failure recording for CODE`: the refusal was not saved, because the record changed or
