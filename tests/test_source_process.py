@@ -91,6 +91,11 @@ def live_filter(env, state):
 
     status = []
 
+    def stopped():
+        # Observe without reaping: macOS Python has no os.waitid, and running() counts zombies there.
+        return subprocess.check_output(["ps", "-o", "stat=", "-p", str(child)],
+                                       text=True, timeout=2).strip().startswith("Z")
+
     def reaped():
         if not status:
             pid, result = os.waitpid(child, os.WNOHANG)
@@ -108,8 +113,8 @@ def live_filter(env, state):
 
     isolated = completed = False
     try:
-        wait_for(lambda: reaped() or (state / "isolated").exists())
-        assert not status and os.getpgid(child) == child
+        wait_for(lambda: stopped() or (state / "isolated").exists())
+        assert not stopped() and os.getpgid(child) == child
         isolated = True
         (state / "go").touch()
         wait_for(lambda: len(list(live_pids())) == 2 and (state / "command").exists())
@@ -124,19 +129,17 @@ def live_filter(env, state):
         assert cwd == before[0]["workspace"]
         assert command == ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
                            "status", "--porcelain", "--untracked-files=all"]
-        yield child, git_pid, filter_pid, before, reaped, status
+        yield child, git_pid, filter_pid, before, stopped, status
         completed = True
     finally:
         try:
-            # Only signal the group while its unreaped leader still pins the ID.
-            if not status:
-                try:
-                    if isolated and not completed:
-                        os.killpg(child, signal.SIGKILL)
-                    else:
-                        os.kill(child, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass  # macOS refuses to signal a group that holds only zombies.
+            # Only cleanup reaps the leader, so it still pins the group ID here even after it exits.
+            if isolated and not completed:
+                os.killpg(child, signal.SIGKILL)
+            else:
+                os.kill(child, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # macOS refuses to signal a group that holds only zombies.
         finally:
             (state / "release").touch()
             wait_for(lambda: reaped() and not list(live_pids()) and
@@ -164,19 +167,19 @@ def test_source_filter_survives(delivery, monkeypatch, tmp_path, platform, n, vi
     env = enrol(delivery, platform)
     enable(env)
     prepare(env, monkeypatch, n)
-    with live_filter(env, tmp_path) as (child, git_pid, pid, before, reaped, status):
+    with live_filter(env, tmp_path) as (child, git_pid, pid, before, stopped, status):
         snapshot = tables(env)
         assert [row["stage"] for row in before[1] if row["status"] == "completed"] == ROLES[:n]
         assert [row["stage"] for row in before[2]] == ROLES[:n]
         assert running(pid) and running(git_pid) and os.getpgid(git_pid) == child
         os.kill(child if victim == "coordinator" else git_pid, signal.SIGKILL)
-        wait_for(reaped)
+        wait_for(stopped)
         if victim == "coordinator":
-            assert status == [-signal.SIGKILL] and running(git_pid)
+            assert running(git_pid)
             with sqlite3.connect(env[0].state_db) as db:
                 db.execute("UPDATE leases SET expires=0 WHERE job_id=?", (JOB,))
         else:
-            assert status == [0] and not running(git_pid)
+            assert not running(git_pid)
             assert (tmp_path / "writes").read_text() == "GitFailed\n"
         assert tables(env) == snapshot
         env = restart(env)
@@ -195,6 +198,7 @@ def test_source_filter_survives(delivery, monkeypatch, tmp_path, platform, n, vi
             assert running(pid) and env[3].calls == ROLES[:n]
             assert env[2].pushes == env[2].creates == env[2].updates == 0
             assert durable(env)[0]["git_timeout"] == before[0]["git_timeout"]
+    assert status == [-signal.SIGKILL if victim == "coordinator" else 0]
     assert not running(pid) and not running(git_pid)
     late = (workspace / "late.txt").rename(tmp_path / "preserved-late.txt")
     assert late.read_text() == "late write"
@@ -217,14 +221,15 @@ def test_assertion_reaps_coordinator_and_drains_filter(delivery, monkeypatch, tm
     env = enrol(delivery)
     prepare(env, monkeypatch, 1)
     with pytest.raises(AssertionError, match="deliberate interruption"):
-        with live_filter(env, tmp_path) as (child, git_pid, pid, before, reaped, status):
+        with live_filter(env, tmp_path) as (child, git_pid, pid, before, stopped, status):
             raise AssertionError("deliberate interruption")
     assert status == [-signal.SIGKILL] and not running(git_pid) and not running(pid)
     with pytest.raises(ChildProcessError):
         os.waitpid(child, os.WNOHANG)
 
 
-def test_late_failure_kills_filter_that_ignores_release(delivery, monkeypatch, tmp_path):
+@pytest.mark.parametrize("exited", [False, True], ids=["before-exit", "after-exit"])
+def test_late_failure_kills_filter_that_ignores_release(delivery, monkeypatch, tmp_path, exited):
     env = enrol(delivery)
     prepare(env, monkeypatch, 1)
     # The real filter publishes both PIDs, then waits only for a rescue the fixture never sends.
@@ -234,8 +239,12 @@ def test_late_failure_kills_filter_that_ignores_release(delivery, monkeypatch, t
     owned = []
     try:
         with pytest.raises(AssertionError, match="late forced failure"):
-            with live_filter(env, tmp_path) as (child, git_pid, pid, before, reaped, status):
+            with live_filter(env, tmp_path) as (child, git_pid, pid, before, stopped, status):
                 owned += [child, git_pid, pid]
+                if exited:
+                    os.kill(child, signal.SIGKILL)
+                    wait_for(stopped)
+                    assert running(git_pid) and running(pid)
                 raise AssertionError("late forced failure")
         assert status == [-signal.SIGKILL] and not running(git_pid) and not running(pid)
         assert not group_alive(child)
