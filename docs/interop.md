@@ -165,8 +165,11 @@ the upstream repository. JSON GET reads reuse the pinned `github_request` and
 `github_paginate` helpers with local redirect and pagination safeguards. Draft PR
 writes and issue creation reuse the same request helper; raw logs reuse it
 inside an isolated child process.
-The remaining transport, role skills, watchdog lifecycle and revision ownership
-work is tracked in #15. The durable graph and
+Transport reuse, role skills and the revision-ownership decision are implemented.
+The remaining #15 acceptance is a supervised live watchdog lifecycle: exact-head
+handoff, explicit draft review, human readiness, current base, passing CI and the
+watchdog outcome. Optional upstream proposals do not block that acceptance.
+The durable graph and
 parallel workers are described in [feature coordination](features.md).
 GitLab reuses its pinned upstream transport; see below.
 
@@ -216,8 +219,8 @@ operator reconciliation can bind the matching issue or record independent proof
 that the request was not sent.
 
 Raw job logs no longer use `gh`. A one-shot Python child under one 120-second parent
-deadline reuses `github_request` for authentication and headers. The other items in
-#15 remain open.
+deadline reuses `github_request` for authentication and headers. The live watchdog
+lifecycle described above remains the #15 acceptance gap.
 
 A 23 December 2026 survey of `OpenHands/extensions` at
 `249254e38baf8246f673b7191e6617a3be44ac94` found that its shared GitHub helper
