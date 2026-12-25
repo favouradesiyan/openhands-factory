@@ -460,14 +460,15 @@ Use these steps when `submit`, `tick`, `reconcile-review --manifest` or `retry -
 database error, `StateReconciliationError` or `LeaseLost`, and a signal or timeout may have stopped Git.
 If the cause is unclear, assume Git may have been killed.
 
-“Cannot confirm failure recording” includes the original error code and message, including a
-killed Git or failed marker clear, and the persistence failure class. Keep that diagnostic.
+“Cannot confirm failure recording” preserves the code and message for a task refusal,
+killed Git or failed marker clear. Unexpected errors and recorder failures are identified
+by exception class to keep private details out of the CLI and feature state. Keep that diagnostic.
 The saved delivery may contain only a pending marker, a refusal with a still-running run, or
 neither after a committed clear. A lost acknowledgement can also leave a completed write.
 Errors outside the delivery failure recorder can still show only a database failure.
 
-A feature with this worker error stays blocked on subsequent ticks. Inspect both the feature and
-child records. If the scheduler could not confirm the feature stop, pause scheduling externally
+A saved feature stop blocks subsequent ticks even if another dispatch or lease cleanup failed.
+Inspect both the feature and child records. If the scheduler could not confirm the feature stop, pause scheduling externally
 before any further tick. Preserve the records for maintainer reconciliation. Re-importing the
 same feature does not clear the block.
 

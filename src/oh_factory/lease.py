@@ -36,5 +36,6 @@ class Lease:
         try:
             self.store.release(self.job_id, self.owner)
         except Exception:
-            if not isinstance(exc, StateReconciliationError):
+            if not (isinstance(exc, StateReconciliationError) or
+                    isinstance(exc, StageBlocked) and exc.code == "LeaseLost"):
                 raise

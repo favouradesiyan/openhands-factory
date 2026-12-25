@@ -237,7 +237,7 @@ class Delivery:
             if data and data["status"] == "dry-run" and self.project.publication == "dry-run":
                 continue
             reservation = None
-            reconciliation_failed = False
+            preserve_failure = False
             try:
                 if (data and data["status"] == "published" and not data.get("error_code")
                         and not data.get("feedback_pending") and not self.project.watchdog_statuses):
@@ -268,9 +268,12 @@ class Delivery:
                 else:
                     result = self.submit(issue.number)
             except StateReconciliationError:
-                reconciliation_failed = True
+                preserve_failure = True
                 raise
             except StageBlocked as exc:
+                if exc.code == "LeaseLost":
+                    preserve_failure = True
+                    raise
                 if failure is None and exc.code in INTAKE_INFRASTRUCTURE_ERRORS | {"JobOwnershipConflict"}:
                     failure = issue.number, exc
                 continue
@@ -280,7 +283,7 @@ class Delivery:
                         if self.store.owns(*reservation):
                             self.store.release(*reservation)
                     except Exception:
-                        if not reconciliation_failed:
+                        if not preserve_failure:
                             raise
             if result is not None:
                 previous = {"job_id": job_id, **data} if data else {}
@@ -1080,9 +1083,12 @@ class Delivery:
 
     def _record_failure(self, job_id, data, lease, exc):
         # Failed reconciliation has no established state outcome to persist.
-        if isinstance(exc, StateReconciliationError):
+        if isinstance(exc, StateReconciliationError) or isinstance(exc, StageBlocked) and exc.code == "LeaseLost":
             raise exc
-        code = getattr(exc, "code", type(exc).__name__)
+        if isinstance(exc, (StageBlocked, GitTimeout)):
+            code, message = exc.code, str(exc)
+        else:
+            code, message = type(exc).__name__, "Unexpected delivery failure"
         try:
             # A former owner must not overwrite a new owner's state or evidence.
             lease.check()
@@ -1092,7 +1098,7 @@ class Delivery:
             if policy and (running or git_timeout or code == "WorkspaceDrainRequired"):
                 policy["drain_required"] = True
             data.update(status="waiting" if code in {"MRNotReady", "HierarchyIncomplete"} else "blocked",
-                        error=str(exc), error_code=code)
+                        error=message, error_code=code)
             data["interrupted_error"] = None if isinstance(exc, StageBlocked) else code
             if data.get("repair"):
                 data["repairs"][-1].update(status=data["status"], error_code=code,
@@ -1111,7 +1117,7 @@ class Delivery:
             raise  # Ownership or association changed.
         except Exception as failure:
             raise StateReconciliationError(
-                f"Cannot confirm failure recording for {code}: {exc}. "
+                f"Cannot confirm failure recording for {code}: {message}. "
                 f"Persistence failed ({type(failure).__name__}). "
                 "Restore state access and inspect the durable record before retrying."
             ) from failure

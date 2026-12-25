@@ -194,12 +194,13 @@ def test_ordinary_failures_stay_primary(delivery, monkeypatch, kind, fault):
     with pytest.raises(StageBlocked if fault == "lease-lost" else StateReconciliationError) as raised:
         submit(delivery)
     exc = raised.value
-    check_durable(delivery, seen, fault, code, seen["message"])
+    message = "Unexpected delivery failure" if kind == "agent" else seen["message"]
+    check_durable(delivery, seen, fault, code, message)
     if fault == "lease-lost":
         assert exc.code == "LeaseLost" and exc.__context__ is seen["original"]
         return
     assert isinstance(exc, StateReconciliationError) and type(seen["original"]) is kinds
-    assert code in str(exc) and seen["message"] in str(exc)
+    assert code in str(exc) and message in str(exc)
     assert isinstance(exc.__cause__, sqlite3.Error) and "recorder fault" in str(exc.__cause__)
 
 
@@ -310,3 +311,37 @@ def test_recorder_association_conflict_remains_authoritative(delivery, monkeypat
         submit(delivery)
     assert raised.value.code == "FindingConflict"
     assert tables(delivery) == before[0]
+
+
+@pytest.mark.parametrize("original", [sqlite3.OperationalError, ValueError])
+def test_original_persistence_text_stays_out_of_cli(delivery, monkeypatch, capsys, original):
+    cfg, store, scm, _, coordinator = delivery
+
+    def fail_phase(*args, **kwargs):
+        def fail_save(*args, **kwargs):
+            raise OSError("PRIVATE recorder")
+        monkeypatch.setattr(store, "save_delivery", fail_save)
+        raise original("PRIVATE original")
+
+    monkeypatch.setattr(store, "run_phase", fail_phase)
+    monkeypatch.setattr(cli, "load_config", lambda path: cfg)
+    monkeypatch.setattr(cli, "StateStore", lambda path: store)
+    monkeypatch.setattr(cli, "Coordinator", lambda cfg, state: coordinator)
+    coordinator.scms["demo"] = scm
+    assert cli.main(["submit", "-c", "unused", "--project", "demo", "--issue", "3"]) == 2
+    shown = capsys.readouterr().err
+    assert "PRIVATE" not in shown and original.__name__ in shown and "OSError" in shown
+    assert "inspect the durable record" in shown
+
+
+def test_recorder_lease_loss_survives_failed_release(delivery, monkeypatch):
+    def fail_release(*args):
+        raise sqlite3.OperationalError("PRIVATE cleanup")
+
+    ordinary(delivery, "review")
+    seen = break_recorder(monkeypatch, delivery, "lease-lost")
+    monkeypatch.setattr(delivery[1], "release", fail_release)
+    with pytest.raises(StageBlocked) as error:
+        submit(delivery)
+    assert error.value.code == "LeaseLost" and delivery[1].owns(JOB, "successor")
+    assert tables(delivery) == seen["before"]

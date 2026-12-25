@@ -100,9 +100,11 @@ This excludes Autofix and any publication history, including retained rows witho
 Feedback, publication, finished-commit resume, repair admission and retry inspection still lack
 this protection. A local drain cannot confirm remote writes.
 
-When failure recording is uncertain, `StateReconciliationError` carries the original diagnostic
-through lease cleanup and stops polling. A feature scheduler collects outstanding worker results
-and saves the feature as blocked. If that write also fails the stop is unconfirmed.
+When failure recording is uncertain, `StateReconciliationError` carries a sanitized diagnostic
+through lease cleanup and stops polling. Cleanup also preserves an explicit `LeaseLost`.
+Even if a later dispatch fails, the scheduler collects submitted workers before releasing their
+reservations. It saves completed sibling results with the feature block under its scheduler lease.
+If ownership changes or that write fails, the stop is unconfirmed.
 Operators must [inspect the saved state](troubleshooting.md#database-error-after-git-was-killed)
 before retrying.
 

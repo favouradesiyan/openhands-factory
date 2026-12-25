@@ -34,7 +34,6 @@ def wait_for(predicate, seconds=5):
 
 
 def child_run(env, state):
-    os.setpgid(0, 0)
     env = restart(env)
     original, popen = Delivery._initial_workspace, subprocess.Popen
 
@@ -81,6 +80,9 @@ def live_filter(env, state):
     child = os.fork()
     if child == 0:
         try:
+            os.setpgid(0, 0)
+            (state / "isolated").touch()
+            wait_for((state / "go").exists)
             child_run(env, state)
         except BaseException:
             os.write(2, traceback.format_exc().encode())
@@ -104,9 +106,13 @@ def live_filter(env, state):
             if value and running(int(value)):
                 yield int(value)
 
+    isolated = ready = False
     try:
-        wait_for(lambda: reaped() or (len(list(live_pids())) == 2 and (state / "command").exists()))
-        assert not status
+        wait_for(lambda: reaped() or (state / "isolated").exists())
+        assert not status and os.getpgid(child) == child
+        isolated = True
+        (state / "go").touch()
+        wait_for(lambda: len(list(live_pids())) == 2 and (state / "command").exists())
         git_pid, cwd, command = json.loads((state / "command").read_text())
         filter_pid = int((state / "pid").read_text())
         assert list(live_pids()) == [filter_pid, git_pid]
@@ -118,27 +124,23 @@ def live_filter(env, state):
         assert cwd == before[0]["workspace"]
         assert command == ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
                            "status", "--porcelain", "--untracked-files=all"]
+        ready = True
         yield child, git_pid, filter_pid, before, reaped, status
     finally:
         try:
-            if not reaped():
+            # Only signal the group while its unreaped leader still pins the ID.
+            if not status:
                 try:
-                    os.kill(child, signal.SIGKILL)
+                    if isolated and not ready:
+                        os.killpg(child, signal.SIGKILL)
+                    else:
+                        os.kill(child, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
         finally:
             (state / "release").touch()
-            try:
-                wait_for(lambda: reaped() and not list(live_pids()), 3)
-            except AssertionError:
-                for pid in live_pids():
-                    try:
-                        if os.getpgid(pid) == child:
-                            os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                wait_for(lambda: reaped() and not list(live_pids()), 2)
-                raise
+            wait_for(lambda: reaped() and not list(live_pids()) and
+                     (not isolated or not group_alive(child)))
 
 
 def prepare(env, monkeypatch, n):
@@ -220,3 +222,58 @@ def test_assertion_reaps_coordinator_and_drains_filter(delivery, monkeypatch, tm
     assert status == [-signal.SIGKILL] and not running(git_pid) and not running(pid)
     with pytest.raises(ChildProcessError):
         os.waitpid(child, os.WNOHANG)
+
+
+def test_interruption_before_pid_publication(delivery, monkeypatch, tmp_path):
+    env = enrol(delivery)
+    prepare(env, monkeypatch, 1)
+    # Hold the real filter before either PID file exists, even through normal release.
+    monkeypatch.setitem(globals(), "FILTER", """
+import sys, time
+from pathlib import Path
+state = Path(sys.argv[1])
+sys.stdin.buffer.read()
+(state / "started").touch()
+deadline = time.monotonic() + 15
+while not (state / "rescue").exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+""")
+    exists = Path.exists
+    group = []
+
+    def interrupt(path):
+        if path == tmp_path / "pid" and not group and exists(tmp_path / "started") and exists(tmp_path / "command"):
+            git_pid = json.loads((tmp_path / "command").read_text())[0]
+            group.append(os.getpgid(git_pid))
+            assert not exists(path) and not exists(tmp_path / "git")
+            marker = durable(env)[0]["git_timeout"]
+            assert marker == json.loads((tmp_path / "marker").read_text())
+            assert marker["pending"] is True and marker["operation"] == "source-check" and marker["run_id"]
+            raise AssertionError("before PID publication")
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", interrupt)
+    try:
+        with pytest.raises(AssertionError, match="before PID publication"):
+            with live_filter(env, tmp_path):
+                pytest.fail("filter published PIDs")
+        assert not group_alive(group[0])
+        with pytest.raises(ChildProcessError):
+            os.waitpid(group[0], os.WNOHANG)
+    finally:
+        (tmp_path / "rescue").touch()
+        if group:
+            wait_for(lambda: not group_alive(group[0]))
+
+
+def group_alive(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    if not Path("/proc/self").exists():
+        return True
+    # Orphan zombies in containers cannot execute and may have no init reaper.
+    rows = subprocess.check_output(["ps", "-axo", "pgid=,stat="], text=True, timeout=2)
+    return any(int(pid) == group and not status.startswith("Z")
+               for pid, status in map(str.split, rows.splitlines()))
