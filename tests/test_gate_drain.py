@@ -426,7 +426,7 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence", "receipt-rewind"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -449,7 +449,7 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             "completion-event": ["DELETE FROM stage_events WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "event-model": ["UPDATE stage_events SET data=json_set(data,'$.model','other')"
                             " WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
-            "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [], "receipt-evidence": [],
+            "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [], "receipt-evidence": [], "receipt-rewind": [],
         }[change]:
             env[1].db.execute(statement)
     if change.startswith("attempt-") and change != "attempt-number":
@@ -462,11 +462,14 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             else:
                 detail["input_sha" if change == "attempt-sha" else "model"] = "different"
             env[1].db.execute("UPDATE attempts SET detail=? WHERE rowid=?", (json.dumps(detail), row["rowid"]))
-    if change in ("receipt", "receipt-evidence"):
+    if change in ("receipt", "receipt-evidence", "receipt-rewind"):
         saved = env[1].delivery(JOB)
         receipt = saved["feedback_receipts"][saved["feedback_pending"]]
         if change == "receipt":
             receipt["status"] = "ignored"
+        elif change == "receipt-rewind":
+            for field in ("evidence_id", "model", "verification"):
+                receipt.pop(field)
         else:
             del receipt["evidence_id"]
         env[1].save_delivery(JOB, saved)
@@ -751,3 +754,32 @@ def test_failed_published_replay_retries_without_republication(autofix, monkeypa
     assert (scm.pushes, scm.creates, scm.updates) == writes_before
     if watchdog:
         assert scm.status_calls[-1][1:3] == ("software-factory/review", "success")
+
+
+@pytest.mark.parametrize("corrupt", ["missing", "empty", "extra", "command", "failed", "boolean"])
+def test_settled_command_results_required_before_watchdog_success(handoff, monkeypatch, corrupt):
+    env = handoff
+    env[0].projects["demo"].checks = ["true"]
+    crash(env, monkeypatch, 6)
+    drain(env)
+    saved = env[1].delivery(JOB)
+    checks = saved["checks"]
+    assert checks["commands"] == ["true"] and len(checks["results"]) == 1
+    if corrupt == "missing":
+        del checks["results"]
+    elif corrupt == "empty":
+        checks["results"] = []
+    elif corrupt == "extra":
+        checks["results"] *= 2
+    elif corrupt == "command":
+        checks["results"][0]["command"] = "another command"
+    else:
+        checks["results"][0]["exit_code"] = False if corrupt == "boolean" else 1
+    env[1].save_delivery(JOB, saved)
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    for _ in range(2):
+        env = restart(env)
+        assert submit(env)["error_code"] == "PublicationBlocked"
+        assert env[3].calls == calls and writes(env) == written
+        now = evidence(env)
+        assert now[0] == before[0] and history(now[1]) == history(before[1])

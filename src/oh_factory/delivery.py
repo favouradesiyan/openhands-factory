@@ -71,6 +71,15 @@ class Delivery:
         rows = {r.stage: r for r in self.store.stages(job_id)}
         review = rows.get("diff_reviewer")
         checks = data.get("checks", {})
+        if not isinstance(checks, dict):
+            return False
+        commands, results = checks.get("commands"), checks.get("results")
+        if (not isinstance(commands, list) or not isinstance(results, list)
+                or len(commands) != len(results) or checks.get("timed_out")
+                or not all(isinstance(command, str) and isinstance(result, dict)
+                           and result.get("command") == command and type(result.get("exit_code")) is int
+                           and result["exit_code"] == 0 for command, result in zip(commands, results))):
+            return False
         job = self.store.job(job_id)
         return bool(job and job["project"] == self.name and job["task"] == data.get("task")
                     and review and review.status == "completed" and review.evidence_id
@@ -91,12 +100,7 @@ class Delivery:
             replay = checks.get("autofix_replay") or {}
             if (data.get("autofix_fingerprint") and checks.get("status") == "failed"
                     and replay.get("status") in {"failed", "interrupted", "running", "passed"}
-                    and replay["input"]["sha"] == data["reviewed_sha"] and not checks.get("timed_out")
-                    and isinstance(checks["commands"], list) and isinstance(checks["results"], list)
-                    and len(checks["commands"]) == len(checks["results"])
-                    and all(isinstance(command, str) and result["command"] == command
-                            and type(result["exit_code"]) is int and result["exit_code"] == 0
-                            for command, result in zip(checks["commands"], checks["results"]))):
+                    and replay["input"]["sha"] == data["reviewed_sha"]):
                 # Retry only the replay; retain its failure until a fresh replay actually passes.
                 data = {**data, "checks": {**checks, "status": "passed"}}
             # Feedback keeps published commands; watchdog/auth admission still requires current commands.
@@ -1955,12 +1959,17 @@ class Delivery:
         """A saved verifier result is reused with all its evidence, or refused; it never runs again."""
         key = data.get("feedback_pending")
         receipt = data.get("feedback_receipts", {}).get(key, {})
-        if not any(field in receipt for field in ("evidence_id", "model", "verification")):
-            return
         child = f"{job_id}:feedback:{key}"
+        rows = self.store.stages(child)
+        attempts = self.store.attempt_log(child, "diff_reviewer")
+        if (not any(field in receipt for field in ("evidence_id", "model", "verification"))
+                and not any(row.status == "completed" for row in rows)
+                and not any(a["outcome"] == "completed" and (not rows or any(
+                    row.attempts == a["attempt"] for row in rows)) for a in attempts)):
+            return
         try:
-            row, = self.store.stages(child)
-            attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(child, row.stage)
+            row, = rows
+            attempt, = [json.loads(a["detail"]) for a in attempts
                         if a["outcome"] == "completed" and a["attempt"] == row.attempts]
             finished, = [json.loads(data) for data, in self.store.db.execute(
                 "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
