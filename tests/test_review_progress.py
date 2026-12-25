@@ -271,15 +271,15 @@ def test_publication_rechecks_rejected_content_and_captured_identity(initial, mo
     original = Delivery._gate
     seen = []
 
-    def gate(self, workspace, sha, review, checks, lease):
+    def gate(self, data, workspace, sha, review, checks, lease):
         seen.append(sha)
         if tamper == 'disposition':
             review = replace(review, output=review.output.replace('"reversed"', '"addressed"'))
         else:
-            saved = store.delivery(lease.job_id)
-            saved['initial_repair']['diff_inputs'][sha]['tree_sha'] = 'different-tree'
-            store.save_delivery(lease.job_id, saved, owner=lease.owner)
-        return original(self, workspace, sha, review, checks, lease)
+            # Both records agree, so only the content identity check can refuse.
+            data['initial_repair']['diff_inputs'][sha]['tree_sha'] = 'different-tree'
+            store.save_delivery(lease.job_id, data, owner=lease.owner)
+        return original(self, data, workspace, sha, review, checks, lease)
 
     monkeypatch.setattr(Delivery, '_gate', gate)
     result = submit(delivery)

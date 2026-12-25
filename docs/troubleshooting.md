@@ -159,11 +159,11 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. This also applies to MR description updates that need no push. |
 | `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
-| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
+| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. `lacks its settled draft or review evidence` means a reconciled, published delivery lost its draft number, checks or completed review: restore that evidence from your records. No agent runs and nothing is written until then. |
 | `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
-| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If the completed verifier's evidence is missing or changed, restore its stage, attempt and contributor records; the factory does not run a replacement verifier. |
 | `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
 
 Unattended publication through the Automation wrapper currently exits **3** before
@@ -371,8 +371,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
-These steps also cover a coordinator that died during an enrolled source check, post-author Git, stage-baseline Git or
-receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
+These steps also cover a coordinator that died during a publication gate, an enrolled source check,
+post-author Git, stage-baseline Git or receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
 delivery checkout; the item then names the Git subcommand, or the marked window that contained it.
 
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
@@ -390,6 +390,23 @@ to expire. Follow the steps above, restore the expected branch and clean owned H
 planning, and preserve the exact run ID. A timeout may instead name a subcommand such as
 `status`. This item cannot release a historical baseline dispatch. If the check returned an
 ordinary refusal and the clear was confirmed, fix the refusal before resubmitting.
+
+A `delivery-gate` item means the coordinator was checking the reviewed commit before approval,
+publication, a watchdog status or a feedback decision, or could not confirm the clear. Follow the same
+steps, then run `submit`. If the gate reported a refusal and also says `clearing its drain marker failed`,
+drain the item first, then fix the refusal.
+
+`StateReconciliationError` from a gate means the saved record could not be confirmed:
+
+- `cannot confirm delivery-gate marker`: no gate Git ran. The marker may still have been saved.
+- `the saved delivery does not confirm the marker`: the clear may have been saved, so a missing marker is
+  possible. The message keeps the gate's own code.
+- `saved delivery differs from the delivery gate input`: no gate Git ran. Keep the newer record.
+- `cannot reconcile repair admission`: the repair may have been admitted. `submit` continues whichever
+  record was saved, without running the verifier again.
+
+In each case restore database access and read the saved delivery. Drain a pending item if there is one,
+then run `submit`.
 
 A source check that reports a conflicting saved delivery ran no checkout Git. Inspect ownership,
 saved review inputs and the recovery record. Do not overwrite a newer record with an older copy.
@@ -472,8 +489,8 @@ Inspect both the feature and child records. If the scheduler could not confirm t
 before any further tick. Preserve the records for maintainer reconciliation. Re-importing the
 same feature does not clear the block.
 
-Publication and feedback gates, Autofix source checks, finished-commit resume, repair admission
-and retry inspection remain exposed. Remote writes require separate publication reconciliation.
+Autofix source checks, finished-commit resume, repair admission and retry inspection remain exposed, as
+does Git that runs outside the publication gate, such as push bundling. Remote writes require separate publication reconciliation.
 Unattended retries remain unsafe.
 
 1. Stop intake and `tick`. Do not retry.

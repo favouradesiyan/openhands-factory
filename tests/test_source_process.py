@@ -33,11 +33,16 @@ def wait_for(predicate, seconds=5):
         time.sleep(.01)
 
 
-def child_run(env, state):
+def child_run(env, state, method, skip):
     env = restart(env)
-    original, popen = Delivery._initial_workspace, subprocess.Popen
+    original, popen = getattr(Delivery, method), subprocess.Popen
+    seen = 0
 
-    def check(self, data):
+    def check(self, data, *args, **kwargs):
+        nonlocal seen
+        seen += 1
+        if seen <= skip:
+            return original(self, data, *args, **kwargs)
         workspace = Path(data["workspace"])
         script = state / "filter.py"
         script.write_text(FILTER)
@@ -62,9 +67,9 @@ def child_run(env, state):
                 log.write(args[1].get("error_code", "unexpected") + "\n")
             return aborted(store, "deliveries", lambda: save(*args, **kwargs), "recorder rollback")
         store.save_delivery = rollback
-        return original(self, data)
+        return original(self, data, *args, **kwargs)
 
-    Delivery._initial_workspace = check
+    setattr(Delivery, method, check)
     try:
         submit(env)
     except StateReconciliationError as exc:
@@ -75,7 +80,7 @@ def child_run(env, state):
 
 
 @contextmanager
-def live_filter(env, state):
+def live_filter(env, state, *, method="_initial_workspace", operation="source-check", skip=0):
     env[1].close()
     child = os.fork()
     if child == 0:
@@ -83,7 +88,7 @@ def live_filter(env, state):
             os.setpgid(0, 0)
             (state / "isolated").touch()
             wait_for((state / "go").exists)
-            child_run(env, state)
+            child_run(env, state, method, skip)
         except BaseException:
             os.write(2, traceback.format_exc().encode())
             os._exit(1)
@@ -125,7 +130,7 @@ def live_filter(env, state):
         before = durable(env)
         marker = before[0]["git_timeout"]
         assert marker == json.loads((state / "marker").read_text())
-        assert marker["pending"] is True and marker["operation"] == "source-check" and marker["run_id"]
+        assert marker["pending"] is True and marker["operation"] == operation and marker["run_id"]
         assert cwd == before[0]["workspace"]
         assert command == ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
                            "status", "--porcelain", "--untracked-files=all"]

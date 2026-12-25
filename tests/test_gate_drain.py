@@ -1,0 +1,560 @@
+"""The publication gate's own Git, and the recovery it needs around a settled draft (#26).
+
+Faults are injected into real local Git and SQLite, with fake agents and SCM. No live helper runs here.
+"""
+import json
+import sqlite3
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from conftest import reconcile_delivery
+from oh_factory.delivery import Delivery
+from oh_factory.errors import StageBlocked, StateReconciliationError
+from oh_factory.scm import git
+from test_autofix import autofix  # noqa: F401
+from test_autofix_recovery import reopen
+from test_autofix_repaired_commit import prepared
+from test_delivery import delivery, enable, submit  # noqa: F401
+from test_feedback import finding, repair, restart
+from test_git_drain import DRAIN, JOB, expire  # noqa: F401
+from test_source_check import PLATFORM, aborted, enrol
+from test_watchdog_status import handoff  # noqa: F401
+
+ROLES = ["planner", "plan_reviewer", "implementer", "diff_reviewer"]
+REPAIR = ["implementer", "diff_reviewer"]
+# Position: (already published, gate number in that submission, agents that still have to run).
+POSITIONS = {
+    "final-review": (False, 1, []), "before-intent": (False, 2, []), "push": (False, 3, []),
+    "draft": (False, 4, []), "tests-status": (False, 5, []), "review-status": (False, 6, []),
+    "feedback-entry": (True, 1, ["diff_reviewer", *REPAIR]), "after-verifier": (True, 4, REPAIR),
+}
+POSITION = pytest.mark.parametrize("position", POSITIONS)
+COMMITTED = pytest.mark.parametrize("committed", [False, True], ids=["rollback", "lost-ack"])
+
+
+def evidence(env):
+    """Every retained record, through a connection the coordinator never used."""
+    db = sqlite3.connect(f"file:{env[0].state_db}?mode=ro", uri=True)
+    try:
+        tables = {table: sorted(map(repr, db.execute(f"SELECT * FROM {table}")))
+                  for table in ("jobs", "stages", "attempts", "stage_baselines", "stage_events")}
+        tables["runs"] = sorted(row[0] for row in db.execute("SELECT job_id FROM runs"))
+        saved, = db.execute("SELECT data FROM deliveries WHERE job_id=?", (JOB,)).fetchone()
+        return tables, json.loads(saved)
+    finally:
+        db.close()
+
+
+def writes(env):
+    scm = env[2]
+    return scm.pushes, scm.creates, scm.updates, list(scm.status_calls)
+
+
+def history(data):
+    """What neither an interruption, a refusal nor its drain may change."""
+    keys = ("feedback_receipts", "feedback_pending", "repairs", "repair", "repair_limit", "publication_intent",
+            "watchdog_statuses", "checks", "reviewed_sha", "base_sha", "draft_number", "initial_repair")
+    data = json.loads(json.dumps({key: data.get(key) for key in keys}))
+    (data["initial_repair"] or {}).pop("drain_required", None)
+    return data
+
+
+def arrive(env, position):
+    """Bring the delivery to the submission that contains this gate."""
+    published, number, turns = POSITIONS[position]
+    if published:
+        assert submit(env)["status"] == "published"
+        env[2].findings = [finding(env)]
+        repair(env)
+    return number, turns
+
+
+def at_gate(patch, number, act):
+    """Call ``act`` once, instead of the first Git command of this gate. It uses no new API."""
+    gate, run, state = Delivery._gate, subprocess.run, {"count": 0, "armed": False}
+
+    def counted(self, *args, **kwargs):
+        state["count"] += 1
+        state["armed"] = state["count"] == number
+        try:
+            return gate(self, *args, **kwargs)
+        finally:
+            state["armed"] = False
+
+    def watched(command, *args, **kwargs):
+        if state["armed"]:
+            state["armed"] = False
+            act()
+        return run(command, *args, **kwargs)
+    patch.setattr(Delivery, "_gate", counted)
+    patch.setattr(subprocess, "run", watched)
+
+
+def interrupt():
+    raise KeyboardInterrupt
+
+
+def crash(env, monkeypatch, number):
+    with monkeypatch.context() as patch:
+        at_gate(patch, number, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            submit(env)
+    return evidence(env)
+
+
+def drain(env):
+    """Attest only a saved item, so that a source without one goes on to show its next action."""
+    if evidence(env)[1].get("git_timeout"):
+        reconcile_delivery(env)
+
+
+def finish(env, calls, turns, position):
+    """One continuation, then nothing further to do."""
+    result = submit(env)
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls + turns
+    repaired = POSITIONS[position][0]
+    assert writes(env)[:3] == ((2, 1, 1) if repaired else (1, 1, 0))
+    assert len(result.get("repairs", [])) == repaired
+    posts = [(call[0], call[1], call[2]) for call in env[2].status_calls]
+    assert len(posts) == len(set(posts)), "an acknowledged status was posted again"
+    assert [p[1:] for p in posts if p[0] == result["reviewed_sha"]] == [
+        ("software-factory/tests", "success"), ("software-factory/review", "success")]
+    before = writes(env)
+    env[2].findings = []
+    assert submit(env)["status"] == "published"
+    assert writes(env) == before and env[3].calls == calls + turns
+    return result
+
+
+# --- An interruption in every gate. ---
+
+@POSITION
+def test_interrupted_gate_needs_one_drain_then_continues_once(handoff, monkeypatch, position):  # noqa: F811
+    number, turns = arrive(handoff, position)
+    tables, saved = crash(handoff, monkeypatch, number)
+    calls, written = list(handoff[3].calls), writes(handoff)
+    env = restart(handoff)
+    refused = submit(env)
+    assert refused["error_code"] == DRAIN, "the next owner passed an interrupted gate without a drain"
+    marker = saved["git_timeout"]
+    assert marker["operation"] == "delivery-gate" and marker["pending"] is True
+    env[-1].tick("demo", env[2])
+    assert env[3].calls == calls and writes(env) == written
+    now = evidence(env)
+    assert now[0] == tables and history(now[1]) == history(saved) and now[1]["git_timeout"] == marker
+
+    reconcile_delivery(env)
+    now = evidence(env)
+    assert now[0] == tables and history(now[1]) == history(saved)
+    result = finish(env, calls, turns, position)
+    assert result["recoveries"][-1]["git_timeout"] == marker and "git_timeout" not in result
+    assert set(tables["attempts"]) <= set(evidence(env)[0]["attempts"]), "an earlier attempt changed"
+
+
+@PLATFORM
+@pytest.mark.parametrize("number", [1, 4], ids=["final-review", "draft"])
+def test_enrolled_delivery_keeps_its_budget_and_platform_evidence(delivery, monkeypatch, platform, number):  # noqa: F811
+    env = enrol(delivery, platform)
+    enable(env)
+    tables, saved = crash(env, monkeypatch, number)
+    env = restart(env)
+    assert submit(env)["error_code"] == DRAIN and env[3].calls == ROLES
+    assert history(evidence(env)[1]) == history(saved)
+    drain(env)
+    result = submit(env)
+    assert result["status"] == "published", result
+    assert env[3].calls == ROLES and (env[2].pushes, env[2].creates, env[2].updates) == (1, 1, 0)
+    assert history(result)["initial_repair"] == history(saved)["initial_repair"]
+    assert result.get("checkout_source") == saved.get("checkout_source")
+    assert evidence(env)[0]["attempts"] == tables["attempts"]
+
+
+def test_no_marker_spans_a_provider_write(handoff):  # noqa: F811
+    env, seen = handoff, []
+    scm = env[2]
+    for name in ("push", "publish", "publish_status"):
+        def observed(*args, _call=getattr(scm, name), **kwargs):
+            seen.append("git_timeout" in evidence(env)[1])
+            return _call(*args, **kwargs)
+        setattr(scm, name, observed)
+    arrive(env, "feedback-entry")
+    assert submit(env)["status"] == "published"
+    assert len(seen) == 9 and not any(seen)  # Two pushes, two drafts and five statuses.
+
+
+# --- Saves of the marker itself. ---
+
+class Fault:
+    """Break one gate's opening or clearing save and record what follows it."""
+
+    def __init__(self, env, monkeypatch, number, when, act):
+        self.env, self.run = env, subprocess.run
+        self.opened, self.fired, self.later, self.git = 0, False, [], []
+        store = env[1]
+        self.save = save = store.save_delivery
+
+        def saving(job, data, **kwargs):
+            if self.fired:
+                self.later.append(job)
+                return save(job, data, **kwargs)
+            marked = (data.get("git_timeout") or {}).get("operation") == "delivery-gate"
+            self.opened += marked
+            if self.opened == number and marked == (when == "opening"):
+                self.before, self.fired = evidence(env), True
+                return act(self, lambda: save(job, data, **kwargs))
+            return save(job, data, **kwargs)
+
+        def watched(command, *args, **kwargs):
+            if self.fired:
+                self.git.append(command)
+            return self.run(command, *args, **kwargs)
+        monkeypatch.setattr(store, "save_delivery", saving)
+        monkeypatch.setattr(subprocess, "run", watched)
+
+
+def rollback(fault, save):
+    return aborted(fault.env[1], "deliveries", save, "PRIVATE")
+
+
+def lost(fault, save):
+    save()
+    raise sqlite3.OperationalError("PRIVATE")
+
+
+@COMMITTED
+@POSITION
+def test_unconfirmed_opening_runs_no_git_and_writes_nothing_else(handoff, monkeypatch, position, committed):  # noqa: F811
+    number, turns = arrive(handoff, position)
+    with monkeypatch.context() as patch:
+        fault = Fault(handoff, patch, number, "opening", lost if committed else rollback)
+        with pytest.raises(StateReconciliationError, match="cannot confirm delivery-gate marker") as error:
+            submit(handoff)
+    assert "PRIVATE" not in str(error.value) and fault.git == fault.later == []
+    calls, now = list(handoff[3].calls), evidence(handoff)
+    assert now[0] == fault.before[0] and history(now[1]) == history(fault.before[1])
+    env = restart(handoff)
+    if committed:
+        assert now[1]["git_timeout"]["pending"]
+        assert submit(env)["error_code"] == DRAIN and env[3].calls == calls
+        reconcile_delivery(env)
+    else:
+        assert now[1] == fault.before[1]
+    finish(env, calls, turns, position)
+
+
+@pytest.mark.parametrize("refused", [True, False], ids=["refusal", "clean"])
+@pytest.mark.parametrize("outcome", ["rollback", "committed", "unreadable", "lease-lost"])
+@pytest.mark.parametrize("position", ["final-review", "push", "feedback-entry"])
+def test_failed_clearing_follows_the_durable_record(handoff, monkeypatch, position, outcome, refused):  # noqa: F811
+    env = handoff
+    number, turns = arrive(env, position)
+    stray = []
+
+    def dirty():
+        stray.append(Path(evidence(env)[1]["workspace"]) / "stray.txt")
+        stray[0].write_text("x")
+
+    with monkeypatch.context() as patch:
+        def act(fault, save):
+            if outcome == "rollback":
+                return rollback(fault, save)
+            if outcome == "committed":
+                return lost(fault, save)
+            if outcome == "unreadable":
+                def unreadable(job):
+                    raise sqlite3.OperationalError("PRIVATE")
+                patch.setattr(env[1], "delivery", unreadable)
+            else:
+                with sqlite3.connect(env[0].state_db) as db:
+                    db.execute("UPDATE leases SET owner='successor'")
+            raise sqlite3.OperationalError("PRIVATE")
+        fault = Fault(env, patch, number, "clearing", act)
+        if refused:
+            at_gate(patch, number, dirty)
+        if outcome == "rollback":
+            failed = submit(env)
+            assert failed["error_code"] == ("DirtyWorkspace" if refused else "IntegrityError"), failed
+            assert "IntegrityError" in failed["error"] and "PRIVATE" not in failed["error"]
+            assert ("workspace must be clean" in failed["error"]) == refused
+        else:
+            expected = StageBlocked if outcome == "lease-lost" else StateReconciliationError
+            with pytest.raises(expected) as error:
+                submit(env)
+            if outcome == "lease-lost":
+                assert error.value.code == "LeaseLost"
+            else:
+                assert ("DirtyWorkspace" in str(error.value)) == refused and "PRIVATE" not in str(error.value)
+            assert fault.later == [], "an unconfirmed clear was followed by another write"
+    calls, now = list(env[3].calls), evidence(env)
+    assert now[0] == fault.before[0] and history(now[1]) == history(fault.before[1])
+    marked = outcome != "committed"  # A committed clear leaves no marker, and none is claimed.
+    assert ("git_timeout" in now[1]) == marked
+    if outcome == "lease-lost":
+        with sqlite3.connect(env[0].state_db) as db:
+            db.execute("DELETE FROM leases")
+            db.execute("DELETE FROM capacity")
+    env = restart(env)
+    if marked:
+        assert now[1]["git_timeout"] == fault.before[1]["git_timeout"]
+        assert submit(env)["error_code"] == DRAIN and env[3].calls == calls
+    elif refused and position == "feedback-entry":  # The refusal returns by itself, without a drain.
+        again = submit(env)
+        assert again["error_code"] == "DirtyWorkspace" and "git_timeout" not in again and env[3].calls == calls
+    if refused:  # Left in place, an unpublished zero-budget resume would commit it.
+        stray[0].unlink()
+    if marked:
+        reconcile_delivery(env)
+    finish(env, calls, turns, position)
+
+
+@pytest.mark.parametrize("change", ["type", "owner"])
+def test_conflicting_record_or_owner_stops_before_git(handoff, monkeypatch, change):  # noqa: F811
+    env, check, seen = handoff, Delivery._check_saved, []
+
+    def conflicted(self, data, lease, purpose):
+        with sqlite3.connect(env[0].state_db) as db:
+            if change == "type":  # Python equality accepts 1 in place of True.
+                saved = self.store.delivery(JOB)
+                saved["fixture"], data["fixture"] = 1, True
+                db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(saved), JOB))
+        if change == "type":
+            seen.append(evidence(env))
+            return check(self, data, lease, purpose)
+        check(self, data, lease, purpose)
+        with sqlite3.connect(env[0].state_db) as db:
+            db.execute("UPDATE leases SET owner='successor'")
+        seen.append(evidence(env))
+    monkeypatch.setattr(Delivery, "_check_saved", conflicted)
+    with pytest.raises(StateReconciliationError if change == "type" else StageBlocked) as error:
+        submit(env)
+    assert change == "type" or error.value.code == "LeaseLost"
+    assert evidence(env) == seen[0] and len(seen) == 1 and writes(env) == (0, 0, 0, [])
+
+
+@pytest.mark.parametrize("kind", ["refusal", "timeout", "signal"])
+def test_returned_refusal_clears_but_killed_git_keeps_its_marker(handoff, monkeypatch, expire, kind):  # noqa: F811
+    env, opened, save = handoff, [], handoff[1].save_delivery
+
+    def record(job, data, **kwargs):
+        if (data.get("git_timeout") or {}).get("operation") == "delivery-gate":
+            opened.append(dict(data["git_timeout"]))
+        return save(job, data, **kwargs)
+    monkeypatch.setattr(env[1], "save_delivery", record)
+    env[3].hooks["diff_reviewer"] = {
+        "refusal": lambda ws: (ws / "stray.txt").write_text("x"),
+        "timeout": lambda ws: expire("status"), "signal": lambda ws: expire("status", code=-9)}[kind]
+    failed = submit(env)
+    assert failed["error_code"] == {
+        "refusal": "DirtyWorkspace", "timeout": "GitTimeout", "signal": "GitFailed"}[kind]
+    marker = evidence(env)[1].get("git_timeout")
+    if kind == "refusal":
+        assert marker is None
+    elif kind == "signal":
+        assert marker == opened[0]
+    else:
+        assert marker["operation"] == "status" and marker["run_id"] != opened[0]["run_id"]
+        assert "pending" not in marker and "superseded" not in marker
+
+
+# --- A settled draft continues; it is never published again. ---
+
+def test_transient_error_on_a_settled_draft_never_updates_it_again(handoff, monkeypatch):  # noqa: F811
+    env = handoff
+    submit(env)
+    written = writes(env)
+
+    def unavailable(*args):
+        raise StageBlocked("provider unavailable", "SCMFailed")
+    with monkeypatch.context() as patch:
+        patch.setattr(env[2], "feedback", unavailable)
+        assert submit(env)["error_code"] == "SCMFailed"
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"]
+    assert writes(env) == written and env[3].calls == ROLES
+
+
+def test_exhausted_budget_survives_a_drain(handoff, expire):  # noqa: F811
+    """The drain clears the saved code; the recorded verifier must exhaust the same budget again."""
+    env = handoff
+    env[0].projects["demo"].feedback.max_repairs = 0
+    arrive(env, "after-verifier")
+    assert submit(env)["error_code"] == "RepairBudgetExhausted"
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    expire("--show-toplevel", code=-9)
+    assert submit(env)["error_code"] == "GitFailed"
+    reconcile_delivery(env)
+    env = restart(env)
+    assert submit(env)["error_code"] == "RepairBudgetExhausted"
+    assert env[3].calls == calls and writes(env) == written
+    now = evidence(env)
+    assert now[0]["attempts"] == before[0]["attempts"] and history(now[1]) == history(before[1])
+
+
+@pytest.mark.parametrize("missing", ["review", "number", "review-no-checks", "review-empty-checks",
+                                     "review-failed-checks"])
+def test_incomplete_settled_record_runs_no_agent(handoff, monkeypatch, missing):  # noqa: F811
+    env = handoff
+    crash(env, monkeypatch, 6)
+    drain(env)
+    if missing.startswith("review"):
+        with env[1].db:
+            env[1].db.execute("UPDATE stages SET status='pending',output=NULL,evidence_id=NULL"
+                              " WHERE job_id=? AND stage='diff_reviewer'", (JOB,))
+        if missing != "review":
+            saved = env[1].delivery(JOB)
+            if missing == "review-no-checks":
+                saved.pop("checks")
+            else:
+                saved["checks"] = {} if missing == "review-empty-checks" else {"status": "failed"}
+            env[1].save_delivery(JOB, saved)
+    else:
+        saved = env[1].delivery(JOB)
+        del saved["draft_number"]
+        env[1].save_delivery(JOB, saved)
+    written = writes(env)
+    env = restart(env)
+    assert submit(env)["error_code"] == "PublicationBlocked"
+    assert env[3].calls == ROLES and writes(env) == written
+
+
+CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
+
+
+@pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
+                                    "attempt", "receipt"])
+def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
+    """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
+    env = handoff
+    number, _ = arrive(env, "after-verifier")
+    crash(env, monkeypatch, number)
+    drain(env)
+    with env[1].db:
+        for statement in {
+            "child": ["DELETE FROM stages WHERE job_id LIKE '%:feedback:%'",
+                      "DELETE FROM jobs WHERE job_id LIKE '%:feedback:%'"],
+            "incomplete": [CHILD.format("status='pending'")], "input_sha": [CHILD.format("input_sha='other'")],
+            "evidence_id": [CHILD.format("evidence_id='other'")], "model": [CHILD.format("model='other'")],
+            "contributor": [CHILD.format("models='[null]'")],
+            "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [],
+        }[change]:
+            env[1].db.execute(statement)
+    if change == "receipt":
+        saved = env[1].delivery(JOB)
+        saved["feedback_receipts"][saved["feedback_pending"]]["status"] = "ignored"
+        env[1].save_delivery(JOB, saved)
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    env = restart(env)
+    assert submit(env)["error_code"] == "FeedbackConflict"
+    now = evidence(env)
+    assert env[3].calls == calls and writes(env) == written
+    assert now[0] == before[0] and history(now[1]) == history(before[1])
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "owner-read"])
+@COMMITTED
+def test_unreadable_repair_admission_writes_nothing(handoff, monkeypatch, fault, committed):  # noqa: F811
+    from oh_factory.lease import Lease
+    env = handoff
+    arrive(env, "after-verifier")
+    store, seen = env[1], []
+    admit = store.start_repair
+
+    def broken(*args):
+        raise sqlite3.OperationalError("PRIVATE")
+    with monkeypatch.context() as patch:
+        def failing(*args):
+            if committed:
+                admit(*args)
+            seen.append(evidence(env))
+            patch.setattr(*((store, "delivery") if fault == "unreadable" else (Lease, "check")), broken)
+            raise sqlite3.OperationalError("PRIVATE")
+        patch.setattr(store, "start_repair", failing)
+        with pytest.raises(StateReconciliationError, match="cannot reconcile repair admission"):
+            submit(env)
+    assert evidence(env) == seen[0] and bool(seen[0][1].get("repair")) == committed
+    calls = list(env[3].calls)
+    finish(restart(env), calls, REPAIR, "after-verifier")
+
+
+@pytest.mark.parametrize("position", ["feedback-entry", "after-verifier"])
+def test_dry_run_settles_a_reconciled_draft(handoff, monkeypatch, position):  # noqa: F811
+    env = handoff
+    number, turns = arrive(env, position)
+    crash(env, monkeypatch, number)
+    drain(env)
+    calls, written = list(env[3].calls), writes(env)
+    env[0].projects["demo"].publication = "dry-run"
+    env = restart(env)
+    result = submit(env)
+    assert result["status"] == ("published" if position == "feedback-entry" else "feedback"), result
+    assert not result["error_code"] and not result["error"] and result["feedback_preview"]
+    assert env[3].calls == calls and writes(env) == written
+    env[0].projects["demo"].publication = "enabled"
+    finish(restart(env), calls, turns, position)
+
+
+# --- Published Autofix keeps its saved base. ---
+
+def published_autofix(fixture, monkeypatch, *, repairing=False):
+    """An interrupted feedback gate, reconciled, after ``main`` advanced."""
+    factory, _, number = prepared(fixture)
+    scm, base = fixture[2], fixture[4]
+    result = factory.c.submit("demo", number)
+    assert result["status"] == "published", result
+    with monkeypatch.context() as patch:
+        at_gate(patch, 1, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            factory.c.submit("demo", number)
+    if factory.store.delivery(result["job_id"]).get("git_timeout"):
+        reconcile_delivery((None, None, scm, factory.c), result["job_id"])
+    (base / "README").write_text("Base advanced\n")
+    git(base, "commit", "-am", "docs: advance base")
+    return factory, number, result
+
+
+@pytest.mark.parametrize("identity", ["valid", "missing", "wrong", "boolean", "repair"])
+def test_moved_base_with_a_missing_url_needs_the_recorded_draft(autofix, monkeypatch, identity):  # noqa: F811
+    factory, number, result = published_autofix(autofix, monkeypatch)
+    scm, agents, job = autofix[2], autofix[3], result["job_id"]
+    saved = factory.store.delivery(job)
+    del saved["draft_url"]
+    if identity == "missing":
+        del saved["draft_number"]
+    elif identity == "wrong":
+        saved["draft_number"] += 1
+    elif identity == "boolean":
+        saved["draft_number"] = True
+    elif identity == "repair":
+        saved["repair"] = {"from_sha": saved["reviewed_sha"]}
+    factory.store.save_delivery(job, saved)
+    calls, written = list(agents.calls), (scm.pushes, scm.creates, scm.updates)
+    factory = reopen(autofix)[0]
+    if identity in ("valid", "wrong"):
+        now = factory.c.submit("demo", number)
+        assert now["error_code"] == (None if identity == "valid" else "DraftMismatch"), now
+        if identity == "valid":
+            assert now["status"] == "published" and now["draft_url"] == result["draft_url"]
+            assert now["base_sha"] == result["base_sha"]
+    else:  # Without a settled identity, the stale-source rule is unchanged.
+        with pytest.raises(StageBlocked) as error:
+            factory.c.submit("demo", number)
+        assert error.value.code == "StaleVerification"
+    assert agents.calls == calls and (scm.pushes, scm.creates, scm.updates) == written
+
+
+def test_dependency_recheck_keeps_the_saved_base(autofix, monkeypatch):  # noqa: F811
+    factory, number, result = published_autofix(autofix, monkeypatch)
+    scm, agents = autofix[2], autofix[3]
+    factory.p.feedback.review_bots = {"qodo[bot]": 42}
+    scm.findings = [finding((None, None, scm))]
+    monkeypatch.setattr("oh_factory.dependencies.dependency_numbers", lambda body: [42])
+    monkeypatch.setattr(scm, "completed_dependency", lambda number: True, raising=False)
+    agents.replies["diff_reviewer"] = "VERDICT: REJECT"
+    calls = len(agents.calls)
+    now = reopen(autofix)[0].c.submit("demo", number)
+    assert now["status"] == "published" and not now["error_code"], now
+    assert [r["status"] for r in now["feedback_receipts"].values()] == ["ignored"]
+    assert agents.calls[calls:] == ["diff_reviewer"] and now["base_sha"] == result["base_sha"]

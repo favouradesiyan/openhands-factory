@@ -79,6 +79,13 @@ class Delivery:
                     and checks.get("commands") == self.project.checks
                     and data.get("reviewed_sha", review.input_sha) == review.input_sha)
 
+    def _settled_draft(self, job_id, data):
+        """Publication settled on this exact reviewed commit; only feedback or the watchdog can remain."""
+        number = data.get("draft_number")
+        return (type(number) is int and number > 0 and bool(data.get("reviewed_sha"))
+                and not data.get("repair") and not data.get("publication_intent")
+                and self._review_checkpoint(data, job_id))
+
     def can_refresh_finding(self, data, job_id=None):
         if data is None:
             return True
@@ -331,7 +338,9 @@ class Delivery:
                 and dependency_numbers(issue.body)):
             fresh = self.scm.get_issue(issue.number)
             self._check_requirements(fresh, data)
-            self._admit(fresh, check_source=not data.get("repair"), delivery_base=data["base_sha"])
+            self._admit(fresh, check_source=not (data.get("repair") or
+                                                 self._settled_draft(self._job_id(issue.number), data)),
+                        delivery_base=data["base_sha"])
 
     def _publication_members(self, issue):
         from .dependencies import dependency_numbers
@@ -366,7 +375,7 @@ class Delivery:
                 if self._publication_members(fresh) != members:
                     lease.check()
                     continue
-                self._gate(workspace, sha, review, checks, lease)
+                self._gate(data, workspace, sha, review, checks, lease)
                 lease.check()
                 yield fresh
                 return
@@ -397,7 +406,8 @@ class Delivery:
             raise StageBlocked("issue must be open and carry the configured ready label", "IneligibleIssue")
         data = self.store.delivery(self._job_id(number)) or {}
         # Feedback and repairs operate on the owned draft and its saved base.
-        return issue, self._admit(issue, check_source=not data.get("draft_url"), polling=self._legacy_poll(issue, data))
+        saved_base = data.get("draft_url") or self._settled_draft(self._job_id(number), data)
+        return issue, self._admit(issue, check_source=not saved_base, polling=self._legacy_poll(issue, data))
 
     def _check_checkout_source(self, data):
         if (self.project.scm == "gitlab" and (not data.get("base_sha") or
@@ -1036,8 +1046,9 @@ class Delivery:
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
         except BaseException as exc:
-            if operation == "source-check" and isinstance(exc, Exception) and not isinstance(exc, StageBlocked):
-                raise StateReconciliationError("cannot confirm source-check marker") from exc
+            if (operation in ("source-check", "delivery-gate") and isinstance(exc, Exception)
+                    and not isinstance(exc, StageBlocked)):
+                raise StateReconciliationError(f"cannot confirm {operation} marker") from exc
             if (operation == "stage-baseline" and policy.get("version") == 2
                     and not data.get("repair") and isinstance(exc, Exception)):
                 if getattr(exc, "code", None) == "LeaseLost":
@@ -1055,6 +1066,8 @@ class Delivery:
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
                 if dispatch:
                     policy["dispatch"] = dispatch
+                if operation == "delivery-gate" and isinstance(failure, Exception):
+                    self._failed_gate_clear(data, lease, failure, refusal)
                 if (operation == "source-check" and isinstance(failure, Exception)
                         and not isinstance(failure, StageBlocked)):
                     detail = f"clearing its drain marker failed ({type(failure).__name__})"
@@ -1080,6 +1093,27 @@ class Delivery:
                 clear(exc)
             raise
         clear()
+
+    def _failed_gate_clear(self, data, lease, failure, refusal):
+        """Report a failed clear only after a fresh read shows whether the marker is still saved."""
+        if getattr(failure, "code", None) == "LeaseLost":
+            raise failure
+        cause = refusal or failure
+        code = getattr(cause, "code", type(cause).__name__)
+        shown = str(cause) if isinstance(cause, StageBlocked) else code
+        detail = f"clearing its drain marker failed ({type(failure).__name__})"
+        try:
+            lease.check()
+            self._check_saved(data, lease, "delivery gate")
+        except Exception as exc:
+            if getattr(exc, "code", None) == "LeaseLost":
+                raise
+            # The clear may have committed. Another save could restore a marker or outcome it removed.
+            raise StateReconciliationError(
+                f"Delivery gate ended with {code}: {shown}. {detail}, and the saved delivery does not confirm "
+                "the marker. Inspect the durable record before retrying.") from failure
+        raise StageBlocked(f"{shown}. {detail}" if refusal else f"Delivery gate finished but {detail}",
+                           code) from failure
 
     def _record_failure(self, job_id, data, lease, exc):
         # Failed reconciliation has no established state outcome to persist.
@@ -1292,21 +1326,24 @@ class Delivery:
             raise StageBlocked("checkout differs from the owned initial revision", "HeadMismatch")
         self._clean(workspace)
 
-    def _source_check(self, data, lease):
-        """Opening the marker must not overwrite evidence saved since the caller's read."""
+    def _check_saved(self, data, lease, purpose):
+        """Saving the working record must not overwrite evidence saved since the caller's read."""
         try:
             saved = self.store.delivery(lease.job_id)
         except Exception as exc:
             raise StateReconciliationError("cannot read the saved delivery") from exc
         if saved is None:
-            raise StateReconciliationError("missing saved delivery before source check")
+            raise StateReconciliationError(f"missing saved delivery before {purpose}")
         saved["updated_at"] = data.get("updated_at")
         if (saved.get("error_code") == "SCMAuthRequired" and data.get("auth_recovery") is True
                 and saved.get("auth_recovery", False) is False):
             saved["auth_recovery"] = True
         # Compare persisted JSON types too. Python equality accepts 1 in place of True.
         if json.dumps(saved, sort_keys=True) != json.dumps(data, sort_keys=True):
-            raise StateReconciliationError("saved delivery differs from the source check input")
+            raise StateReconciliationError(f"saved delivery differs from the {purpose} input")
+
+    def _source_check(self, data, lease):
+        self._check_saved(data, lease, "source check")
         with self._marked_git(data, lease, "source-check"):
             self._initial_workspace(data)
 
@@ -1405,6 +1442,16 @@ class Delivery:
             self._install_checkout(workspace, data, lease)
         self._check_checkout_source(data)
         self._check_workspace_branch(workspace, data["branch"])
+        settled_draft = self._settled_draft(job_id, data)
+        if settled_draft and not data.get("draft_url"):
+            # Later writes and admission read the URL; restore it only from the exact owned draft.
+            data["draft_url"] = self._owned_remote(issue, data, {data["reviewed_sha"]}).url
+            self.store.save_delivery(job_id, data, owner=lease.owner)
+        if (not settled_draft and data["status"] == "blocked" and not data.get("error_code")
+                and self._was_published(data) and data.get("reviewed_sha")
+                and not data.get("repair") and not data.get("publication_intent")):
+            raise StageBlocked("published delivery lacks its settled draft or review evidence; "
+                               "restore it before retrying", "PublicationBlocked")
         policy = data.get("initial_repair") if not data.get("draft_url") else None
         if policy and policy.get("owned_head") and self._head(workspace) != policy["owned_head"]:
             intent = policy.get("commit_intent")
@@ -1456,7 +1503,8 @@ class Delivery:
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
         if not data.get("repair") and (data["status"] == "published" or data.get("feedback_pending")
-                                       or data.get("error_code") == "WatchdogStatusFailed"):
+                                       or data.get("error_code") == "WatchdogStatusFailed"
+                                       or self._settled_draft(job_id, data)):
             if not self._feedback(job_id, issue, data, lease):
                 return
         repair = data.get("repair")
@@ -1651,7 +1699,7 @@ class Delivery:
         self._record_initial_review(job_id, issue.number, data, lease, review)
         if not approved(review.output or ""):
             self._initial_failure(job_id, issue.number, data, lease, "diff_reviewer", review)
-        self._gate(workspace, sha, review, checks, lease)
+        self._gate(data, workspace, sha, review, checks, lease)
         # Preserve approval before post-review SCM reads can fail authentication.
         data["reviewed_sha"] = sha
         self.store.save_delivery(job_id, data, owner=lease.owner)
@@ -1721,7 +1769,7 @@ class Delivery:
         if len(body) > 65_536:
             raise StageBlocked("PR metadata exceeds the body limit; shorten check commands or model IDs "
                                "before retrying", "PRBodyTooLarge")
-        self._gate(workspace, sha, review, checks, lease)
+        self._gate(data, workspace, sha, review, checks, lease)
         self._admit(self.scm.get_issue(issue.number), check_source=not repair, delivery_base=data["base_sha"])
         data["publication_intent"] = {"expected": expected, "sha": sha}
         self.store.save_delivery(job_id, data, owner=lease.owner)
@@ -1783,7 +1831,8 @@ class Delivery:
             sort_keys=True).encode()).hexdigest()
         status = data.get("watchdog_statuses", {})
         if status.get("sha") != sha or status.get("evidence") != evidence:
-            status = data["watchdog_statuses"] = {"sha": sha, "evidence": evidence}
+            data["watchdog_statuses"] = {"sha": sha, "evidence": evidence}
+            self._save_watchdog_receipt(job_id, data, lease)
         for name in ("tests", "review"):
             # Published Autofix feedback/repairs attest the saved base; the watchdog checks base currency.
             with self._publication_guard(issue, data, workspace, sha, review, checks, lease,
@@ -1873,12 +1922,30 @@ class Delivery:
     def _awaits_feedback(receipts, key):
         return key not in receipts or receipts[key]["status"] == "verifying"
 
+    def _check_recorded_verifier(self, job_id, data):
+        """A saved verifier result is reused with all its evidence, or refused; it never runs again."""
+        key = data.get("feedback_pending")
+        receipt = data.get("feedback_receipts", {}).get(key, {})
+        if not receipt.get("evidence_id"):
+            return
+        child = f"{job_id}:feedback:{key}"
+        row = next((r for r in self.store.stages(child) if r.stage == "diff_reviewer"), None)
+        if (row is None or receipt.get("status") not in ("verifying", "exhausted") or row.status != "completed"
+                or row.evidence_id != receipt["evidence_id"] or row.model != receipt.get("model")
+                or row.input_sha != data["reviewed_sha"]
+                or not any(a["outcome"] == "completed" and f"{child}:{row.stage}:{a['attempt']}" == row.evidence_id
+                           for a in self.store.attempt_log(child, row.stage))
+                or not (models := self.store.contributing_models(child, row.stage)) or None in models):
+            raise StageBlocked("completed feedback verifier evidence is missing or changed; restore it before "
+                               "retrying", "FeedbackConflict")
+
     def _feedback(self, job_id, issue, data, lease):
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
         workspace, sha = Path(data["workspace"]), data["reviewed_sha"]
         rows = {r.stage: r for r in self.store.stages(job_id)}
+        self._check_recorded_verifier(job_id, data)
         self._repaired_checks(job_id, issue.number, data, workspace, data["checks"], lease)
-        self._gate(workspace, sha, rows["diff_reviewer"], data["checks"], lease)
+        self._gate(data, workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         draft = self._owned_remote(issue, data, {sha})
         policy = self.project.feedback
         snapshot = self.scm.feedback(draft, policy.review_bots)
@@ -1889,11 +1956,18 @@ class Delivery:
         data["ci"] = {"sha": sha, "status": snapshot.ci}
         if self.project.publication == "dry-run":
             data["feedback_preview"] = [asdict(f) for f in candidates.values()]
+            # Reconciliation replaced the display status; a preview must not leave it blocked.
+            if data.get("feedback_pending"):
+                if not data.get("error_code"):
+                    data.update(status="feedback", error=None)
+            elif data.get("error_code") != "WatchdogStatusFailed":
+                data.update(status="published", error=None, error_code=None)
             self.store.save_delivery(job_id, data, owner=lease.owner)
             return False
-        self._watchdog_statuses(job_id, issue, data, lease)
         data.pop("feedback_preview", None)
         receipts = data.setdefault("feedback_receipts", {})
+        self.store.save_delivery(job_id, data, owner=lease.owner)  # The next gate compares saved state.
+        self._watchdog_statuses(job_id, issue, data, lease)
         key = data.get("feedback_pending")
         if key and key not in candidates:
             # Close an interrupted verifier with the lease check; completed evidence stays intact.
@@ -1940,7 +2014,10 @@ class Delivery:
             workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease,
             baseline_guard=lambda: self._baseline_git(data, lease, "diff_reviewer"))
         self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
-        self._gate(workspace, sha, rows["diff_reviewer"], data["checks"], lease)
+        # An interrupted gate must resume with this verifier, never replace it.
+        receipts[key].update(evidence_id=verifier.evidence_id, model=verifier.model)
+        self.store.save_delivery(job_id, data, owner=lease.owner)
+        self._gate(data, workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         # Verify provider truth again after the agent turn, before invalidating any role inputs.
         draft = self._owned_remote(issue, data, {sha})
         fresh = self.scm.feedback(draft, policy.review_bots)
@@ -1953,8 +2030,7 @@ class Delivery:
                                        for f in fresh.findings):
             receipts[key]["status"] = "obsolete"
         elif approved(verifier.output or ""):
-            receipts[key].update(status="confirmed", verification=verifier.output,
-                                 evidence_id=verifier.evidence_id, model=verifier.model)
+            receipts[key].update(status="confirmed", verification=verifier.output)
             repairs = data.setdefault("repairs", [])
             if len(repairs) >= data["repair_limit"]:
                 receipts[key]["status"] = "exhausted"
@@ -1972,9 +2048,14 @@ class Delivery:
                 self.store.start_repair(job_id, proposed, lease.owner)
             except Exception:
                 # An error after a committed transaction must not restore the old receipt/roles.
-                saved = self.store.delivery(job_id)
-                data.clear()
-                data.update(saved)
+                message = "cannot reconcile repair admission"
+                try:
+                    lease.check()
+                except StageBlocked:
+                    raise
+                except Exception as failure:
+                    raise StateReconciliationError(message) from failure
+                self._reload(job_id, data, message)
                 raise
             data.clear()
             data.update(proposed)
@@ -2068,18 +2149,23 @@ class Delivery:
             self.store.save_delivery(job_id, data, owner=lease.owner)
             self._initial_failure(job_id, issue_number, data, lease, "checks", checks)
 
-    def _gate(self, workspace, sha, review, checks, lease):
+    def _gate(self, data, workspace, sha, review, checks, lease):
         lease.check()
         self.store.reconcile_model_identity(review.job_id, lease=(lease.job_id, lease.owner))
-        data = self.store.delivery(lease.job_id)
-        if data and data.get("autofix_fingerprint"):
+        self._check_saved(data, lease, "delivery gate")
+        # Cleared before returning, so the marker never spans a provider write.
+        with self._marked_git(data, lease, "delivery-gate"):
+            self._check_gate(data, workspace, sha, review, checks)
+
+    def _check_gate(self, data, workspace, sha, review, checks):
+        if data.get("autofix_fingerprint"):
             finding = self.store.finding(data["autofix_fingerprint"])
             self._autofix().check_diff(finding, workspace, data["base_sha"], sha)
         if self._head(workspace) != sha or review.input_sha != sha or checks["sha"] != sha:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
         if review.status != "completed" or not approved(review.output or "") or checks["status"] != "passed":
             raise StageBlocked("checks and exact-head approval are required", "PublicationBlocked")
-        if data and data.get("initial_repair") and not data.get("draft_url"):
+        if data.get("initial_repair") and not data.get("draft_url"):
             identity = data["initial_repair"].get("diff_inputs", {}).get(sha)
             if identity is not None and identity != self._diff_content(data, sha):
                 raise StageBlocked("diff content differs from its saved review input", "HeadMismatch")
@@ -2094,7 +2180,7 @@ class Delivery:
                 or any(conflicts(model, authors, api=True) for model in reviewers)):
             raise StageBlocked("publication requires verified independent model evidence", "ModelConflict")
         self._clean(workspace)
-        if data and data.get("autofix_fingerprint"):
+        if data.get("autofix_fingerprint"):
             if not finding or not self._autofix().repaired_receipt_valid(
                     checks.get("autofix_replay"), finding, workspace, sha):
                 raise StageBlocked("successful repaired-commit replay required; retry submit for this exact SHA",

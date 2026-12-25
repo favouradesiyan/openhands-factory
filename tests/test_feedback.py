@@ -375,7 +375,10 @@ def test_lease_expiry_during_snapshot_cannot_save_a_receipt(delivery, monkeypatc
     monkeypatch.setattr(scm, "feedback", feedback)
     with pytest.raises(StageBlocked, match="lease ownership lost"):
         submit(delivery)
-    assert store.delivery(old["job_id"]) == {k: v for k, v in old.items() if k != "job_id"}
+    # The entry gate saved and cleared its marker while the lease was still held.
+    kept = ("job_id", "updated_at")
+    assert {k: v for k, v in store.delivery(old["job_id"]).items() if k not in kept} == {
+        k: v for k, v in old.items() if k not in kept}
     assert len(agents.calls) == 4 and scm.pushes == 1
 
 
@@ -480,9 +483,12 @@ def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch,
     else:
         assert not result.get("repairs") and result["checks"]["status"] == "passed"
         assert row.status == "completed" and row.input_sha == result["reviewed_sha"]
+        assert result["feedback_receipts"][result["feedback_pending"]]["evidence_id"]
+    calls = list(agents.calls)
     result = submit(restart(delivery))
     assert result["status"] == "published" and len(result["repairs"]) == 1
     assert scm.pushes == 2
+    assert agents.calls == calls + ["implementer", "diff_reviewer"], "the verifier ran again"
 
 
 @pytest.mark.parametrize("old_status,receipt_matches,after_binding,proof_matches", [

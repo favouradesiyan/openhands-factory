@@ -97,8 +97,24 @@ before checking the branch, HEAD and clean tree for each incomplete stage. Dispa
 the clearing save. The caller must match durable state apart from the timestamp and boolean
 auth recovery after `SCMAuthRequired`. A conflict or uncertain opening stops before Git.
 This excludes Autofix and any publication history, including retained rows without a URL.
-Feedback, publication, finished-commit resume, repair admission and retry inspection still lack
-this protection. A local drain cannot confirm remote writes.
+Finished-commit resume, repair admission and retry inspection still lack this protection. A local
+drain cannot confirm remote writes.
+
+Every publication gate saves a pending `delivery-gate` marker before its first Git command and clears it
+before returning: at final approval, before the publication intent, before each push, draft write and
+watchdog status, at feedback entry and after the feedback verifier. The working record must equal the
+saved one first, so callers save their own changes before the gate. The marker never spans a provider
+write. After a failed clear, the coordinator checks ownership and reads the delivery again. Only a marker
+that is still saved permits failure recording; anything else raises `StateReconciliationError` and
+writes nothing more.
+
+A settled draft has a valid recorded number, a completed exact-commit review, passing checks and no
+active repair or publication intent. This is derived from saved evidence, not stored. Whatever error or
+reconciliation changed its displayed status, it resumes through feedback and watchdog handoff and is not
+published again. Published Autofix keeps its saved base here even if its draft URL is missing; the URL is
+restored only from the exact recorded, owned draft. The feedback verifier's evidence ID and model are
+saved before the gate that follows it. A resume reuses that result or refuses, and never runs a
+replacement.
 
 When failure recording is uncertain, `StateReconciliationError` carries a sanitized diagnostic
 through lease cleanup and stops polling. Cleanup also preserves an explicit `LeaseLost`.

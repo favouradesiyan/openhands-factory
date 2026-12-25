@@ -549,10 +549,25 @@ delivery record stops the check before Git. Restore state access and inspect the
 before retrying. A feature worker reporting uncertainty blocks further feature ticks when the
 scheduler can save that stop.
 
-This protection excludes zero-budget work, Autofix, retained draft or repair history, publication
-and feedback gates, finished-commit resume, repair admission and retry inspection. Helpers can
-still outlive those commands. Local attestation cannot resolve remote publication uncertainty.
-Keep unattended recovery paused.
+This protection excludes zero-budget work, Autofix, retained draft or repair history,
+finished-commit resume, repair admission and retry inspection. Helpers can still outlive those
+commands. Local attestation cannot resolve remote publication uncertainty. Keep unattended recovery
+paused.
+
+A `delivery-gate` item covers the HEAD, diff, evidence and cleanliness check before approval,
+publication, each watchdog status and each feedback decision, for every kind of delivery. After a drain,
+run `submit`. Completed agents, acknowledged statuses and finished pushes are not repeated:
+
+| Interrupted | What `submit` does |
+|---|---|
+| Before publication settled | Repeats the gate and continues from the saved approval or exact intent |
+| After publication, at a watchdog status or feedback entry | Continues with feedback and only the missing statuses |
+| After the feedback verifier | Reuses its saved result, reads the finding again and admits at most one repair |
+
+An already settled draft also continues this way after an ordinary error such as `SCMFailed`. It is not
+updated again. If `publication` is now `dry-run`, `submit` records a preview and restores the
+`published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
+repaired-commit check of an Autofix delivery, is not covered.
 
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before
