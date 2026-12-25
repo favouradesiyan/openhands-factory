@@ -614,7 +614,7 @@ def test_saved_unverified_model_cannot_pass_publication_or_feedback_gate(deliver
     with store.db:
         store.db.execute("UPDATE stages SET models=NULL, model=NULL WHERE stage='diff_reviewer'")
     result = submit(delivery)
-    assert result["error_code"] == "ModelConflict"
+    assert result["error_code"] == "PublicationBlocked"  # Refused before cached stage execution.
     assert not result.get("repairs") and scm.pushes == 1 and scm.updates == 0
 
 

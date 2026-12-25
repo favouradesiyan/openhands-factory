@@ -418,12 +418,14 @@ class Coordinator:
                              "requested_model": requested[1], "usage": result.metadata}, lease=lease)
                         return next(r for r in self.store.stages(job_id) if r.stage == stage)
                     except Exception as failure:
-                        if getattr(failure, "code", None) == "LeaseLost":
-                            raise
+                        if isinstance(lease, manual.ManualLease) or getattr(failure, "code", None) == "LeaseLost":
+                            raise  # Manual completion already has its own owned checkpoint recovery.
                         # Completion may have committed: blocking it would destroy the checkpoint.
                         raise StateReconciliationError("cannot confirm stage completion; inspect durable state "
                                                        "before retrying") from failure
                 except BaseException as exc:
+                    if isinstance(exc, StateReconciliationError) or getattr(exc, "code", None) == "LeaseLost":
+                        raise
                     cause = exc
                     if isinstance(exc, ProviderFailure):
                         exc = safe_failure(cause, name)

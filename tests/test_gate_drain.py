@@ -908,3 +908,36 @@ def test_handled_feedback_completion_failure_keeps_checkpoint(handoff, monkeypat
     assert result["status"] == "published" and not result["error_code"], result
     assert env[3].calls == calls + REPAIR
     assert len(result["repairs"]) == 1 and writes(env)[:3] == (2, 1, 1)
+
+
+def test_completion_uncertainty_bypasses_later_ownership_failure(handoff, monkeypatch):
+    from oh_factory.lease import Lease
+    env = handoff
+    arrive(env, 'after-verifier')
+    complete, check = env[1].complete, Lease.check
+    armed = {'read': False}
+    with monkeypatch.context() as patch:
+        def completed(job, *args, **kwargs):
+            result = complete(job, *args, **kwargs)
+            if ':feedback:' in job:
+                armed['read'] = True
+                raise sqlite3.OperationalError('lost completion acknowledgement')
+            return result
+        def checked(self):
+            if armed['read']:
+                armed['read'] = False
+                raise sqlite3.OperationalError('ownership read unavailable')
+            return check(self)
+        patch.setattr(env[1], 'complete', completed)
+        patch.setattr(Lease, 'check', checked)
+        with pytest.raises(StateReconciliationError, match='completion'):
+            submit(env)
+    assert armed['read'], 'an uncertain completion must bypass further ownership reads'
+    saved = env[1].delivery(JOB)
+    receipt = saved['feedback_receipts'][saved['feedback_pending']]
+    row, = env[1].stages(f"{JOB}:feedback:{saved['feedback_pending']}")
+    assert row.status == 'completed' and row.evidence_id == receipt['evidence_id']
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result['status'] == 'published' and not result['error_code'], result
+    assert env[3].calls == calls + REPAIR
