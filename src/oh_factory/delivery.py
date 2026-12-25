@@ -1583,7 +1583,7 @@ class Delivery:
                         data.setdefault("repair_limit", p.feedback.max_repairs)
                 data.update(status="blocked" if data.get("repair") else "published",
                             error_code="VerificationRequired", error="fresh discovery evidence is required")
-                self.store.save_delivery(job_id, data, owner=lease.owner, expected=admitted)
+                self._save_feedback_receipt(job_id, data, lease, admitted)
                 return
             if self._autofix()._complete(finding) and finding["source_sha"] == data["base_sha"]:
                 if data.get("draft_url") and data.get("autofix_evidence_id") != finding["evidence"]["evidence_id"]:

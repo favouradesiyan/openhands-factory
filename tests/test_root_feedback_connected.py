@@ -196,3 +196,46 @@ def test_legacy_feedback_refusal_preserves_new_limit(autofix, monkeypatch):
     except StateReconciliationError:
         pass
     assert changed and factory.store.delivery(job) == changed[-1]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_unknown_legacy_feedback_save_preserves_newer_record(autofix, monkeypatch, committed):
+    from test_autofix_recovery import legacy_proof
+    factory, _, scm, _, _ = autofix
+    found, number = ready(autofix, discover_one(autofix))
+    result = factory.c.submit("demo", number)
+    assert result["status"] == "published", result
+    legacy_proof(factory, found["fingerprint"])
+    job = result["job_id"]
+    saved = factory.store.delivery(job)
+    saved["repair_limit"] = 2
+    factory.store.save_delivery(job, saved)
+    factory.p.feedback.review_bots = {"qodo[bot]": 42}
+    receipt = finding((None, None, scm))
+    scm.findings = [receipt]
+    save, changed = factory.store.save_delivery, []
+
+    def saving(job_id, data, **kwargs):
+        if data.get("error_code") == "VerificationRequired" and kwargs.get("expected") and not changed:
+            if committed:
+                save(job_id, data, **kwargs)
+            newer = factory.store.delivery(job)
+            newer["repair_limit"] = 0
+            with factory.store.db:
+                factory.store.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(newer), job))
+            changed.append(copy.deepcopy(newer))
+            raise sqlite3.OperationalError("fixture unconfirmed legacy feedback save")
+        return save(job_id, data, **kwargs)
+
+    monkeypatch.setattr(factory.store, "save_delivery", saving)
+    before = scm.pushes, scm.updates
+    with pytest.raises(StateReconciliationError, match="cannot confirm feedback receipt save"):
+        factory.c.submit("demo", number)
+    assert len(changed) == 1
+    assert factory.store.delivery(job) == changed[0]
+    if committed:
+        assert changed[0]["feedback_pending"] == receipt.key
+        assert changed[0]["feedback_receipts"][receipt.key]["status"] == "verifying"
+    else:
+        assert receipt.key not in changed[0].get("feedback_receipts", {})
+    assert (scm.pushes, scm.updates) == before
