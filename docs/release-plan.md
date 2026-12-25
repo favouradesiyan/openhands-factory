@@ -35,6 +35,10 @@ from 0.0.1, an isolated `fix` proposes 0.0.2, `feat` proposes 0.1.0, and a break
 Keep commits and squash titles Conventional Commit compliant. Verify this policy against the selected
 pin rather than assuming its defaults.
 
+The tested v5.0.4 Python strategy also proposes a patch release for an isolated `docs:` or `perf:` commit.
+Retain those upstream defaults unless a maintainer chooses and tests a different upstream configuration
+before setup. An isolated non-breaking `refactor`, `test`, `build`, `ci` or `chore` commit proposes no release.
+
 ## Supervised workflow
 
 Use maintainer-only manual dispatch for both modes, with no push trigger and no automatic merge:
@@ -76,6 +80,10 @@ existing tag/release against the recorded merge result, using the same upstream 
 automatically delete or move an existing public tag. If the pin and native controls cannot support the
 single-candidate procedure, leave Publish disabled rather than adding a custom publisher.
 
+Check the actual target of an existing tag even when upstream reports success. Upstream may publish
+several eligible merged release PRs in one invocation, and a failed invocation may still publish one
+candidate before reporting another candidate's error. Inspect every candidate's tag and release before retrying.
+
 ## Credentials and CI
 
 For the first implementation, use a maintainer-provisioned, repository-scoped, expiring fine-grained PAT
@@ -84,7 +92,11 @@ required by the upstream Action. Satisfy any repository/organization approval an
 The publish credential becomes available only after that run's approval. Workflow `GITHUB_TOKEN`
 permissions remain read-only; it is not an Action-token fallback. Missing credentials must stop before
 the Action runs, and denied authorization must stop it. No desktop credential export or Workflows write
-permission is needed. A future App migration needs supported per-run installation-token minting.
+permission is planned. Before Publish, compare the release target's workflow files with the default
+branch. If they differ, stop: GitHub may require Workflows write for that target. Resolve the target or
+credential policy through a separate maintainer review; do not automatically broaden token grants.
+See GitHub's [release creation permission rules](https://docs.github.com/en/rest/releases/releases#create-a-release).
+A future App migration needs supported per-run installation-token minting.
 
 The explicit token is needed so generated or updated release PRs trigger CI; events created using the
 repository `GITHUB_TOKEN` ordinarily do not start another workflow. The Action's
@@ -111,7 +123,36 @@ push event. Keep token grants distinct from the workflow's own
 - Observe real CI on release PR creation and a subsequent bot update; independently review the final
   workflow/configuration/docs and the exact release PR head before merging.
 
-These checks have **not** been completed by writing this plan. The implementation must extend
+The offline observations below do not complete these activation checks. The implementation must extend
 [contributing](contributing.md), [security](security.md) and [troubleshooting](troubleshooting.md) with the
 actual setup, secret rotation, approval, validation and failure-recovery steps. Package-registry
 publication requires a separate explicit scope and configuration.
+
+## Offline verification — 25 December 2026
+
+A credential-free fixture exercised the shipped `dist/index.js` from
+[Release Please Action v5.0.4](https://github.com/googleapis/release-please-action/tree/27f1e904f8f8f51ba798e71484ab92895a74d0dc),
+commit `27f1e904f8f8f51ba798e71484ab92895a74d0dc`, with its locked Release Please 17.13.1 dependency.
+Rebuilding from the lock produced a byte-identical entry-point bundle. Twenty-one scenarios passed on
+Node 24.24.0, 22.23.2 and 26.5.0; an independent Node 24 rerun passed too. Source review confirmed that
+upstream calculated versions and file updates; the GitHub stand-in only supplied API responses and
+stored requested writes. The macOS runs used cleared environments, temporary homes and kernel network denial.
+
+- With no tags, an empty manifest and the explicit override, fix, feature and breaking histories all
+  proposed exactly 0.0.1 and updated both version declarations, the root manifest and changelog. The
+  Python strategy found `src/oh_factory/__init__.py` without an extra-file updater.
+- After publishing the first tag and removing the override, the three version examples above passed.
+  Leaving the override proposed 0.0.1 again. With the first PR's pending label removed by hand,
+  preparing with manifest 0.0.1 but no first tag counted older commits again; normally upstream opens
+  nothing while that merged release PR remains unpublished. Finish the first publication before another Prepare.
+- Prepare created no tags or releases. Publish targeted the release PR's merge commit even after an
+  unrelated main commit, and a repeated successful Publish was a no-op.
+- Multiple eligible candidates, partial publication and an existing tag on the wrong commit confirmed
+  the need for the manual checks above. GitHub ignores `target_commitish` when a tag already exists;
+  upstream did not validate that tag's target in the simulated case.
+
+This is simulated GitHub evidence for short, linear squash histories, not live CI, credentials, native
+environment restrictions, concurrency, approval or shutdown acceptance. No release workflow, release PR,
+tag or release was created. Reverify the pin and these behaviors at implementation time. The executable
+fixture, exact inputs, public results and independent review are retained in the operator's validation
+artifacts under `~/.openhands/factory/validation/20261225-release-upstream-fixture/`.
