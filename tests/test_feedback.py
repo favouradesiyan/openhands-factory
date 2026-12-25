@@ -249,8 +249,8 @@ def test_restart_reuses_receipts_budget_roles_and_publication_intent(delivery, m
             m.setattr(store, "complete", complete)
         elif boundary == "admission":
             original = store.start_repair
-            def admit(*args):
-                original(*args)
+            def admit(*args, **kwargs):
+                original(*args, **kwargs)
                 crash()
             m.setattr(store, "start_repair", admit)
         elif boundary == "push":
@@ -425,39 +425,41 @@ def test_new_head_after_crashed_repair_review_cannot_reuse_approval(delivery, mo
     assert reviewed != git(Path(data["workspace"]), "rev-parse", "HEAD")
 
 
-def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
+def test_admission_receipt_and_role_invalidation_are_atomic(delivery, monkeypatch):
     import sqlite3
     publish(delivery)
     cfg, store, scm, agents, c = delivery
     job = "demo:issue-3"
-    data = store.delivery(job)
-    f = finding(delivery)
-    data.update(feedback_pending=f.key, feedback_receipts={f.key: {"finding": {}, "status": "verifying"}})
-    store.save_delivery(job, data)
+    scm.findings = [finding(delivery)]
+    proposals = []
+
+    def propose(job_id, proposed, owner, **kwargs):
+        proposals.append(proposed)
+        raise StageBlocked("fixture stops before admission", "Refused")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "start_repair", propose)
+        assert submit(delivery)["error_code"] == "Refused"
+    data, = proposals
     saved = store.delivery(job)
     old_review = store.stages(job)[-1]
     assert store.claim(job, "worker", 60)
-    data["feedback_receipts"][f.key]["status"] = "confirmed"
-    data.update(repair={"receipt": f.key, "prior_checks": data.pop("checks"), "from_sha": old_review.input_sha,
-                        "prior_review_evidence": old_review.evidence_id}, repairs=[{"receipt": f.key}])
-    data.pop("feedback_pending")
     with store.db:
         store.db.execute("CREATE TEMP TRIGGER fail_admission BEFORE UPDATE ON deliveries "
                          "BEGIN SELECT RAISE(ABORT, 'simulated crash'); END")
     with pytest.raises(sqlite3.IntegrityError, match="simulated crash"):
-        store.start_repair(job, data, "worker")
+        store.start_repair(job, data, "worker", expected=saved)
     assert store.delivery(job) == saved
     assert store.stages(job)[-1] == old_review
     with store.db:
         store.db.execute("DROP TRIGGER fail_admission")
-    store.start_repair(job, data, "worker")
+    store.start_repair(job, data, "worker", expected=saved)
     assert store.stages(job)[-1].status == "pending"
     reopened = StateStore(cfg.state_db)
     assert reopened.contributing_models(job, "diff_reviewer") == []
     assert reopened.contributing_models(job, "implementer") == ["implementation-model"]
     reopened.close()
     with pytest.raises(StageBlocked, match="already consumed"):
-        store.start_repair(job, data, "worker")
+        store.start_repair(job, data, "worker", expected=saved)
     assert len(store.delivery(job)["repairs"]) == 1
     store.release(job, "worker")
 
@@ -469,9 +471,9 @@ def test_admission_error_cannot_persist_half_a_transition(delivery, monkeypatch,
     scm.findings = [finding(delivery)]
     repair(delivery)
     admit = store.start_repair
-    def fail(*args):
+    def fail(*args, **kwargs):
         if after_commit:
-            admit(*args)
+            admit(*args, **kwargs)
         raise RuntimeError("admission interrupted")
     with monkeypatch.context() as m:
         m.setattr(store, "start_repair", fail)
@@ -507,8 +509,8 @@ def test_parent_admitted_repair_restarts_with_discarded_review_only(
     repair(delivery)
     admit = store.start_repair
     bind = store.bind_input
-    def parent_admission(*args):
-        admit(*args)
+    def parent_admission(*args, **kwargs):
+        admit(*args, **kwargs)
         # Exact persisted difference in 56dfeb5: discarded review ledger was SQL NULL.
         with store.db:
             store.db.execute("UPDATE stages SET models=NULL,status=? WHERE job_id=?"
@@ -684,8 +686,8 @@ def interrupted_repair(delivery, monkeypatch):
     scm.findings = [finding(delivery)]
     repair(delivery)
     original = store.start_repair
-    def interrupted(*args):
-        original(*args)
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
         raise RuntimeError("interrupted after durable repair reservation")
     with monkeypatch.context() as m:
         m.setattr(store, "start_repair", interrupted)
@@ -704,7 +706,7 @@ def test_tick_resumes_committed_repair_once_without_new_reservation(delivery, mo
         calls.append(args)
         return original(self, *args, **kwargs)
     monkeypatch.setattr(Delivery, "submit", observe)
-    monkeypatch.setattr(store, "start_repair", lambda *args: pytest.fail("receipt must not be consumed twice"))
+    monkeypatch.setattr(store, "start_repair", lambda *args, **kwargs: pytest.fail("receipt must not be consumed twice"))
     result = c.tick("demo", scm)
     assert result["status"] == "published" and len(result["repairs"]) == 1
     assert result["repairs"][0]["receipt"] == blocked["repair"]["receipt"]

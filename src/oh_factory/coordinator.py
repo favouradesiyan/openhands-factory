@@ -194,7 +194,7 @@ class Coordinator:
                       independent_from=None, require_independent=False, lease=None,
                       executor_factory=None, require_effective_model=False, discovery_retry=False,
                       independent_conversation=None, discovery_metadata=None, code_review=False,
-                      baseline_guard=nullcontext, _baseline_failure=None):
+                      baseline_guard=nullcontext, _baseline_failure=None, _dispatch=None):
         # Reconciliation may fail before ownership is established (including a
         # database lock timeout); such failures must never write terminal state.
         ownership = _ownership(lease)
@@ -204,7 +204,8 @@ class Coordinator:
                                        independent_from, require_independent, lease,
                                        executor_factory, require_effective_model, discovery_retry,
                                        independent_conversation, discovery_metadata, code_review,
-                                       baseline_guard=baseline_guard, _baseline_failure=_baseline_failure)
+                                       baseline_guard=baseline_guard, _baseline_failure=_baseline_failure,
+                                       _dispatch=_dispatch)
         except StateReconciliationError:
             raise
         except BaseException as exc:
@@ -221,20 +222,23 @@ class Coordinator:
                 self.store.block_run(job_id, stage, code, error,
                                      no_retained_work=getattr(exc, "no_retained_work", False),
                                      lease=ownership,
-                                     baseline_after_attempt=_baseline_failure[0] if _baseline_failure else None)
+                                     baseline_after_attempt=_baseline_failure[0] if _baseline_failure else None,
+                                     dispatch=_dispatch,
+                                     dispatch_no_contribution=getattr(exc, "dispatch_no_contribution", False))
             except Exception as failure:
                 if isinstance(lease, manual.ManualLease) and getattr(failure, "code", None) != "LeaseLost":
                     raise StateReconciliationError("cannot confirm manual failure checkpoint") from failure
-                if not _baseline_failure or getattr(failure, "code", None) == "LeaseLost":
+                if not (_baseline_failure or _dispatch) or getattr(failure, "code", None) == "LeaseLost":
                     raise
-                raise StateReconciliationError("cannot confirm baseline block") from failure
+                raise StateReconciliationError(f"cannot confirm {'baseline' if _baseline_failure else 'failed stage'} "
+                                               f"block after {code}") from failure
             raise
 
     def _execute_stage(self, project_name, job_id, stage, prompt, workspace,
                        independent_from=None, require_independent=False, lease=None,
                        executor_factory=None, require_effective_model=False, discovery_retry=False,
                        independent_conversation=None, discovery_metadata=None, code_review=False,
-                       baseline_guard=nullcontext, _baseline_failure=None):
+                       baseline_guard=nullcontext, _baseline_failure=None, _dispatch=None):
         row = next(r for r in self.store.stages(job_id) if r.stage == stage)
         forbidden = set(independent_from if isinstance(independent_from, (list, set, tuple))
                         else [independent_from]) if require_independent else set()
@@ -320,13 +324,13 @@ class Coordinator:
             if (require_independent and not defer_assignment
                     and conflicts(model, forbidden, api=True)):
                 last_error = StageBlocked(f"{name}: candidate conflicts with author model(s)", "ModelConflict")
-                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership)
+                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership, dispatch=_dispatch)
                 continue
             circuit = self.store.circuit(name)
             if circuit:
                 last_error = StageBlocked(f"{name}: unavailable until {circuit['unavailable_until']} "
                                           f"({circuit['reason']})", "ProfileUnavailable")
-                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership)
+                self.store.fallback(job_id, stage, name, str(last_error), lease=ownership, dispatch=_dispatch)
                 continue
             # API per-call fallback belongs to the SDK, never this stage loop.
             retries = profile.num_retries if isinstance(profile, AcpProfile) else 0
@@ -463,13 +467,13 @@ class Coordinator:
                                     raise
                         raise exc
                     if hasattr(exc, "stage_metadata"):
-                        self._record_metadata(job_id, stage, name, exc.stage_metadata, lease=lease)
+                        self._record_metadata(job_id, stage, name, exc.stage_metadata, lease=lease, dispatch=_dispatch)
                         if exc.stage_metadata.get("contributed") is False:
                             no_retained_work = True
                     elif entered:
                         # An entered executor without evidence may have changed the tree: checkpoint
                         # the unknown author before any retry or fallback can replace this attempt.
-                        self.store.stage_metadata(job_id, stage, {"model": None}, lease=lease)
+                        self.store.stage_metadata(job_id, stage, {"model": None}, lease=lease, dispatch=_dispatch)
                     exc.no_retained_work = no_retained_work
                     if not isinstance(exc, Exception):
                         raise
@@ -478,7 +482,8 @@ class Coordinator:
                         if (executor is None and getattr(exc, "code", None) == "ApiKeyMissing"
                                 and (dispatch_no_contribution or not governed)):
                             last_error = exc
-                            self.store.fallback(job_id, stage, name, f"ApiKeyMissing: {exc}", lease=ownership)
+                            self.store.fallback(job_id, stage, name, f"ApiKeyMissing: {exc}", lease=ownership,
+                                                dispatch=_dispatch)
                             break
                         raise exc
                     provider = isinstance(exc, ProviderFailure)
@@ -495,7 +500,8 @@ class Coordinator:
                         message = "uncertain writer must drain before retry or fallback"
                         if until is not None:
                             try:
-                                self.store.trip_circuit(job_id, stage, name, exc.code, until, lease=ownership)
+                                self.store.trip_circuit(job_id, stage, name, exc.code, until, lease=ownership,
+                                                        dispatch=_dispatch)
                             except Exception as write_error:
                                 if getattr(write_error, "code", None) == "LeaseLost":
                                     raise
@@ -520,10 +526,10 @@ class Coordinator:
                     try:
                         if retryable:
                             self.store.log_attempt(job_id, stage, "retry", detail, lease=ownership,
-                                                   clean_retry=clean_retry)
+                                                   clean_retry=clean_retry, dispatch=_dispatch)
                         else:
                             self.store.fallback(job_id, stage, name, f"{exc.code}: {exc}", until,
-                                                code=exc.code, lease=ownership, clean_retry=clean_retry)
+                                                code=exc.code, lease=ownership, clean_retry=clean_retry, dispatch=_dispatch)
                     except Exception as failure:
                         if not enrolled or getattr(failure, "code", None) == "LeaseLost":
                             raise
@@ -560,11 +566,11 @@ class Coordinator:
         if require_independent and (not models or any(conflicts(m, forbidden, api=True) for m in models)):
             raise StageBlocked("saved review lacks independent effective-model evidence", "ModelConflict")
 
-    def _record_metadata(self, job_id, stage, name, metadata, *, lease=None):
+    def _record_metadata(self, job_id, stage, name, metadata, *, lease=None, dispatch=None):
         for fallback in metadata.get("fallbacks", []):
             self.store.fallback(job_id, stage, name,
-                                f"{fallback['reason']} -> {fallback['profile']}", lease=lease)
-        self.store.stage_metadata(job_id, stage, metadata, lease=lease)
+                                f"{fallback['reason']} -> {fallback['profile']}", lease=lease, dispatch=dispatch)
+        self.store.stage_metadata(job_id, stage, metadata, lease=lease, dispatch=dispatch)
 
     @staticmethod
     def _wait(delay, lease):

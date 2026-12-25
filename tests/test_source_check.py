@@ -314,9 +314,9 @@ def test_other_operation_cannot_settle_a_historical_baseline(delivery, expire, m
 def operations(monkeypatch):
     seen, original = [], Delivery._marked_git
 
-    def marked(self, data, lease, operation, author_finished=False):
+    def marked(self, data, lease, operation, **kwargs):
         seen.append(operation)
-        return original(self, data, lease, operation, author_finished)
+        return original(self, data, lease, operation, **kwargs)
     monkeypatch.setattr(Delivery, "_marked_git", marked)
     return seen
 

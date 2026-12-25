@@ -505,9 +505,9 @@ def test_unreadable_repair_admission_writes_nothing(handoff, monkeypatch, fault,
     def broken(*args):
         raise sqlite3.OperationalError("PRIVATE")
     with monkeypatch.context() as patch:
-        def failing(*args):
+        def failing(*args, **kwargs):
             if committed:
-                admit(*args)
+                admit(*args, **kwargs)
             seen.append(evidence(env))
             patch.setattr(*((store, "delivery") if fault == "unreadable" else (Lease, "check")), broken)
             raise sqlite3.OperationalError("PRIVATE")
@@ -1078,8 +1078,8 @@ def test_resumed_repair_refuses_changed_confirmed_finding(handoff, monkeypatch):
     arrive(env, "after-verifier")
     admit = env[1].start_repair
     with monkeypatch.context() as patch:
-        def admitted(*args):
-            admit(*args)
+        def admitted(*args, **kwargs):
+            admit(*args, **kwargs)
             raise KeyboardInterrupt
         patch.setattr(env[1], "start_repair", admitted)
         with pytest.raises(KeyboardInterrupt):

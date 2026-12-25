@@ -203,6 +203,8 @@ manifest field or budget. The pending receipt's existing `evidence_id` and `mode
 | Git timeout | A new marker with the exact subcommand, if that save commits |
 | Clear rolled back, confirmed by a new read | The marker stays. The original code and the clearing failure class are recorded |
 | Clear saved, record unreadable or different | `StateReconciliationError` with the original code. Nothing else is written |
+| Record changed after the precheck | `StateReconciliationError` before gate Git. The newer record stays |
+| Record changed during Git, or before the refusal is recorded | `StateReconciliationError`, with the refusal's code if there was one. The newer record and marker stay |
 
 After a saved clear there may be no marker, and none is claimed. Writing one back could overwrite newer
 state, so the coordinator does not try.

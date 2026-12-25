@@ -45,7 +45,7 @@ def test_admission_compares_pending_evidence(delivery, monkeypatch, change):
     start = store.start_repair
     before = []
 
-    def changed(job, proposed, owner):
+    def changed(job, proposed, owner, **kwargs):
         saved = store.delivery(job)
         if change == "receipt":
             saved["feedback_receipts"][saved["feedback_pending"]]["model"] = "changed"
@@ -53,7 +53,7 @@ def test_admission_compares_pending_evidence(delivery, monkeypatch, change):
             saved["checks"].update(commands=[], results=[])
         store.save_delivery(job, saved, owner=owner)
         before.append((saved, store.stages(job)))
-        start(job, proposed, owner)
+        start(job, proposed, owner, **kwargs)
 
     monkeypatch.setattr(store, "start_repair", changed)
     calls = list(agents.calls)

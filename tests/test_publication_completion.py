@@ -281,8 +281,8 @@ def test_saved_base_discovery_needs_the_same_proof(autofix, monkeypatch, change)
     scm.findings = [bot_receipt(f, scm, "selected")]
     admit = f.store.start_repair
 
-    def interrupted(*args):
-        admit(*args)
+    def interrupted(*args, **kwargs):
+        admit(*args, **kwargs)
         raise RuntimeError("after durable reservation")
     with monkeypatch.context() as patch:
         patch.setattr(f.store, "start_repair", interrupted)

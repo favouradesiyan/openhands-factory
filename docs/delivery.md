@@ -572,8 +572,12 @@ identity and contributors must match the completed attempt and event. The return
 match the output digest saved at completion. Both initial review decisions are checked before recording
 progress or spending a repair round. Each publication gate reloads the review and requires it to
 match the approval used to prepare the write. Feedback verifier completion and its parent receipt
-commit together. The coordinator rereads that receipt after the verifier finishes. Repair admission
-compares the selected receipt and prior checks again inside the transaction that spends the round. An enrolled planner
+commit together. The coordinator rereads that receipt after the verifier finishes. Inside the transaction
+that spends the round, repair admission compares the selected receipt and prior checks again, and requires
+the current verifier and prior review to match their completed attempts, finish events, output digests and the
+text it read. It also requires the rest of the saved delivery, including the repair limit, to be unchanged and
+otherwise stops with `StateReconciliationError`. Changed proof returns `FeedbackConflict` without spending a round or resetting a stage; after the
+proof is restored, `submit` reuses the verifier result. An enrolled planner
 or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
 resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
 committed. An uncertain
@@ -600,10 +604,12 @@ skips both staging and commit helpers entirely and requires that exact HEAD and 
 leaves HEAD, the index, the extra files and the completed evidence as they are; move the files aside or
 restore the saved HEAD, then run `submit`.
 
-Completion is the only operation that settles a planner or reviewer dispatch. A successful response
+Successful planner or reviewer completion settles its own dispatch. A successful response
 reloads that durable record; only the exact dispatch captured before the invocation can settle, including
 when one invocation needed several provider attempts. A changed dispatch blocks even the baseline
-marker and checkout reset before an ACP retry. Returning an
+marker and checkout reset before an ACP retry. A failed enrolled stage follows the same rule under either
+`partial_work` policy: it settles only its own dispatch, together with the stage, and records nothing if the
+saved dispatch changed. Returning an
 already completed stage does not settle another stage's pending dispatch. Any completed verifier attempt
 or finish event in history requires matching current completion and parent receipt proof, even if a partial restore moved
 the current row to an earlier attempt. A failed reload after initial repair admission stops with
