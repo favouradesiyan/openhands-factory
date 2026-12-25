@@ -14,7 +14,7 @@ from oh_factory.delivery import Delivery
 from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.scm import git
 from test_autofix import autofix  # noqa: F401
-from test_autofix_recovery import reopen
+from test_autofix_recovery import reopen, legacy_proof
 from test_autofix_repaired_commit import prepared
 from test_delivery import delivery, enable, submit  # noqa: F401
 from test_feedback import finding, repair, restart
@@ -426,7 +426,7 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -444,6 +444,8 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             "attempt-number": [CHILD.format("attempts=attempts+1")],
             "attempt-sha": [], "attempt-model": [], "attempt-detail": [],
             "completion-event": ["DELETE FROM stage_events WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
+            "event-model": ["UPDATE stage_events SET data=json_set(data,'$.model','other')"
+                            " WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [],
         }[change]:
             env[1].db.execute(statement)
@@ -622,3 +624,49 @@ def test_clear_read_does_not_promote_auth_recovery(handoff, monkeypatch):
         submit(handoff)
     assert fault.later == []
     assert handoff[1].delivery(JOB)["auth_recovery"] is False
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_tick_missing_reviewed_sha_reports_refusal(handoff, monkeypatch, marked):
+    env = handoff
+    assert submit(env)["status"] == "published"
+    env[0].projects["demo"].watchdog_statuses = False
+    if marked:
+        crash(env, monkeypatch, 1)
+    data = env[1].delivery(JOB)
+    del data["reviewed_sha"]
+    env[1].save_delivery(JOB, data)
+    calls, written = list(env[3].calls), writes(env)
+    result = env[-1].tick("demo", env[2])
+    assert result["error_code"] == (DRAIN if marked else "PublicationBlocked")
+    assert env[3].calls == calls and writes(env) == written
+
+
+@pytest.mark.parametrize("command", ["submit", "tick"])
+def test_legacy_autofix_gate_marker_prevents_intake_git(autofix, monkeypatch, command):
+    factory, discovered, number = prepared(autofix)
+    result = factory.c.submit("demo", number)
+    assert result["status"] == "published"
+    with monkeypatch.context() as patch:
+        at_gate(patch, 1, interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            factory.c.submit("demo", number)
+    legacy_proof(factory, discovered["fingerprint"])
+    factory.p.watchdog_statuses = True
+    before = factory.store.delivery(result["job_id"])
+    calls, scm = list(autofix[3].calls), autofix[2]
+    writes_before = scm.pushes, scm.creates
+    workspace, run = Path(before["workspace"]), subprocess.run
+    def watch(args, *rest, **kwargs):
+        if args[0] == "git" and Path(kwargs.get("cwd") or ".") == workspace:
+            pytest.fail(f"successor ran checkout Git: {args}")
+        return run(args, *rest, **kwargs)
+    monkeypatch.setattr(subprocess, "run", watch)
+    with pytest.raises(StageBlocked) as error:
+        if command == "submit":
+            factory.c.submit("demo", number)
+        else:
+            factory.c.tick("demo", scm)
+    assert error.value.code == DRAIN
+    assert factory.store.delivery(result["job_id"]) == before
+    assert autofix[3].calls == calls and (scm.pushes, scm.creates) == writes_before

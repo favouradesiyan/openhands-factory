@@ -565,7 +565,9 @@ run `submit`. Completed agents, acknowledged statuses and finished pushes are no
 | After the feedback verifier | Reuses its saved result, reads the finding again and admits at most one repair |
 
 An already settled draft also continues this way after an ordinary error such as `SCMFailed`. It is not
-updated again. If `publication` is now `dry-run`, `submit` records a preview and restores the
+updated again. Feedback retains the check commands recorded at publication; a new repair runs the
+current configured commands. Watchdog handoff and authentication recovery still require evidence for
+the current commands. If `publication` is now `dry-run`, `submit` records a preview and restores the
 `published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
 repaired-commit check of an Autofix delivery, is not covered.
 

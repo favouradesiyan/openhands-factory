@@ -25,7 +25,7 @@ from .scm import GitTimeout, git, require_draft_number, validate_draft, validate
 
 
 RESTART_WITH_FRESH_EVIDENCE = ("CheckFailed", *AUTH_ERRORS)
-INTAKE_INFRASTRUCTURE_ERRORS = {"SCMAuthRequired", "SCMFailed", "GitFailed", "DependencyUnavailable"}
+INTAKE_INFRASTRUCTURE_ERRORS = {"SCMAuthRequired", "SCMFailed", "GitFailed", "DependencyUnavailable", "WorkspaceDrainRequired"}
 
 
 def issue_snapshot(issue):
@@ -67,7 +67,7 @@ class Delivery:
         from .autofix import AutofixFactory
         return AutofixFactory(self.c, self.name, delivery=self)
 
-    def _review_checkpoint(self, data, job_id):
+    def _review_checkpoint(self, data, job_id, *, current_commands=True):
         rows = {r.stage: r for r in self.store.stages(job_id)}
         review = rows.get("diff_reviewer")
         checks = data.get("checks", {})
@@ -76,7 +76,8 @@ class Delivery:
                     and review and review.status == "completed" and review.evidence_id
                     and approved(review.output or "") and review.input_sha
                     and checks.get("status") == "passed" and checks.get("sha") == review.input_sha
-                    and checks.get("commands") == self.project.checks
+                    and (checks.get("commands") == self.project.checks if current_commands
+                         else isinstance(checks.get("commands"), list))
                     and data.get("reviewed_sha", review.input_sha) == review.input_sha)
 
     def _settled_draft(self, job_id, data):
@@ -84,7 +85,8 @@ class Delivery:
         number = data.get("draft_number")
         return (type(number) is int and number > 0 and bool(data.get("reviewed_sha"))
                 and not data.get("repair") and not data.get("publication_intent")
-                and self._review_checkpoint(data, job_id))
+                # Feedback keeps the published checks; watchdog/auth admission still requires current commands.
+                and self._review_checkpoint(data, job_id, current_commands=False))
 
     def can_refresh_finding(self, data, job_id=None):
         if data is None:
@@ -162,6 +164,8 @@ class Delivery:
                     else code in ("RuntimeError", "TimeoutError", "ConnectionError", "OSError", "EOFError")))
 
     def can_reacquire(self, issue, data, finding):
+        if data.get("git_timeout"):
+            raise StageBlocked("interrupted Git needs an explicit drain", "WorkspaceDrainRequired")
         self._check_destination(issue.number)
         self._check_checkout_source(data)
         if (not self._eligible(issue) or data.get("autofix_fingerprint") != finding["fingerprint"]
@@ -247,6 +251,7 @@ class Delivery:
             preserve_failure = False
             try:
                 if (data and data["status"] == "published" and not data.get("error_code")
+                        and data.get("reviewed_sha") and not data.get("git_timeout")
                         and not data.get("feedback_pending") and not self.project.watchdog_statuses):
                     try:
                         draft = self._owned_remote(issue, data, {data["reviewed_sha"]})
@@ -1948,7 +1953,7 @@ class Delivery:
             valid = (row.stage == "diff_reviewer" and receipt.get("status") in ("verifying", "exhausted") and row.status == "completed"
                      and row.evidence_id == f"{child}:{row.stage}:{row.attempts}"
                      and row.evidence_id == receipt["evidence_id"] == finished["evidence_id"]
-                     and row.model == receipt.get("model") == attempt["model"]
+                     and row.model == receipt.get("model") == attempt["model"] == finished["model"]
                      and row.input_sha == data["reviewed_sha"] == attempt["input_sha"]
                      and models and None not in models and models == json.loads(finished["models"]))
         except (KeyError, TypeError, ValueError, AttributeError):

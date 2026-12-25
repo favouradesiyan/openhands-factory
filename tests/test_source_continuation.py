@@ -294,9 +294,10 @@ def test_retained_publication_evidence_without_url_is_excluded(delivery, monkeyp
     operations.clear()
     monkeypatch.setattr(Delivery, "_initial_workspace", saw)
     result = submit(env)
-    assert "source-check" not in operations and armed == [None] * (4 - n)
+    assert "source-check" not in operations and armed == []
     now = durable(env)
     kept(before, now)
-    assert result["error_code"] == "DraftMismatch", result
-    assert env[3].calls == calls + ROLES[n:] and env[2].pushes == env[2].creates == env[2].updates == 0
+    # Retained publication evidence without its completed review now refuses before any agent.
+    assert result["error_code"] == "PublicationBlocked", result
+    assert env[3].calls == calls and env[2].pushes == env[2].creates == env[2].updates == 0
     assert all(now[0][k] == v for k, v in retained.items())

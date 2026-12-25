@@ -224,8 +224,6 @@ evidence ID is saved on the receipt, a verifier record deleted later looks like 
   acknowledgement. Polling, retry inspection, the branch check at the start of a submission,
   repaired-commit replay checks, diff capture before review, later checkout reads, checks and push
   bundling can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
-- `tick` skips an unchanged published delivery without watchdog statuses before it looks for a marker.
-  Run `submit` to see the drain request.
 - **A failed or unconfirmed first marker save after Git dies gives no guarantee.** It applies to signals and timeouts.
   If SQLite rolled the save back, or the ownership read before it failed, saved state is unchanged and
   has no marker. The next owner can then push, start an agent, move the checkout or accept an older
@@ -264,8 +262,8 @@ evidence ID is saved on the receipt, a verifier record deleted later looks like 
 - After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts and signals before the lease is held are not recorded. This includes polling and the first read that
-  `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
-  marker already gates the delivery; it starts no successor agent or push.
+  `submit` makes for a published legacy Autofix delivery when no marker exists. An existing marker
+  now refuses reacquisition before checkout Git, but that does not protect an otherwise unmarked read.
 - Timeouts and signals during `reconcile-interrupted`, `retry --plan` and `reconcile-review --plan` are
   not recorded. Check for helpers and generate a fresh plan after any of them.
 - A Git timeout or signal while a stage or check item is open does not change that item's identity. Check for
