@@ -2112,15 +2112,15 @@ class Delivery:
                                        for f in fresh.findings):
             receipts[key]["status"] = "obsolete"
         elif approved(verifier.output or ""):
-            receipts[key].update(status="confirmed", verification=verifier.output)
-            repairs = data.setdefault("repairs", [])
+            repairs = data.get("repairs", [])
             if len(repairs) >= data["repair_limit"]:
                 receipts[key]["status"] = "exhausted"
                 raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
             repair = {"receipt": key, "from_sha": sha, "status": "running", "attempt": len(repairs) + 1,
                       "prior_checks": data["checks"], "prior_review_evidence": rows["diff_reviewer"].evidence_id}
             proposed = copy.deepcopy(data)
-            proposed["repairs"].append(dict(repair))
+            proposed["feedback_receipts"][key].update(status="confirmed", verification=verifier.output)
+            proposed.setdefault("repairs", []).append(dict(repair))
             proposed.update(status="repairing", repair=repair, error=None, error_code=None)
             proposed.pop("feedback_pending")
             proposed.pop("checks")

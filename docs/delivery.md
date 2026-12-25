@@ -571,7 +571,9 @@ command; missing or contradictory results stop before agents or publication/watc
 identity and contributors must match the completed attempt and event. Feedback verifier completion and
 its parent receipt commit together, so interruption preserves a reusable checkpoint. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
-stage. Feedback run-settlement failures reload the committed receipt before recording an error. If a published Autofix replay fails, retrying requires the same completed
+stage. A failed cached-verifier read also preserves the completed stage, and a failed ownership read
+before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
+committed receipt before recording an error. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
 Watchdog handoff and authentication recovery still require evidence for

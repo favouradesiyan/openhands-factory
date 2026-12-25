@@ -577,6 +577,9 @@ class StateStore:
                     job_id, data, stage, baseline_after_attempt, expected_status="pending")
             row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
+            if row and row["status"] == "completed" and stage == "diff_reviewer" and _feedback_parent(job_id):
+                # A read failure cannot invalidate the verifier committed with its parent receipt.
+                raise StateReconciliationError("completed feedback verifier must be preserved; retry the handoff")
             if isinstance(lease, ManualLease) and row["status"] == "completed":
                 self._finish_run(job_id, "blocked", code, error)
                 return

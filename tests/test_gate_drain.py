@@ -941,3 +941,70 @@ def test_completion_uncertainty_bypasses_later_ownership_failure(handoff, monkey
     result = submit(restart(env))
     assert result['status'] == 'published' and not result['error_code'], result
     assert env[3].calls == calls + REPAIR
+
+
+def test_feedback_admission_ownership_read_failure_preserves_verifier(handoff, monkeypatch):
+    import inspect
+    from oh_factory.lease import Lease
+    env = handoff
+    arrive(env, "after-verifier")
+    checked = Lease.check
+    failed = []
+    with monkeypatch.context() as patch:
+        def check(self):
+            caller = inspect.currentframe().f_back
+            if caller.f_code is Delivery._feedback.__code__ and "proposed" in caller.f_locals and not failed:
+                failed.append(True)
+                raise sqlite3.OperationalError("repair admission ownership read failed")
+            return checked(self)
+        patch.setattr(Lease, "check", check)
+        assert submit(env)["error_code"] == "OperationalError"
+    assert failed
+    saved = env[1].delivery(JOB)
+    receipt = saved["feedback_receipts"][saved["feedback_pending"]]
+    assert receipt["status"] == "verifying" and not saved.get("repair")
+    assert not saved.get("repairs")
+    row, = env[1].stages(f"{JOB}:feedback:{saved['feedback_pending']}")
+    assert row.status == "completed" and receipt["evidence_id"] == row.evidence_id
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls + REPAIR and len(result["repairs"]) == 1
+    assert writes(env)[:3] == (2, 1, 1)
+
+
+def test_cached_feedback_read_failure_preserves_completed_child(handoff, monkeypatch):
+    env = handoff
+    arrive(env, "after-verifier")
+    crash(env, monkeypatch, 4)
+    drain(env)
+    env = restart(env)
+    store, coordinator = env[1], env[-1]
+    stages, execute = store.stages, coordinator._execute_stage
+    armed, failed = [], []
+    before = evidence(env)
+    with monkeypatch.context() as patch:
+        def executing(project, job, *args, **kwargs):
+            if ":feedback:" in job:
+                armed.append(True)
+            return execute(project, job, *args, **kwargs)
+        def read(job):
+            if armed and ":feedback:" in job and not failed:
+                failed.append(True)
+                raise sqlite3.OperationalError("cached verifier read failed")
+            return stages(job)
+        patch.setattr(coordinator, "_execute_stage", executing)
+        patch.setattr(store, "stages", read)
+        try:
+            submit(env)
+        except StateReconciliationError:
+            pass
+    assert failed
+    after = evidence(env)
+    assert after[0]["stages"] == before[0]["stages"]
+    assert after[0]["attempts"] == before[0]["attempts"]
+    assert after[1]["feedback_receipts"] == before[1]["feedback_receipts"]
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls + REPAIR and len(result["repairs"]) == 1
