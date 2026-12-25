@@ -426,7 +426,7 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -449,7 +449,7 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             "completion-event": ["DELETE FROM stage_events WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "event-model": ["UPDATE stage_events SET data=json_set(data,'$.model','other')"
                             " WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
-            "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [],
+            "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [], "receipt-evidence": [],
         }[change]:
             env[1].db.execute(statement)
     if change.startswith("attempt-") and change != "attempt-number":
@@ -462,9 +462,13 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             else:
                 detail["input_sha" if change == "attempt-sha" else "model"] = "different"
             env[1].db.execute("UPDATE attempts SET detail=? WHERE rowid=?", (json.dumps(detail), row["rowid"]))
-    if change == "receipt":
+    if change in ("receipt", "receipt-evidence"):
         saved = env[1].delivery(JOB)
-        saved["feedback_receipts"][saved["feedback_pending"]]["status"] = "ignored"
+        receipt = saved["feedback_receipts"][saved["feedback_pending"]]
+        if change == "receipt":
+            receipt["status"] = "ignored"
+        else:
+            del receipt["evidence_id"]
         env[1].save_delivery(JOB, saved)
     before, calls, written = evidence(env), list(env[3].calls), writes(env)
     env = restart(env)
@@ -673,3 +677,77 @@ def test_legacy_autofix_gate_marker_prevents_intake_git(autofix, monkeypatch, co
     assert error.value.code == DRAIN
     assert factory.store.delivery(result["job_id"]) == before
     assert autofix[3].calls == calls and (scm.pushes, scm.creates) == writes_before
+
+
+@pytest.mark.parametrize("watchdog", [False, True])
+@pytest.mark.parametrize("corrupt", [None, "exit", "boolean", "missing-result", "command", "sha", "timeout"])
+def test_failed_published_replay_retries_without_republication(autofix, monkeypatch, watchdog, corrupt):
+    factory, finding, number = prepared(autofix)
+    _, sandbox, scm, agents, _ = autofix
+    factory.p.watchdog_statuses = watchdog
+    scm.status_calls = []
+    scm.publish_status = lambda *args: scm.status_calls.append(args) or len(scm.status_calls)
+    first = factory.c.submit("demo", number)
+    assert first["status"] == "published"
+    legacy_proof(factory, finding["fingerprint"])
+    assert factory.discover()["attempts"] == 1
+    calls = list(agents.calls), list(sandbox.calls)
+    writes_before = scm.pushes, scm.creates, scm.updates
+    rows = factory.store.stages(first["job_id"])
+    original = sandbox.reproduce
+    def fail(self, *args, **kwargs):
+        return {**original(self, *args, **kwargs), "stdout": "wrong replay result\n"}
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox, "reproduce", fail)
+        failed = factory.c.submit("demo", number)
+        assert failed["error_code"] == "CheckFailed"
+        assert failed["checks"]["status"] == "failed"
+        assert failed["checks"]["autofix_replay"]["status"] == "failed"
+        if watchdog:
+            assert scm.status_calls[-1][1:3] == ("software-factory/review", "pending")
+        assert (scm.pushes, scm.creates, scm.updates) == writes_before
+    if corrupt:
+        saved = factory.store.delivery(first["job_id"])
+        checks = saved["checks"]
+        if corrupt in ("exit", "boolean"):
+            checks["results"][0]["exit_code"] = 1 if corrupt == "exit" else False
+        elif corrupt == "missing-result":
+            checks["results"] = []
+        elif corrupt == "command":
+            checks["results"][0]["command"] = "different command"
+        elif corrupt == "sha":
+            checks["autofix_replay"]["input"]["sha"] = "different SHA"
+        else:
+            checks["timed_out"] = True
+        factory.store.save_delivery(first["job_id"], saved)
+    else:
+        # A second replay can fail differently; neither failure may strand this same-SHA retry.
+        def unavailable(*args, **kwargs):
+            if watchdog:
+                raise StageBlocked("fixture unavailable", "IsolationUnavailable")
+            raise KeyboardInterrupt
+        with monkeypatch.context() as patch:
+            patch.setattr(sandbox, "reproduce", unavailable)
+            if watchdog:
+                assert factory.c.submit("demo", number)["error_code"] == "IsolationUnavailable"
+            else:
+                with pytest.raises(KeyboardInterrupt):
+                    factory.c.submit("demo", number)
+    probes = len(sandbox.probes)
+    factory = reopen(autofix)[0]
+    result = factory.c.submit("demo", number)
+    if corrupt:
+        assert result["error_code"] == (DRAIN if corrupt == "timeout" else "PublicationBlocked"), result
+        assert len(sandbox.probes) == probes and factory.store.stages(first["job_id"]) == rows
+        assert (list(agents.calls), list(sandbox.calls)) == calls
+        assert (scm.pushes, scm.creates, scm.updates) == writes_before
+        return
+    assert result["status"] == "published" and not result["error_code"], result
+    assert len(sandbox.probes) > probes
+    assert result["checks"]["status"] == result["checks"]["autofix_replay"]["status"] == "passed"
+    assert result["reviewed_sha"] == first["reviewed_sha"]
+    assert factory.store.stages(first["job_id"]) == rows
+    assert (list(agents.calls), list(sandbox.calls)) == calls
+    assert (scm.pushes, scm.creates, scm.updates) == writes_before
+    if watchdog:
+        assert scm.status_calls[-1][1:3] == ("software-factory/review", "success")

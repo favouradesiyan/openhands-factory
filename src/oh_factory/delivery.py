@@ -81,12 +81,28 @@ class Delivery:
                     and data.get("reviewed_sha", review.input_sha) == review.input_sha)
 
     def _settled_draft(self, job_id, data):
-        """Publication settled on this exact reviewed commit; only feedback or the watchdog can remain."""
+        """Publication settled on this reviewed commit; only feedback or the watchdog can remain."""
         number = data.get("draft_number")
-        return (type(number) is int and number > 0 and bool(data.get("reviewed_sha"))
-                and not data.get("repair") and not data.get("publication_intent")
-                # Feedback keeps the published checks; watchdog/auth admission still requires current commands.
-                and self._review_checkpoint(data, job_id, current_commands=False))
+        if (type(number) is not int or number <= 0 or not data.get("reviewed_sha")
+                or data.get("repair") or data.get("publication_intent")):
+            return False
+        try:
+            checks = data.get("checks", {})
+            replay = checks.get("autofix_replay") or {}
+            if (data.get("autofix_fingerprint") and checks.get("status") == "failed"
+                    and replay.get("status") in {"failed", "interrupted", "running", "passed"}
+                    and replay["input"]["sha"] == data["reviewed_sha"] and not checks.get("timed_out")
+                    and isinstance(checks["commands"], list) and isinstance(checks["results"], list)
+                    and len(checks["commands"]) == len(checks["results"])
+                    and all(isinstance(command, str) and result["command"] == command
+                            and type(result["exit_code"]) is int and result["exit_code"] == 0
+                            for command, result in zip(checks["commands"], checks["results"]))):
+                # Retry only the replay; retain its failure until a fresh replay actually passes.
+                data = {**data, "checks": {**checks, "status": "passed"}}
+            # Feedback keeps published commands; watchdog/auth admission still requires current commands.
+            return self._review_checkpoint(data, job_id, current_commands=False)
+        except (KeyError, TypeError, AttributeError):
+            return False
 
     def can_refresh_finding(self, data, job_id=None):
         if data is None:
@@ -1939,7 +1955,7 @@ class Delivery:
         """A saved verifier result is reused with all its evidence, or refused; it never runs again."""
         key = data.get("feedback_pending")
         receipt = data.get("feedback_receipts", {}).get(key, {})
-        if not receipt.get("evidence_id"):
+        if not any(field in receipt for field in ("evidence_id", "model", "verification")):
             return
         child = f"{job_id}:feedback:{key}"
         try:
@@ -2153,7 +2169,8 @@ class Delivery:
         if self._head(workspace) != sha:
             raise StageBlocked("HEAD differs from repaired replay input", "HeadMismatch")
         self._clean(workspace)
-        if factory.repaired_receipt_valid(checks.get("autofix_replay"), finding, workspace, sha):
+        if (checks["status"] == "passed"
+                and factory.repaired_receipt_valid(checks.get("autofix_replay"), finding, workspace, sha)):
             return
         self._withdraw_watchdog(job_id, issue_number, data, sha, lease)
         receipt = {"input": factory.repaired_input(finding, workspace, sha),
@@ -2168,6 +2185,8 @@ class Delivery:
             self.store.save_delivery(job_id, data, owner=lease.owner)
             raise
         lease.check()
+        if receipt["status"] == "passed":
+            checks["status"] = "passed"
         self.store.save_delivery(job_id, data, owner=lease.owner)
         if receipt["status"] != "passed":
             checks["status"] = "failed"

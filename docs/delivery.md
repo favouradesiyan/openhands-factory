@@ -566,7 +566,10 @@ run `submit`. Completed agents, acknowledged statuses and finished pushes are no
 
 An already settled draft also continues this way after an ordinary error such as `SCMFailed`. It is not
 updated again. Feedback retains the check commands recorded at publication; a new repair runs the
-current configured commands. Watchdog handoff and authentication recovery still require evidence for
+current configured commands. If a published Autofix replay fails, retrying requires the same completed
+review and a full set of passing command results for that commit. It reruns the isolated replay and
+retains the failed status until that replay passes, without repeating agents or publishing the draft again.
+Watchdog handoff and authentication recovery still require evidence for
 the current commands. If `publication` is now `dry-run`, `submit` records a preview and restores the
 `published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
 repaired-commit check of an Autofix delivery, is not covered.
