@@ -164,11 +164,11 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. This also applies to MR description updates that need no push. |
 | `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
-| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. `lacks its settled draft or review evidence` means a reconciled, published delivery lost its draft number, reviewed commit, checks or completed review: restore that evidence from your records. No agent runs and nothing is written until then. A missing or mismatched completion output digest also refuses publication; follow the [older review checkpoint guidance](delivery.md#older-review-checkpoints), without synthesizing proof from the current row. |
+| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. `lacks its settled draft or review evidence` means a reconciled, published delivery lost its draft number, reviewed commit, checks or completed review: restore that evidence from your records. No agent runs and nothing is written until then. A saved commit requires its completed implementer checkpoint before role dispatch. Restore that row and its matching attempt and finish event from trusted records. A missing or mismatched completion output digest also refuses publication; follow the [older review checkpoint guidance](delivery.md#older-review-checkpoints), without synthesizing proof from the current row. |
 | `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
-| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. Compare the active repair with its ledger entry, including the original check commands and results. Restore matching records from a trusted backup without spending another round. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
 | `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
 
 Unattended publication through the Automation wrapper currently exits **3** before
@@ -409,6 +409,10 @@ drain the item first, then fix the refusal.
 - `the saved delivery does not confirm the marker`: the clear may have been saved, so a missing marker is
   possible. The message keeps the gate's own code.
 - `saved delivery differs from the delivery gate input`: no gate Git ran. Keep the newer record.
+- A changed baseline dispatch stops the reset. Preserve the checkout and inspect the dispatch and retry
+  history before recovery. Never replace the dispatch with an earlier copy.
+- If initial review progress or a completed feedback verifier cannot be reloaded, inspect the saved
+  review or parent receipt before retrying. A lost acknowledgement can leave the transaction committed.
 - `cannot reconcile repair admission`: the repair may have been admitted. `submit` continues whichever
   record was saved, without running the verifier again.
 
@@ -446,6 +450,8 @@ staging, committing or diffing the author's work, or could not save that this Gi
 itself may still be running, not only its helpers. If the coordinator was killed, `submit` does nothing
 until its lease expires. The first error shown can be the original one, such as `OSError`; the next
 `submit` reports `WorkspaceDrainRequired`. A commit that already finished is kept and reused.
+If clearing `post-author` returns `StateReconciliationError`, restore database access and inspect the
+durable marker. Drain only a saved item. A committed clear stays cleared even if its reply was lost.
 
 The operation `stage-baseline` means that Git was capturing or restoring the baseline for
 `partial_work = "reset"`; a timeout shows the exact subcommand, such as `reset` or `clean`. The tree

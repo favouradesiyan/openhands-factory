@@ -432,12 +432,13 @@ def test_admission_receipt_and_role_invalidation_are_atomic(delivery):
     job = "demo:issue-3"
     data = store.delivery(job)
     f = finding(delivery)
-    data.update(feedback_pending=f.key, feedback_receipts={f.key: {"finding": {}, "status": "confirmed"}})
+    data.update(feedback_pending=f.key, feedback_receipts={f.key: {"finding": {}, "status": "verifying"}})
     store.save_delivery(job, data)
     saved = store.delivery(job)
     old_review = store.stages(job)[-1]
     assert store.claim(job, "worker", 60)
-    data.update(repair={"receipt": f.key, "from_sha": old_review.input_sha,
+    data["feedback_receipts"][f.key]["status"] = "confirmed"
+    data.update(repair={"receipt": f.key, "prior_checks": data.pop("checks"), "from_sha": old_review.input_sha,
                         "prior_review_evidence": old_review.evidence_id}, repairs=[{"receipt": f.key}])
     data.pop("feedback_pending")
     with store.db:

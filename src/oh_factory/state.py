@@ -1239,6 +1239,12 @@ class StateStore:
             if (saved.get("feedback_pending") != key or saved.get("repair")
                     or len(data["repairs"]) != len(saved.get("repairs", [])) + 1):
                 raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
+            receipt = data["feedback_receipts"][key]
+            expected = [dict(receipt, status="verifying"), data["repair"]["prior_checks"]]
+            current = [saved.get("feedback_receipts", {}).get(key), saved.get("checks")]
+            if (receipt.get("status") != "confirmed"
+                    or json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True)):
+                raise StageBlocked("feedback receipt or prior checks changed", "FeedbackConflict")
             rows = {r.stage: r for r in self.stages(job_id)}
             review = rows["diff_reviewer"]
             from .delivery import approved

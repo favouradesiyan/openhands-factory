@@ -38,7 +38,7 @@ def test_open_retry_checkpoint_survives(delivery, monkeypatch, expire, cut, stag
     policy = before[0]["initial_repair"]
     assert policy["dispatch"] == {"stage": stage, "after_attempt": 0}
     assert policy["clean_retry"] == {"proof_version": 1, "stage": stage, "attempt": 1}
-    # Existing behaviour: rerunning a completed earlier reviewer or planner saves the dispatch as settled.
+    # Cached earlier roles must preserve the implementer's pending dispatch.
     at_open, original = [], Delivery._source_check
 
     def opening(self, data, lease):
@@ -60,7 +60,7 @@ def test_open_retry_checkpoint_survives(delivery, monkeypatch, expire, cut, stag
     entry = at_open[0]
     assert core(saved[0]) == core(entry[0]) and saved[1:] == entry[1:]
     lost = {k for k in policy if entry[0]["initial_repair"].get(k) != policy[k]}
-    assert lost == ({"dispatch"} if stage == "implementer" else set())
+    assert lost == set()
     env = restart(env)
     calls = list(env[3].calls)
     assert submit(env)["error_code"] == DRAIN and env[3].calls == calls

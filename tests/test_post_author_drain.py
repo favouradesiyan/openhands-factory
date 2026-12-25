@@ -13,7 +13,7 @@ from conftest import reconcile_delivery
 from oh_factory import delivery as delivery_module
 from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import Delivery
-from oh_factory.errors import ConfigError, StageBlocked
+from oh_factory.errors import ConfigError, StageBlocked, StateReconciliationError
 from oh_factory.lease import Lease
 from oh_factory.scm import GitTimeout, git
 from oh_factory.state import StateStore
@@ -207,7 +207,7 @@ def test_failed_opening_save_runs_no_git(delivery, monkeypatch, mode, committed)
 @MODES
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("git_failed", [False, True])
-def test_failed_clearing_save_keeps_the_marker(delivery, monkeypatch, git_failed, committed, mode):
+def test_failed_clearing_save_follows_durable_marker(delivery, monkeypatch, git_failed, committed, mode):
     prepare(delivery, mode)
     store, save, seen = delivery[1], delivery[1].save_delivery, []
 
@@ -223,8 +223,17 @@ def test_failed_clearing_save_keeps_the_marker(delivery, monkeypatch, git_failed
     monkeypatch.setattr(store, "save_delivery", fail_clear)
     if git_failed:
         delivery[3].hooks["implementer"] = lock_index
+    if committed:
+        with pytest.raises(StateReconciliationError):
+            submit(delivery)
+        saved = store.delivery(JOB)
+        assert "failed" in seen and "git_timeout" not in saved and not has_dispatch(store)
+        assert author_commits(saved) == (not git_failed)
+        (Path(saved["workspace"]) / ".git" / "index.lock").unlink(missing_ok=True)
+        finish(delivery, saved, list(delivery[3].calls))
+        return
     failed = submit(delivery)
-    assert failed["error_code"] == "OSError" and "failed" in seen
+    assert failed["error_code"] == ("GitFailed" if git_failed else "OSError") and "failed" in seen
     marker = store.delivery(JOB)["git_timeout"]
     assert marker["pending"] and author_commits(failed) == (not git_failed)
     # A finished commit has already settled the dispatch through its intent.

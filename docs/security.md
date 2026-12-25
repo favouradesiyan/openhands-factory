@@ -397,6 +397,8 @@ Only fixed context names, immutable SHAs and a digest of local evidence leave th
 coordinator; no check output, task text or secrets appear in status descriptions.
 Before each write, the coordinator checks lease ownership, local evidence,
 independent model identities, current issue admission and the owned remote draft.
+The durable reviewer row must still match the review used to prepare the write. A historical
+completion alone cannot authorize publication after the current row has been rewound.
 
 The statuses are evidence attestations, not authorization to merge. The external
 watchdog must still enforce readiness, base currency and CI. Read the

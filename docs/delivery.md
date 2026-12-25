@@ -570,8 +570,10 @@ current configured commands. Settled delivery evidence must include a successful
 command; missing or contradictory results stop before agents or publication/watchdog writes. Review
 identity and contributors must match the completed attempt and event. The returned review text must also
 match the output digest saved at completion. Both initial review decisions are checked before recording
-progress or spending a repair round. Feedback verifier completion and
-its parent receipt commit together, so interruption preserves a reusable checkpoint. An enrolled planner
+progress or spending a repair round. Each publication gate reloads the review and requires it to
+match the approval used to prepare the write. Feedback verifier completion and its parent receipt
+commit together. The coordinator rereads that receipt after the verifier finishes. Repair admission
+compares the selected receipt and prior checks again inside the transaction that spends the round. An enrolled planner
 or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
 resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
 committed. An uncertain
@@ -579,7 +581,8 @@ completion save or readback stops with `StateReconciliationError` instead of blo
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
 committed receipt before recording an error. An admitted repair revalidates its confirmed finding, child
-task, completed approving verifier, prior review and prior command results before any agent can resume. Unselected findings on the old head
+task, completed approving verifier, prior review and prior command results before any agent can resume.
+The admission fields must match the last repair ledger entry, including the recorded commands and results. Unselected findings on the old head
 stay queued until successful publication marks them obsolete. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
@@ -590,7 +593,8 @@ If `publication` is now `dry-run`, `submit` records a preview and restores the
 `published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
 repaired-commit check of an Autofix delivery, is not covered.
 
-Once a commit has saved checks, or a repair has saved its replacement commit, a retry stages nothing. It
+Once a commit has saved checks, or a repair has saved its replacement commit, a retry requires the
+completed implementation row, attempt and finish event before dispatching delivery roles. It
 skips both staging and commit helpers entirely and requires that exact HEAD and a clean checkout.
 `HeadMismatch` or `DirtyWorkspace`
 leaves HEAD, the index, the extra files and the completed evidence as they are; move the files aside or
@@ -598,7 +602,8 @@ restore the saved HEAD, then run `submit`.
 
 Completion is the only operation that settles a planner or reviewer dispatch. A successful response
 reloads that durable record; only the exact dispatch captured before the invocation can settle, including
-when one invocation needed several provider attempts. A changed dispatch stays blocked. Returning an
+when one invocation needed several provider attempts. A changed dispatch blocks even the baseline
+marker and checkout reset before an ACP retry. Returning an
 already completed stage does not settle another stage's pending dispatch. Any completed verifier attempt
 or finish event in history requires matching current completion and parent receipt proof, even if a partial restore moved
 the current row to an earlier attempt. A failed reload after initial repair admission stops with

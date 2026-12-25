@@ -96,7 +96,7 @@ class Delivery:
         return None
 
     def _completed_review(self, row, sha, stage="diff_reviewer", *, retiring=False):
-        """Bind the current review to its finished attempt; a retired review contributes no identity."""
+        """Bind a completed role to its finished attempt. A retired review contributes no identity."""
         finished = self._completion_proof(row.job_id, row.stage, row.attempts, sha, row.output)
         if (not finished or row.stage != stage or row.status != "completed" or row.input_sha != sha
                 or row.evidence_id != finished["evidence_id"] or row.model != finished["model"]):
@@ -174,8 +174,11 @@ class Delivery:
             sha = repair.get("from_sha")
             checks = repair.get("prior_checks", {})
             job_id = self._delivery_job(data)
-            if (not repairs or repairs[-1].get("receipt") != key
-                    or repairs[-1].get("attempt") != repair.get("attempt")
+            fields = ("receipt", "attempt", "from_sha", "prior_checks", "prior_review_evidence",
+                      "prior_review_approval")
+            if (not repairs or any(json.dumps(repair[k], sort_keys=True) != json.dumps(repairs[-1][k], sort_keys=True)
+                                   for k in fields)
+                    or type(repair["attempt"]) is not int
                     or repair.get("attempt") != len(repairs) or len(repairs) > data.get("repair_limit", 0)
                     or not approved(repair.get("prior_review_approval", ""))
                     or checks.get("status") != "passed" or checks.get("sha") != sha
@@ -1076,16 +1079,21 @@ class Delivery:
         """Mark stage-baseline Git, saving an enrolled dispatch's retry proof with the marker."""
         policy = data.get("initial_repair") if not data.get("draft_url") else None
         if policy:
+            durable = {}
+            self._reload(lease.job_id, durable, "cannot reload baseline dispatch")
+            saved = durable.get("initial_repair") or {}
+            if (not isinstance(saved, dict) or
+                    json.dumps(saved.get("dispatch"), sort_keys=True) != json.dumps(policy["dispatch"], sort_keys=True)):
+                raise StateReconciliationError("saved dispatch changed before stage baseline")
             attempts = next(r.attempts for r in self.store.stages(lease.job_id) if r.stage == stage)
             if attempts == policy["dispatch"]["after_attempt"]:
                 # Nothing started in this dispatch.
                 policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempts}
             else:
                 # The coordinator checkpoints attempts only in the database. Copy that proof, never invent one.
-                saved = self.store.delivery(lease.job_id)["initial_repair"].get("clean_retry")
                 policy.pop("clean_retry", None)
-                if saved:
-                    policy["clean_retry"] = saved
+                if saved.get("clean_retry"):
+                    policy["clean_retry"] = saved["clean_retry"]
         with self._marked_git(data, lease, "stage-baseline"):
             yield
 
@@ -1131,7 +1139,7 @@ class Delivery:
                 data["git_timeout"] = marker  # Failure recording must not clear what this save did not.
                 if dispatch:
                     policy["dispatch"] = dispatch
-                if operation == "delivery-gate" and isinstance(failure, Exception):
+                if operation in ("delivery-gate", "post-author") and isinstance(failure, Exception):
                     self._failed_gate_clear(data, lease, failure, refusal)
                 if (operation == "source-check" and isinstance(failure, Exception)
                         and not isinstance(failure, StageBlocked)):
@@ -1163,6 +1171,7 @@ class Delivery:
         """Report a failed clear only after a fresh read shows whether the marker is still saved."""
         if getattr(failure, "code", None) == "LeaseLost":
             raise failure
+        label = "Post-author Git" if data["git_timeout"]["operation"] == "post-author" else "Delivery gate"
         cause = refusal or failure
         code = getattr(cause, "code", type(cause).__name__)
         shown = str(cause) if isinstance(cause, StageBlocked) else code
@@ -1180,9 +1189,9 @@ class Delivery:
                 raise
             # The clear may have committed. Another save could restore a marker or outcome it removed.
             raise StateReconciliationError(
-                f"Delivery gate ended with {code}: {shown}. {detail}, and the saved delivery does not confirm "
+                f"{label} ended with {code}: {shown}. {detail}, and the saved delivery does not confirm "
                 "the marker. Inspect the durable record before retrying.") from failure
-        raise StageBlocked(f"{shown}. {detail}" if refusal else f"Delivery gate finished but {detail}",
+        raise StageBlocked(f"{shown}. {detail}" if refusal else f"{label} finished but {detail}",
                            code) from failure
 
     def _record_failure(self, job_id, data, lease, exc):
@@ -1386,6 +1395,11 @@ class Delivery:
             revised = self.store.record_initial_review(job_id, lease.owner, row.stage, expected)
         except ValueError:
             self._initial_failure(job_id, issue_number, data, lease, row.stage, row)
+        except Exception as failure:
+            if getattr(failure, "code", None) == "LeaseLost":
+                raise
+            self._reload(job_id, data, "cannot reconcile initial review progress")
+            raise
         data.clear()
         data.update(revised)
 
@@ -1476,7 +1490,7 @@ class Delivery:
     def _initial_commit(self, job_id, data, lease, implementation):
         workspace, policy = Path(data["workspace"]), data["initial_repair"]
         sha = self._head(workspace)
-        parent = policy.setdefault("owned_head", data["base_sha"])
+        parent = policy.get("owned_head", data["base_sha"])
         intent = policy.get("commit_intent")
         if intent and implementation.evidence_id != intent["evidence"]:
             raise StageBlocked("implementation differs from the recorded commit intent", "HeadMismatch")
@@ -1494,6 +1508,7 @@ class Delivery:
             if intent and tree != intent["tree"]:
                 raise StageBlocked("worktree differs from the recorded commit intent", "HeadMismatch")
             if tree != self._git(workspace, "rev-parse", "HEAD^{tree}"):
+                policy["owned_head"] = parent
                 policy["commit_intent"] = {"parent": parent, "tree": tree, "evidence": implementation.evidence_id}
                 self.store.save_delivery(job_id, data, owner=lease.owner)
                 self._git(workspace, "commit", "-m", f"fix: implement {job_id}")
@@ -1571,12 +1586,22 @@ class Delivery:
 
         if data.get("error_code") == "RepairBudgetExhausted":
             raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
-        if not data.get("repair") and (data["status"] == "published" or data.get("feedback_pending")
-                                       or data.get("error_code") == "WatchdogStatusFailed"
-                                       or self._settled_draft(job_id, data)):
+        repair = data.get("repair")
+        # Checks and their review belong to a saved commit. Later files must never be staged onto it.
+        committed = ((repair or {}).get("sha") or (data.get("checks") or {}).get("sha")
+                     or (None if repair else data.get("reviewed_sha")))
+        if committed:
+            author = next((r for r in self.store.stages(job_id) if r.stage == "implementer"), None)
+            if not author or not self._completed_review(author, author.input_sha, "implementer"):
+                raise StageBlocked("saved commit lacks a complete implementation checkpoint", "PublicationBlocked")
+
+        if not repair and (data["status"] == "published" or data.get("feedback_pending")
+                           or data.get("error_code") == "WatchdogStatusFailed"
+                           or self._settled_draft(job_id, data)):
             if not self._feedback(job_id, issue, data, lease):
                 return
-        repair = data.get("repair")
+            repair = data["repair"]
+            committed = None  # Admission retired the published implementation and checks.
         if repair:
             if not self._repair_checkpoint(data, current_commands=False):
                 raise StageBlocked("admitted repair evidence is missing or changed; restore it before retrying",
@@ -1687,9 +1712,6 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
-        # Checks and their review belong to a saved commit. Later files must never be staged onto it.
-        committed = ((repair or {}).get("sha") or (data.get("checks") or {}).get("sha")
-                     or (None if repair else data.get("reviewed_sha")))
         with self._marked_git(data, lease, "post-author", author_finished=True):
             if committed:
                 if self._head(workspace) != committed:
@@ -1988,6 +2010,8 @@ class Delivery:
             if saved is None:
                 raise ValueError("missing delivery")
         except Exception as exc:
+            if getattr(exc, "code", None) == "LeaseLost":
+                raise
             raise StateReconciliationError(message) from exc
         data.clear()
         data.update(saved)
@@ -2141,10 +2165,16 @@ class Delivery:
                 raise
             self._reload(job_id, data, "cannot reconcile feedback verifier completion")
             raise
-        # An interrupted gate must resume with this verifier, never replace it.
-        receipts[key].update(evidence_id=verifier.evidence_id, model=verifier.model,
-                             verification=verifier.output)
-        self.store.save_delivery(job_id, data, owner=lease.owner)
+        # Completion already committed the parent receipt atomically with the verifier.
+        completed = dict(receipts[key], evidence_id=verifier.evidence_id, model=verifier.model,
+                         verification=verifier.output)
+        expected = {**data, "feedback_receipts": {**receipts, key: completed}}
+        self._reload(job_id, data, "cannot reload completed feedback verifier")
+        expected["updated_at"] = data.get("updated_at")
+        if json.dumps(expected, sort_keys=True) != json.dumps(data, sort_keys=True):
+            raise StageBlocked("feedback evidence changed after verifier completion", "FeedbackConflict")
+        receipts = data["feedback_receipts"]
+        self._check_recorded_verifier(job_id, data)
         self._gate(data, workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         # Verify provider truth again after the agent turn, before invalidating any role inputs.
         draft = self._owned_remote(issue, data, {sha})
@@ -2165,7 +2195,7 @@ class Delivery:
             repair = {"receipt": key, "from_sha": sha, "status": "running", "attempt": len(repairs) + 1,
                       "prior_checks": data["checks"], "prior_review_evidence": rows["diff_reviewer"].evidence_id}
             proposed = copy.deepcopy(data)
-            proposed["feedback_receipts"][key].update(status="confirmed", verification=verifier.output)
+            proposed["feedback_receipts"][key]["status"] = "confirmed"
             proposed.setdefault("repairs", []).append(dict(repair))
             proposed.update(status="repairing", repair=repair, error=None, error_code=None)
             proposed.pop("feedback_pending")
@@ -2174,7 +2204,9 @@ class Delivery:
             lease.check()
             try:
                 self.store.start_repair(job_id, proposed, lease.owner)
-            except Exception:
+            except Exception as failure:
+                if getattr(failure, "code", None) == "LeaseLost":
+                    raise
                 # An error after a committed transaction must not restore the old receipt/roles.
                 message = "cannot reconcile repair admission"
                 try:
@@ -2294,7 +2326,8 @@ class Delivery:
             self._autofix().check_diff(finding, workspace, data["base_sha"], sha)
         if self._head(workspace) != sha or review.input_sha != sha or checks["sha"] != sha:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
-        if (not self._completed_review(review, sha) or not approved(review.output or "")
+        if (review not in self.store.stages(review.job_id)
+                or not self._completed_review(review, sha) or not approved(review.output or "")
                 or checks["status"] != "passed" or not self._complete_commands(checks)):
             raise StageBlocked("checks and exact-head approval are required", "PublicationBlocked")
         if data.get("initial_repair") and not data.get("draft_url"):
