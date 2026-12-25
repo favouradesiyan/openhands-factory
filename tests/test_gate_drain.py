@@ -1097,7 +1097,7 @@ def test_resumed_repair_refuses_changed_confirmed_finding(handoff, monkeypatch):
         now = history(evidence(env)[1])
         expected = history(before[1])
         expected["repairs"][-1].update(status="blocked", error_code="FeedbackConflict",
-                                      error="completed feedback verifier evidence is missing or changed; restore it before retrying")
+                                      error="admitted repair evidence is missing or changed; restore it before retrying")
         assert now == expected
 
 
