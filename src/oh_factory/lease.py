@@ -2,7 +2,7 @@
 
 from threading import Event, Thread
 
-from .errors import StageBlocked
+from .errors import StageBlocked, StateReconciliationError
 
 
 class Lease:
@@ -30,7 +30,12 @@ class Lease:
         self.thread.start()
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, exc_type, exc, traceback):
         self.stop.set()
         self.thread.join()
-        self.store.release(self.job_id, self.owner)
+        try:
+            self.store.release(self.job_id, self.owner)
+        except Exception:
+            if not (isinstance(exc, StateReconciliationError) or
+                    isinstance(exc, StageBlocked) and exc.code == "LeaseLost"):
+                raise

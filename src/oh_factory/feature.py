@@ -7,14 +7,14 @@ import json
 import multiprocessing
 import re
 import uuid
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack
+from concurrent.futures import CancelledError, ProcessPoolExecutor
+from contextlib import ExitStack, suppress
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .dependencies import dependency_numbers
 from .delivery import Delivery, approved, issue_snapshot
-from .errors import ConfigError, StageBlocked
+from .errors import ConfigError, StageBlocked, StateReconciliationError
 from .lease import Lease
 from .scm import merged_delivery
 
@@ -56,6 +56,10 @@ def _run_child(config, db, project, number, env, executor_factory, scms, skip_pr
         return Delivery(c, project).submit(number, reservation)
     finally:
         store.close()
+
+
+class _SavedFeatureStop(StateReconciliationError):
+    """Keep the child's diagnostic primary until all scheduler leases have exited."""
 
 
 class FeatureFactory:
@@ -464,7 +468,7 @@ class FeatureFactory:
         owner, lease_id = uuid.uuid4().hex, f"feature:{feature_id}:scheduler"
         if not self.store.claim(lease_id, owner, p.lease_seconds):
             return data
-        with Lease(self.store, lease_id, owner, p.lease_seconds) as lease:
+        with suppress(_SavedFeatureStop), Lease(self.store, lease_id, owner, p.lease_seconds) as lease:
             data = self.store.feature(feature_id)
             if data["status"] == "blocked":
                 if data.get("error_code") not in {"MRNotReady", "MirrorCreateRejected", "MirrorCreateUncertain"}:
@@ -518,40 +522,82 @@ class FeatureFactory:
                         mp_context=multiprocessing.get_context("spawn"),
                     ) as pool:
                         futures = []
-                        for key, task in ready:
-                            lease.check()
-                            reservation = Delivery(self.c, task["project"]).reserve(task["issue"])
-                            if reservation is None:
-                                task.update(status="waiting", error_code="CapacityUnavailable",
-                                            error="delivery lease or shared capacity unavailable")
-                                continue
-                            seconds = self._project(task["project"]).lease_seconds
-                            reservations.enter_context(Lease(self.store, *reservation, seconds))
-                            # Persist rotation before dispatch so recurring polls stay fair after a restart.
-                            data["last_dispatched"] = key
-                            lease.check()
-                            self.store.save_feature(feature_id, data, lease=lease)
-                            with self.store.feature_guard(feature_id):
-                                Delivery(self.c, task["project"])._intake(task["issue"])
+                        dispatch_error = None
+                        try:
+                            for key, task in ready:
                                 lease.check()
-                                futures.append((task, pool.submit(
-                                    _run_child, self.c.config, self.store.path, task["project"], task["issue"],
-                                    self.c.publisher_env, self.c.executor_factory, self.c.scms,
-                                    self.c.skip_preflight, reservation,
-                                )))
+                                reservation = Delivery(self.c, task["project"]).reserve(task["issue"])
+                                if reservation is None:
+                                    task.update(status="waiting", error_code="CapacityUnavailable",
+                                                error="delivery lease or shared capacity unavailable")
+                                    continue
+                                seconds = self._project(task["project"]).lease_seconds
+                                reservations.enter_context(Lease(self.store, *reservation, seconds))
+                                # Persist rotation before dispatch so recurring polls stay fair after a restart.
+                                data["last_dispatched"] = key
+                                lease.check()
+                                self.store.save_feature(feature_id, data, lease=lease)
+                                with self.store.feature_guard(feature_id):
+                                    Delivery(self.c, task["project"])._intake(task["issue"])
+                                    lease.check()
+                                    futures.append((task, pool.submit(
+                                        _run_child, self.c.config, self.store.path, task["project"], task["issue"],
+                                        self.c.publisher_env, self.c.executor_factory, self.c.scms,
+                                        self.c.skip_preflight, reservation,
+                                    )))
+                        except Exception as exc:
+                            dispatch_error = exc
+
+                        # No state reads until every submitted worker has settled.
+                        child_lost = None
                         for task, future in futures:
                             try:
-                                result = future.result()
-                            except Exception as exc:
+                                # result() would raise a child's interrupt as if it were the scheduler's.
+                                exc = future.exception()
+                            except CancelledError as cancelled:
+                                exc = cancelled
+                            if isinstance(exc, StateReconciliationError):
+                                task.update(status="blocked", error_code="StateReconciliationError", error=str(exc))
+                                data.update(status="blocked", error_code=task["error_code"], error=str(exc))
+                                continue
+                            if exc is not None:
+                                if isinstance(exc, StageBlocked) and exc.code == "LeaseLost":
+                                    child_lost = exc
+                                    task.update(status="blocked", error_code=exc.code, error=str(exc))
+                                    continue
                                 task.update(status="blocked", error_code=type(exc).__name__,
                                             error="delivery worker failed; inspect saved stage evidence")
                                 continue
-                            lease.check()
+                            result = future.result()
                             task["status"] = result["status"] if result else "waiting"
                             if result:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
+                        if isinstance(dispatch_error, StageBlocked) and dispatch_error.code == "LeaseLost":
+                            raise dispatch_error
+                        if data.get("error_code") == "StateReconciliationError":
+                            # Collect every child before releasing reservations or reporting the stop.
+                            try:
+                                lease.check()
+                                self.store.save_feature(feature_id, data, lease=lease)
+                            except StageBlocked:
+                                raise
+                            except Exception as failure:
+                                raise StateReconciliationError(
+                                    f"{data['error']} Cannot confirm feature stop ({type(failure).__name__}). "
+                                    "Inspect feature state before retrying."
+                                ) from failure
+                            raise _SavedFeatureStop(data["error"])
+                        if child_lost is not None:
+                            raise child_lost
+                        lease.check()
+                        if dispatch_error is not None:
+                            if futures and not isinstance(dispatch_error, StageBlocked):
+                                self.store.save_feature(feature_id, data, lease=lease)
+                            raise dispatch_error
                 data["status"] = "completed" if all(t["status"] == "merged" for t in data["tasks"].values()) else "waiting"
             except StageBlocked as exc:
+                if exc.code == "LeaseLost" or data.get("error_code") == "StateReconciliationError":
+                    raise  # Do not overwrite a refused feature stop.
                 # Jira source blocks are projected separately from scheduler progress.
                 source = data["spec"].get("jira")
                 row = self.store.jira_source(source["site"], source["root_id"]) if source else None
@@ -561,4 +607,6 @@ class FeatureFactory:
                             error_code=exc.code, error=str(exc))
             lease.check()
             self.store.save_feature(feature_id, data, lease=lease)
+        if data.get("error_code") == "StateReconciliationError":
+            return data
         return self.store.feature(feature_id)

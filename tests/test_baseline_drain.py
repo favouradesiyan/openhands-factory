@@ -692,9 +692,12 @@ def test_uncertain_write_preserves_actual_transaction(delivery, expire, monkeypa
         raise sqlite3.OperationalError("lost acknowledgement")
 
     monkeypatch.setattr(store, method, uncertain)
-    error = sqlite3.DatabaseError if boundary == "terminal" else StateReconciliationError
-    with pytest.raises(error):
+    with pytest.raises(StateReconciliationError) as raised:
         submit(delivery)
+    if boundary == "terminal":
+        assert "GitTimeout" in str(raised.value) and "git reset timed out" in str(raised.value)
+        assert isinstance(raised.value.__cause__, sqlite3.DatabaseError)
+        assert "fixture rollback" not in str(raised.value) and "lost acknowledgement" not in str(raised.value)
     delivery = restart(delivery)
     store = delivery[1]
     assert expected == [recovery_snapshot(store)]

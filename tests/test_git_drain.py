@@ -111,9 +111,17 @@ def helper(delivery, tmp_path, monkeypatch):
         while (alive() or git_alive()) and time.monotonic() < deadline:
             time.sleep(.01)
         stuck = [path for path in (pid_file, git_file) if live(path)]
+        killed = []
         for path in stuck:
-            os.kill(int(path.read_text()), signal.SIGKILL)
-        if stuck:
+            try:
+                os.kill(int(path.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            killed.append(path)
+        if killed:
+            deadline = time.monotonic() + 5
+            while any(live(path) for path in killed) and time.monotonic() < deadline:
+                time.sleep(.01)
             pytest.fail("fixture Git or its filter did not exit after release")
 
     try:
@@ -121,6 +129,31 @@ def helper(delivery, tmp_path, monkeypatch):
                               git_alive=git_alive, release=release)
     finally:
         release()
+
+
+@pytest.mark.parametrize("already_exited", [True, False])
+def test_filter_release_exit_race(helper, tmp_path, monkeypatch, already_exited):
+    """A PID may disappear after the final liveness read but before cleanup signals it."""
+    pid = 123456789
+    (tmp_path / "helper" / "pid").write_text(str(pid))
+    live_reads = iter([True, True])
+    clock = iter([0, 11])
+    monkeypatch.setattr(sys.modules[__name__], "running", lambda observed: next(live_reads, False))
+    monkeypatch.setattr(time, "monotonic", lambda: next(clock, 11))
+    signals = []
+
+    def signal_owned(observed, sig):
+        assert observed == pid and sig == signal.SIGKILL
+        signals.append(observed)
+        if already_exited:
+            raise ProcessLookupError
+    monkeypatch.setattr(os, "kill", signal_owned)
+    if already_exited:
+        helper.release()
+    else:
+        with pytest.raises(pytest.fail.Exception, match="did not exit after release"):
+            helper.release()
+    assert signals == [pid]
 
 
 @pytest.fixture
