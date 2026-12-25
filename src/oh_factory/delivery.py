@@ -1953,6 +1953,7 @@ class Delivery:
             valid = (row.stage == "diff_reviewer" and receipt.get("status") in ("verifying", "exhausted") and row.status == "completed"
                      and row.evidence_id == f"{child}:{row.stage}:{row.attempts}"
                      and row.evidence_id == receipt["evidence_id"] == finished["evidence_id"]
+                     and row.output == receipt.get("verification")
                      and row.model == receipt.get("model") == attempt["model"] == finished["model"]
                      and row.input_sha == data["reviewed_sha"] == attempt["input_sha"]
                      and models and None not in models and models == json.loads(finished["models"]))
@@ -2038,7 +2039,8 @@ class Delivery:
             baseline_guard=lambda: self._baseline_git(data, lease, "diff_reviewer"))
         self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
         # An interrupted gate must resume with this verifier, never replace it.
-        receipts[key].update(evidence_id=verifier.evidence_id, model=verifier.model)
+        receipts[key].update(evidence_id=verifier.evidence_id, model=verifier.model,
+                             verification=verifier.output)
         self.store.save_delivery(job_id, data, owner=lease.owner)
         self._gate(data, workspace, sha, rows["diff_reviewer"], data["checks"], lease)
         # Verify provider truth again after the agent turn, before invalidating any role inputs.

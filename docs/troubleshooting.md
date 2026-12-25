@@ -163,7 +163,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
-| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt and completion-event contributor records; the factory does not run a replacement verifier. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
 | `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
 
 Unattended publication through the Automation wrapper currently exits **3** before

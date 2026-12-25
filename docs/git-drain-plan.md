@@ -211,7 +211,7 @@ A settled draft resumes through feedback and watchdog handoff after any interrup
 number, exact review, checks and owned remote head are required. A reconciled record without its
 number, review or passing checks stops before any agent, normally with `PublicationBlocked`, on every
 submission until the evidence is restored; a changed remote stops with `HeadMismatch`. A recorded verifier
-must match its current attempt, input commit, model and the contributors saved when it finished. If the coordinator dies after the verifier completes but before its
+must match its current attempt, input commit, saved verdict, model and the contributors saved when it finished. If the coordinator dies after the verifier completes but before its
 evidence ID is saved on the receipt, a verifier record deleted later looks like one that never ran.
 
 ## Limits

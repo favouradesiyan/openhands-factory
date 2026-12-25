@@ -426,17 +426,20 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event", "event-model"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
     number, _ = arrive(env, "after-verifier")
+    if change == "output":
+        env[3].replies["diff_reviewer"] = "VERDICT: REJECT"
     crash(env, monkeypatch, number)
     drain(env)
     with env[1].db:
         for statement in {
             "child": ["DELETE FROM stages WHERE job_id LIKE '%:feedback:%'",
                       "DELETE FROM jobs WHERE job_id LIKE '%:feedback:%'"],
+            "output": [CHILD.format("output='VERDICT: APPROVE'")],
             "incomplete": [CHILD.format("status='pending'")], "input_sha": [CHILD.format("input_sha='other'")],
             "evidence_id": [CHILD.format("evidence_id='other'")], "model": [CHILD.format("model='other'")],
             "contributor": [CHILD.format("models='[null]'")],
