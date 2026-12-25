@@ -103,7 +103,9 @@ this protection. A local drain cannot confirm remote writes.
 When failure recording is uncertain, `StateReconciliationError` carries a sanitized diagnostic
 through lease cleanup and stops polling. Cleanup also preserves an explicit `LeaseLost`.
 Even if a later dispatch fails, the scheduler collects submitted workers before releasing their
-reservations. It saves completed sibling results with the feature block under its scheduler lease.
+reservations. A `KeyboardInterrupt` or `SystemExit` stored by a worker is that child's failure and
+does not skip its siblings; an interrupt of the scheduler itself still propagates.
+The scheduler saves completed sibling results with the feature block under its lease.
 If ownership changes or that write fails, the stop is unconfirmed.
 Operators must [inspect the saved state](troubleshooting.md#database-error-after-git-was-killed)
 before retrying.

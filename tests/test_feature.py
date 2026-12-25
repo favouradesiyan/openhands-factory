@@ -5,7 +5,7 @@ import json
 import os
 import sqlite3
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Lock
@@ -22,6 +22,29 @@ from oh_factory.executors import AcpExecutor, StageResult
 from oh_factory.feature import FeatureFactory, FeatureSpec, identity
 from oh_factory.scm import Draft, Issue
 from oh_factory.state import StateStore
+
+
+class DeferredFuture(Future):
+    """A real Future whose work runs in-process when its outcome is first collected."""
+
+    def __init__(self, work):
+        super().__init__()
+        self.work = work
+
+    def settle(self):
+        if not self.done():
+            try:
+                self.set_result(self.work())
+            except BaseException as exc:  # Process pool workers store these too.
+                self.set_exception(exc)
+
+    def result(self, timeout=None):
+        self.settle()
+        return super().result(timeout)
+
+    def exception(self, timeout=None):
+        self.settle()
+        return super().exception(timeout)
 
 
 class Tracker(FakeSCM):
@@ -761,12 +784,8 @@ def test_published_polling_does_not_starve_later_children_after_restart(
             if dispatch_crash and len(dispatched) == 1:
                 raise KeyboardInterrupt
 
-            class Worker:
-                def result(self):
-                    return {"status": "published"} if number == 42 else fn(*args)
-
             # Keep the reservation until results are collected, like a busy worker.
-            return Worker()
+            return DeferredFuture(lambda: {"status": "published"} if number == 42 else fn(*args))
 
     monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor", DeferredPool)
     if dispatch_crash:

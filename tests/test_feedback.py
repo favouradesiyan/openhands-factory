@@ -741,7 +741,9 @@ def test_tick_releases_reserved_slot_when_resume_save_fails(delivery, monkeypatc
             raise StageBlocked("lost while saving resume counter", "LeaseLost")
         return save(*args, **kwargs)
     monkeypatch.setattr(store, "save_delivery", fail)
-    assert c.tick("demo", scm) is None
+    with pytest.raises(StageBlocked, match="lost while saving resume counter") as raised:
+        c.tick("demo", scm)
+    assert raised.value.code == "LeaseLost"
     assert not store.db.execute("SELECT 1 FROM leases WHERE job_id=?", (blocked["job_id"],)).fetchone()
     assert scm.pushes == 1
 

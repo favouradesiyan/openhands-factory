@@ -1,4 +1,5 @@
 """Delivery and feature outcomes across dispatch, persistence and cleanup failures."""
+import signal
 import sqlite3
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -9,7 +10,7 @@ import pytest
 from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.lease import Lease
 from test_delivery import delivery  # noqa: F401
-from test_feature import feature, spec  # noqa: F401
+from test_feature import DeferredFuture, feature, spec  # noqa: F401
 
 
 @pytest.mark.parametrize("fault", [sqlite3.OperationalError, OSError])
@@ -87,7 +88,7 @@ def test_feature_collects_other_children_and_releases_reservations(feature, monk
                 if number == 42:
                     raise StateReconciliationError("DirtyWorkspace: cannot confirm failure recording")
                 return {"status": "dry-run"}
-            return SimpleNamespace(result=result)
+            return DeferredFuture(result)
 
     monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor", Pool)
     if fail_stop:
@@ -126,6 +127,87 @@ def test_feature_collects_other_children_and_releases_reservations(feature, monk
         assert saved["error_code"] == "StateReconciliationError"
         assert "DirtyWorkspace" in saved["error"] == saved["tasks"]["a"]["error"]
         assert saved["tasks"]["b"]["status"] == "dry-run"
+
+
+def stored(outcome):
+    future = Future()
+    if outcome == "cancelled":
+        assert future.cancel()
+    elif isinstance(outcome, BaseException):
+        future.set_exception(outcome)
+    else:
+        future.set_result(outcome)
+    return future
+
+
+def dispatch_stored(feature, monkeypatch, outcomes):
+    """Dispatch one child per outcome; return the scheduler and the submitted issue numbers."""
+    cfg, _, scm, _, _, factory = feature
+    cfg.max_active = cfg.projects["demo"].max_active = cfg.projects["demo"].feature.max_active = len(outcomes)
+    scm.add(44)
+    futures = dict(zip((42, 43, 44), outcomes))
+    factory.import_spec("stored", spec(*({"key": key, "repo": "owner/repo", "issue": number}
+                                         for key, number in zip("abc", futures))))
+    calls = []
+
+    def submit(fn, *args):
+        calls.append(args[3])
+        return futures[args[3]]
+    monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor",
+                        lambda **kw: nullcontext(SimpleNamespace(submit=submit)))
+    return factory, calls
+
+
+@pytest.mark.parametrize("first", [KeyboardInterrupt("PRIVATE"), SystemExit("PRIVATE"), "cancelled"],
+                         ids=["interrupt", "exit", "cancelled"])
+@pytest.mark.parametrize("uncertain", [True, False], ids=["uncertain-sibling", "alone"])
+def test_stored_worker_interruption_does_not_skip_siblings(feature, monkeypatch, first, uncertain):
+    name = "CancelledError" if first == "cancelled" else type(first).__name__
+    outcomes = [stored(first), stored({"status": "dry-run"})]
+    if uncertain:
+        outcomes.insert(1, stored(StateReconciliationError("GitFailed: recorder uncertain")))
+    factory, calls = dispatch_stored(feature, monkeypatch, outcomes)
+    saved = factory.tick("stored")
+    assert saved == factory.store.feature("stored") and "PRIVATE" not in str(saved)
+    assert saved["tasks"]["a"]["status"] == "blocked" and saved["tasks"]["a"]["error_code"] == name
+    assert saved["tasks"]["c" if uncertain else "b"]["status"] == "dry-run"
+    assert factory.store.db.execute("SELECT * FROM leases").fetchall() == []
+    if uncertain:
+        assert saved["status"] == "blocked" and saved["error_code"] == "StateReconciliationError"
+        assert "GitFailed" in saved["error"] == saved["tasks"]["b"]["error"]
+        assert factory.tick("stored") == saved and calls == [42, 43, 44]
+    else:
+        assert saved["status"] == "waiting" and calls == [42, 43]
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+def test_stored_worker_interruption_does_not_hide_lost_lease(feature, monkeypatch, interruption):
+    factory, _ = dispatch_stored(feature, monkeypatch, [
+        stored(interruption()), stored(StageBlocked("worker lease lost", "LeaseLost"))])
+    with pytest.raises(StageBlocked) as error:
+        factory.tick("stored")
+    assert error.value.code == "LeaseLost"
+
+
+def test_scheduler_interrupt_while_waiting_still_propagates(feature, monkeypatch):
+    class Waiting(Future):
+        def exception(self, timeout=None):
+            signal.raise_signal(signal.SIGINT)  # Python's real handler interrupts this thread.
+
+        result = exception
+
+    waiting = Waiting()
+    waiting.set_result({"status": "dry-run"})
+    factory, calls = dispatch_stored(feature, monkeypatch, [waiting])
+    # A background shell job inherits an ignored SIGINT.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            factory.tick("stored")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert calls == [42] and factory.store.feature("stored")["status"] == "running"
+    assert factory.store.db.execute("SELECT * FROM leases").fetchall() == []
 
 
 @pytest.mark.parametrize("cleanup", ["owns", "release"])
@@ -229,7 +311,7 @@ def test_partial_dispatch_collects_uncertain_child(feature, monkeypatch, fault):
             assert store.owns(*args[-1])
             events.append("collected")
             raise StateReconciliationError("GitFailed: git status failed (exit -9)")
-        return SimpleNamespace(result=result)
+        return DeferredFuture(result)
 
     monkeypatch.setattr(store, "save_feature", rotation)
     monkeypatch.setattr(Delivery, "reserve", claim)
@@ -274,7 +356,7 @@ def test_feature_release_priority(feature, monkeypatch, cleanup, outcome):
                 store.db.execute("UPDATE leases SET owner='successor' WHERE job_id='feature:cleanup:scheduler'")
         return {"status": "dry-run"}
 
-    pool = SimpleNamespace(submit=lambda *args: SimpleNamespace(result=result))
+    pool = SimpleNamespace(submit=lambda *args: DeferredFuture(result))
     monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor", lambda **kw: nullcontext(pool))
     if outcome == "success":
         with pytest.raises(sqlite3.OperationalError, match="PRIVATE cleanup"):
@@ -305,7 +387,7 @@ def test_feature_does_not_store_either_persistence_error(feature, monkeypatch):
         raise sqlite3.OperationalError("PRIVATE original")
 
     def submit(fn, *args):
-        return SimpleNamespace(result=lambda: Delivery(coordinator, args[2]).submit(args[3], args[-1]))
+        return DeferredFuture(lambda: Delivery(coordinator, args[2]).submit(args[3], args[-1]))
 
     monkeypatch.setattr(store, "run_phase", fail_phase)
     monkeypatch.setattr("oh_factory.feature.ProcessPoolExecutor", lambda **kw: nullcontext(SimpleNamespace(submit=submit)))

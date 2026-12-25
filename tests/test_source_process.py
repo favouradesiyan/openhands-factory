@@ -106,7 +106,7 @@ def live_filter(env, state):
             if value and running(int(value)):
                 yield int(value)
 
-    isolated = ready = False
+    isolated = completed = False
     try:
         wait_for(lambda: reaped() or (state / "isolated").exists())
         assert not status and os.getpgid(child) == child
@@ -124,19 +124,19 @@ def live_filter(env, state):
         assert cwd == before[0]["workspace"]
         assert command == ["git", "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
                            "status", "--porcelain", "--untracked-files=all"]
-        ready = True
         yield child, git_pid, filter_pid, before, reaped, status
+        completed = True
     finally:
         try:
             # Only signal the group while its unreaped leader still pins the ID.
             if not status:
                 try:
-                    if isolated and not ready:
+                    if isolated and not completed:
                         os.killpg(child, signal.SIGKILL)
                     else:
                         os.kill(child, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                except (ProcessLookupError, PermissionError):
+                    pass  # macOS refuses to signal a group that holds only zombies.
         finally:
             (state / "release").touch()
             wait_for(lambda: reaped() and not list(live_pids()) and
@@ -224,6 +224,30 @@ def test_assertion_reaps_coordinator_and_drains_filter(delivery, monkeypatch, tm
         os.waitpid(child, os.WNOHANG)
 
 
+def test_late_failure_kills_filter_that_ignores_release(delivery, monkeypatch, tmp_path):
+    env = enrol(delivery)
+    prepare(env, monkeypatch, 1)
+    # The real filter publishes both PIDs, then waits only for a rescue the fixture never sends.
+    delayed = FILTER.replace('"release"', '"rescue"').replace("+ 60", "+ 15")
+    assert '"release"' not in delayed and '"rescue"' in delayed and "+ 15" in delayed
+    monkeypatch.setitem(globals(), "FILTER", delayed)
+    owned = []
+    try:
+        with pytest.raises(AssertionError, match="late forced failure"):
+            with live_filter(env, tmp_path) as (child, git_pid, pid, before, reaped, status):
+                owned += [child, git_pid, pid]
+                raise AssertionError("late forced failure")
+        assert status == [-signal.SIGKILL] and not running(git_pid) and not running(pid)
+        assert not group_alive(child)
+        assert not (Path(before[0]["workspace"]) / "late.txt").exists()
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child, os.WNOHANG)
+    finally:
+        (tmp_path / "rescue").touch()
+        if owned:
+            wait_for(lambda: not any(map(running, owned[1:])) and not group_alive(owned[0]))
+
+
 def test_interruption_before_pid_publication(delivery, monkeypatch, tmp_path):
     env = enrol(delivery)
     prepare(env, monkeypatch, 1)
@@ -271,6 +295,8 @@ def group_alive(group):
         os.killpg(group, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        return True  # macOS reports unreaped zombies this way; keep waiting for them.
     if not Path("/proc/self").exists():
         return True
     # Orphan zombies in containers cannot execute and may have no init reaper.

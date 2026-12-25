@@ -7,7 +7,7 @@ import json
 import multiprocessing
 import re
 import uuid
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import CancelledError, ProcessPoolExecutor
 from contextlib import ExitStack, suppress
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -552,12 +552,15 @@ class FeatureFactory:
                         child_lost = None
                         for task, future in futures:
                             try:
-                                result = future.result()
-                            except StateReconciliationError as exc:
+                                # result() would raise a child's interrupt as if it were the scheduler's.
+                                exc = future.exception()
+                            except CancelledError as cancelled:
+                                exc = cancelled
+                            if isinstance(exc, StateReconciliationError):
                                 task.update(status="blocked", error_code="StateReconciliationError", error=str(exc))
                                 data.update(status="blocked", error_code=task["error_code"], error=str(exc))
                                 continue
-                            except Exception as exc:
+                            if exc is not None:
                                 if isinstance(exc, StageBlocked) and exc.code == "LeaseLost":
                                     child_lost = exc
                                     task.update(status="blocked", error_code=exc.code, error=str(exc))
@@ -565,6 +568,7 @@ class FeatureFactory:
                                 task.update(status="blocked", error_code=type(exc).__name__,
                                             error="delivery worker failed; inspect saved stage evidence")
                                 continue
+                            result = future.result()
                             task["status"] = result["status"] if result else "waiting"
                             if result:
                                 task.update(error_code=result.get("error_code"), error=result.get("error"))
