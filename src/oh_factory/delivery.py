@@ -1994,6 +1994,7 @@ class Delivery:
                 job = self.store.job(child)
                 if (receipt.get("status") not in ("verifying", "exhausted") or finding.key != key
                         or finding.sha != data["reviewed_sha"]
+                        or (rows or attempts) and not job
                         or job and Finding(**json.loads(job["task"])).key != key):
                     raise ValueError("finding differs from its verification input")
                 completed = (receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
@@ -2084,10 +2085,16 @@ class Delivery:
             + "\n\nLocal checks:\n" + json.dumps(self._check_evidence(data["checks"]))
             + f"\n\nExact commit: {sha}\nFinding:\n" + json.dumps(asdict(finding)), "PromptRedactionLimit")
         self.store.begin_run(verification_job, self.name, lease=lease)
-        verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer", prompt,
-            workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease,
-            baseline_guard=lambda: self._baseline_git(data, lease, "diff_reviewer"))
-        self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
+        try:
+            verifier = self.c.execute_stage(self.name, verification_job, "diff_reviewer", prompt,
+                workspace, independent_from=self.store.contributing_models(job_id, "implementer"), require_independent=True, lease=lease,
+                baseline_guard=lambda: self._baseline_git(data, lease, "diff_reviewer"))
+            self.store.finish_run(verification_job, "completed", lease=(lease.job_id, lease.owner))
+        except Exception as exc:
+            if isinstance(exc, StateReconciliationError) or getattr(exc, "code", None) == "LeaseLost":
+                raise
+            self._reload(job_id, data, "cannot reconcile feedback verifier completion")
+            raise
         # An interrupted gate must resume with this verifier, never replace it.
         receipts[key].update(evidence_id=verifier.evidence_id, model=verifier.model,
                              verification=verifier.output)

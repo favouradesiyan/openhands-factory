@@ -411,11 +411,18 @@ class Coordinator:
                     if lease:
                         lease.check()
                     effective = next(r for r in self.store.stages(job_id) if r.stage == stage)
-                    self.store.complete(job_id, stage, result.output,
-                        {**result.evidence, "input_sha": row.input_sha, "model": effective.model,
-                         "profile": effective.profile, "requested_profile": requested[0],
-                         "requested_model": requested[1], "usage": result.metadata}, lease=lease)
-                    return next(r for r in self.store.stages(job_id) if r.stage == stage)
+                    try:
+                        self.store.complete(job_id, stage, result.output,
+                            {**result.evidence, "input_sha": row.input_sha, "model": effective.model,
+                             "profile": effective.profile, "requested_profile": requested[0],
+                             "requested_model": requested[1], "usage": result.metadata}, lease=lease)
+                        return next(r for r in self.store.stages(job_id) if r.stage == stage)
+                    except Exception as failure:
+                        if getattr(failure, "code", None) == "LeaseLost":
+                            raise
+                        # Completion may have committed: blocking it would destroy the checkpoint.
+                        raise StateReconciliationError("cannot confirm stage completion; inspect durable state "
+                                                       "before retrying") from failure
                 except BaseException as exc:
                     cause = exc
                     if isinstance(exc, ProviderFailure):

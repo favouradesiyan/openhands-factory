@@ -426,7 +426,7 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "child-task"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "child-task", "child-job"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -451,6 +451,7 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
                             " WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [], "receipt-evidence": [], "receipt-rewind": [], "receipt-pointer": [], "finding-body": [],
             "child-task": ["UPDATE jobs SET task='{}' WHERE job_id LIKE '%:feedback:%'"],
+            "child-job": ["DELETE FROM jobs WHERE job_id LIKE '%:feedback:%'"],
         }[change]:
             env[1].db.execute(statement)
     if change.startswith("attempt-") and change != "attempt-number":
@@ -857,3 +858,53 @@ def test_unselected_old_finding_does_not_block_repaired_handoff(handoff):
     assert result["status"] == "published" and not result["error_code"], result
     assert result["feedback_receipts"][extra.key] == {"finding": asdict(extra), "status": "obsolete"}
     assert env[2].status_calls[-1][1:3] == ("software-factory/review", "success")
+
+
+@pytest.mark.parametrize("boundary", ["complete", "readback", "finish", "reload"])
+def test_handled_feedback_completion_failure_keeps_checkpoint(handoff, monkeypatch, boundary):
+    env = handoff
+    arrive(env, "after-verifier")
+    store, armed = env[1], {"readback": False, "reload": False}
+    complete, stages, finish_run, delivery = store.complete, store.stages, store.finish_run, store.delivery
+    with monkeypatch.context() as patch:
+        def completed(job, *args, **kwargs):
+            result = complete(job, *args, **kwargs)
+            if ":feedback:" in job:
+                if boundary == "complete":
+                    raise sqlite3.OperationalError("fixture acknowledgement lost")
+                if boundary == "readback":
+                    armed["readback"] = True
+            return result
+        def read_stages(job):
+            if armed["readback"] and ":feedback:" in job:
+                armed["readback"] = False
+                raise sqlite3.OperationalError("fixture readback failed")
+            return stages(job)
+        def finished(job, *args, **kwargs):
+            if ":feedback:" in job and boundary in ("finish", "reload"):
+                armed["reload"] = boundary == "reload"
+                raise sqlite3.OperationalError("fixture run acknowledgement lost")
+            return finish_run(job, *args, **kwargs)
+        def read_delivery(job):
+            if armed["reload"]:
+                raise sqlite3.OperationalError("fixture reload failed")
+            return delivery(job)
+        patch.setattr(store, "complete", completed)
+        patch.setattr(store, "stages", read_stages)
+        patch.setattr(store, "finish_run", finished)
+        patch.setattr(store, "delivery", read_delivery)
+        if boundary == "finish":
+            assert submit(env)["error_code"] == "OperationalError"
+        else:
+            with pytest.raises(StateReconciliationError):
+                submit(env)
+    saved = evidence(env)[1]
+    receipt = saved["feedback_receipts"][saved["feedback_pending"]]
+    row, = stages(f"{JOB}:feedback:{saved['feedback_pending']}")
+    assert row.status == "completed" and receipt["evidence_id"] == row.evidence_id
+    assert receipt["verification"] == row.output and receipt["model"] == row.model
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls + REPAIR
+    assert len(result["repairs"]) == 1 and writes(env)[:3] == (2, 1, 1)
