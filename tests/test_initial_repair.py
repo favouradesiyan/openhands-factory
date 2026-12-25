@@ -15,7 +15,7 @@ from conftest import fixture_command, reconcile_delivery
 from oh_factory.config import AcpProfile
 from oh_factory.coordinator import Coordinator
 from oh_factory.delivery import Delivery
-from oh_factory.errors import StageBlocked
+from oh_factory.errors import StageBlocked, StateReconciliationError
 from oh_factory.fallback import ProviderFailure
 from oh_factory.scm import git
 from oh_factory.state import StateStore
@@ -657,8 +657,13 @@ def test_legacy_acp_author_cannot_enter_initial_repair(initial, monkeypatch):
         store.db.execute('UPDATE attempts SET detail=? WHERE rowid=?', (json.dumps(evidence), record['rowid']))
     continued = reopen(initial)
     before = list(continued[3].calls)
-    result = submit(continued)
-    assert result['error_code'] == 'ModelIdentityMissing'
-    assert result['initial_repair']['receipts'] == []
-    assert None in continued[1].contributing_models(result['job_id'], 'planner')
+    saved = {r.stage: r for r in continued[1].stages('demo:issue-3')}
+    with pytest.raises(StateReconciliationError, match='completed delivery stage'):
+        submit(continued)
+    assert continued[1].delivery('demo:issue-3')['initial_repair']['receipts'] == []
+    assert None in continued[1].contributing_models('demo:issue-3', 'planner')
+    current = {r.stage: r for r in continued[1].stages('demo:issue-3')}
+    assert current['planner'].status == 'completed'
+    assert current['planner'].output == saved['planner'].output
+    assert current['planner'].evidence_id == saved['planner'].evidence_id
     assert continued[3].calls == before

@@ -303,10 +303,13 @@ def test_failed_clearing_follows_the_durable_record(handoff, monkeypatch, positi
     elif refused and position == "feedback-entry":  # The refusal returns by itself, without a drain.
         again = submit(env)
         assert again["error_code"] == "DirtyWorkspace" and "git_timeout" not in again and env[3].calls == calls
-    if refused:  # Left in place, an unpublished zero-budget resume would commit it.
-        stray[0].unlink()
     if marked:
         reconcile_delivery(env)
+    if refused:
+        head = git(stray[0].parent, "rev-parse", "HEAD")
+        assert submit(env)["error_code"] == "DirtyWorkspace" and env[3].calls == calls
+        assert git(stray[0].parent, "rev-parse", "HEAD") == head and stray[0].read_text() == "x"
+        stray[0].unlink()
     finish(env, calls, turns, position)
 
 

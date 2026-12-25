@@ -459,6 +459,8 @@ def test_diagnostic_read_failure_is_retryable_without_consuming_receipt(
     agents.replies["diff_reviewer"] = "Infrastructure issue.\nVERDICT: REJECT"
     result = delivery[-1].submit("demo", 3, scm)
     assert result["status"] == "published", result
-    # A pre-receipt block first resumes publication, then polls feedback again.
-    result = delivery[-1].tick("demo", scm)
+    # The settled draft resumes feedback immediately without repeating publication.
     assert len(result["feedback_receipts"]) == 1 and len(agents.calls) == 5
+    assert scm.pushes == 1 and result["reviewed_sha"] == sha
+    assert delivery[-1].tick("demo", scm) is None
+    assert len(agents.calls) == 5 and scm.pushes == 1

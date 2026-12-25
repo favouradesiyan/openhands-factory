@@ -90,7 +90,9 @@ not confirmed, nothing guarantees the gate: the operator must
 For Git between the author's return and the start of checks, and for the stage-baseline Git that
 `partial_work = "reset"` runs, the marker is saved before Git runs and cleared after it returns, so a
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
-enrolled author's saved dispatch, so an ordinary refusal can resume.
+enrolled author's saved dispatch, so an ordinary refusal can resume. A planner or reviewer leaves nothing
+to commit, so its completion transaction removes its own dispatch, matched by stage and earlier attempt.
+Any other saved dispatch stays and still refuses.
 
 An unpublished ordinary delivery enrolled in initial repairs also saves a pending `source-check`
 before checking the branch, HEAD and clean tree for each incomplete stage. Dispatch waits for
@@ -111,7 +113,8 @@ writes nothing more.
 A settled draft has a valid recorded number, a completed exact-commit review, passing checks and no
 active repair or publication intent. This is derived from saved evidence, not stored. Whatever error or
 reconciliation changed its displayed status, it resumes through feedback and watchdog handoff and is not
-published again. Published Autofix keeps its saved base here even if its draft URL is missing; the URL is
+published again. Published Autofix keeps its saved base here even if its draft URL is missing, and an
+enrolled draft skips the initial repair command policy; the URL is
 restored only from the exact recorded, owned draft. The feedback verifier's evidence ID and model are
 saved before the gate that follows it. A resume reuses that result or refuses, and never runs a
 replacement.
@@ -205,5 +208,6 @@ Retained completed reviews that contain no usable decision have a separate opera
 `reconcile-review` path. Its exact-state transaction stores the original reviewer row,
 baseline and attempt-history reference, then marks only that reviewer pending. The existing
 fingerprint fence applies on resume. Repair reservations, author provenance and review progress
-are unchanged. See the [reuse and recovery plan](review-recovery-plan.md) and
+are unchanged. The retired output, and the plan approval behind a diff review, must match the digest and
+finish event saved at completion. See the [reuse and recovery plan](review-recovery-plan.md) and
 [operator procedure](usage.md#recover-a-retained-unusable-review).

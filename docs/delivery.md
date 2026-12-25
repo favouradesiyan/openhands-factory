@@ -571,7 +571,10 @@ command; missing or contradictory results stop before agents or publication/watc
 identity and contributors must match the completed attempt and event. The returned review text must also
 match the output digest saved at completion. Both initial review decisions are checked before recording
 progress or spending a repair round. Feedback verifier completion and
-its parent receipt commit together, so interruption preserves a reusable checkpoint. An uncertain
+its parent receipt commit together, so interruption preserves a reusable checkpoint. An enrolled planner
+or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
+resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
+committed. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
@@ -581,9 +584,16 @@ stay queued until successful publication marks them obsolete. If a published Aut
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
 Watchdog handoff and authentication recovery still require evidence for
-the current commands. If `publication` is now `dry-run`, `submit` records a preview and restores the
+the current commands. If an enrolled settled draft lost only its URL, `submit` restores it from the
+recorded draft even if the configured commands changed; feedback still keeps the published ones.
+If `publication` is now `dry-run`, `submit` records a preview and restores the
 `published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
 repaired-commit check of an Autofix delivery, is not covered.
+
+Once a commit has saved checks, or a repair has saved its replacement commit, a retry stages nothing. It
+requires that exact HEAD and a clean checkout before anything else. `HeadMismatch` or `DirtyWorkspace`
+leaves HEAD, the index, the extra files and the completed evidence as they are; move the files aside or
+restore the saved HEAD, then run `submit`.
 
 ### Older review checkpoints
 
@@ -591,6 +601,9 @@ Older completion attempts without an output digest cannot prove which verdict wa
 with `PublicationBlocked` (or `FeedbackConflict` for a verifier). Preserve the checkout and history;
 restore a matching complete checkpoint from a trusted backup if one exists. Otherwise keep automatic
 publication paused and take the preserved changes through a fresh independent manual PR review.
+`tick` does not resume a published repair whose verifier, prior review or prior command results lack this
+proof, and Autofix does not re-verify its saved base; neither spends an attempt. `reconcile-review` also
+refuses such a review or plan approval.
 There is no supported in-place proof backfill: hashing the current row would bless an unverified restore.
 Do not erase the old run or reset its repair budget to bypass this refusal.
 

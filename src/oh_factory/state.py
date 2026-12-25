@@ -880,6 +880,7 @@ class StateStore:
             self._log_attempt(job_id, stage, "completed", json.dumps(
                 {**evidence, "output_sha256": hashlib.sha256(output.encode()).hexdigest()}))
             self._stage_event(job_id, stage, "finished")
+            self._settle_completed_dispatch(job_id, stage, lease)
             parent = _feedback_parent(job_id)
             if parent and stage == "diff_reviewer":
                 # The parent receipt and completed verifier must survive a crash together.
@@ -908,6 +909,23 @@ class StateStore:
         if isinstance(lease, ManualLease):
             lease.record = record
         return evidence_id
+
+    def _settle_completed_dispatch(self, job_id, stage, lease):
+        """A planner or reviewer leaves no artifact to commit, so its completion settles its own dispatch."""
+        if stage not in ("planner", "plan_reviewer", "diff_reviewer") or not lease or _reservation(lease)[0] != job_id:
+            return
+        data = self.delivery(job_id) or {}
+        policy = data.get("initial_repair") if not data.get("draft_url") else None
+        dispatch = (policy or {}).get("dispatch")
+        if (not isinstance(dispatch, dict) or policy.get("version") != 2
+                or type(dispatch.get("after_attempt")) is not int
+                or dispatch != {"stage": stage, "after_attempt": dispatch["after_attempt"]}
+                or not 0 <= dispatch["after_attempt"] < self.attempt_number(job_id, stage)):
+            return
+        del policy["dispatch"]
+        if policy.get("clean_retry", {}).get("stage") == stage:
+            del policy["clean_retry"]
+        self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
     def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False, lease=None) -> None:
         with self.db:

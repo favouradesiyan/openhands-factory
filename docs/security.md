@@ -29,7 +29,8 @@ The manifest is not a worker-drain proof or authority to overwrite remote work.
 `reconcile-review` is an explicit operator-only exception for an unusable completed
 initial review. Its drain and no-findings attestations must come from inspection of
 the exact conversation and worker-exit evidence. Arbitrary output text never establishes
-a provider outage. Explicit decision/progress markers cannot be discarded by this path;
+a provider outage. The output must match its completion digest, so replaced text cannot retire a rejection.
+Explicit decision/progress markers cannot be discarded by this path;
 the operator remains responsible for recognizing substantive feedback without those markers.
 Recovery retains the original review and all repair credit already spent, discards only
 that reviewer's active identity/baseline, and preserves every author identity. The command

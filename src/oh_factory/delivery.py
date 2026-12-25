@@ -78,23 +78,34 @@ class Delivery:
                         and result.get("command") == command and type(result.get("exit_code")) is int
                         and result["exit_code"] == 0 for command, result in zip(commands, results)))
 
-    def _completed_review(self, row, sha, stage="diff_reviewer"):
-        """Bind the current review to the attempt and contributors that actually finished."""
+    def _completion_proof(self, job_id, stage, number, sha, output):
+        """The finish event of the attempt that returned exactly this output for this input, or None."""
         try:
-            attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(row.job_id, row.stage)
-                        if a["outcome"] == "completed" and a["attempt"] == row.attempts]
+            attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(job_id, stage)
+                        if a["outcome"] == "completed" and a["attempt"] == number]
             finished, = [json.loads(data) for data, in self.store.db.execute(
                 "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
-                (row.job_id, row.stage, row.attempts))]
-            models = self.store.contributing_models(row.job_id, row.stage)
-            return (row.stage == stage and row.status == "completed"
-                    and row.evidence_id == f"{row.job_id}:{row.stage}:{row.attempts}" == finished["evidence_id"]
-                    and row.model == attempt["model"] == finished["model"]
-                    and row.input_sha == sha == attempt["input_sha"]
-                    and hashlib.sha256(row.output.encode()).hexdigest() == attempt["output_sha256"]
-                    and models and None not in models and models == json.loads(finished["models"]))
+                (job_id, stage, number))]
+            finished["models"] = json.loads(finished["models"])
+            if (finished["evidence_id"] == f"{job_id}:{stage}:{number}"
+                    and finished["model"] == attempt["model"] and attempt["input_sha"] == sha
+                    and hashlib.sha256(output.encode()).hexdigest() == attempt["output_sha256"]):
+                return finished
         except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+        return None
+
+    def _completed_review(self, row, sha, stage="diff_reviewer", *, retiring=False):
+        """Bind the current review to its finished attempt; a retired review contributes no identity."""
+        finished = self._completion_proof(row.job_id, row.stage, row.attempts, sha, row.output)
+        if (not finished or row.stage != stage or row.status != "completed" or row.input_sha != sha
+                or row.evidence_id != finished["evidence_id"] or row.model != finished["model"]):
             return False
+        try:
+            models = self.store.contributing_models(row.job_id, row.stage)
+        except (TypeError, ValueError):
+            return False
+        return retiring or bool(models and None not in models and models == finished["models"])
 
     def _review_checkpoint(self, data, job_id, *, current_commands=True):
         rows = {r.stage: r for r in self.store.stages(job_id)}
@@ -160,27 +171,27 @@ class Delivery:
             repair = data.get("repair") or {}
             repairs = data.get("repairs") or []
             key = repair.get("receipt")
-            receipt = data.get("feedback_receipts", {}).get(key, {})
             sha = repair.get("from_sha")
             checks = repair.get("prior_checks", {})
             job_id = self._delivery_job(data)
             if (not repairs or repairs[-1].get("receipt") != key
                     or repairs[-1].get("attempt") != repair.get("attempt")
                     or repair.get("attempt") != len(repairs) or len(repairs) > data.get("repair_limit", 0)
-                    or receipt.get("status") != "confirmed" or not approved(receipt.get("verification", ""))
                     or not approved(repair.get("prior_review_approval", ""))
                     or checks.get("status") != "passed" or checks.get("sha") != sha
-                    or checks.get("commands") != self.project.checks):
+                    or checks.get("commands") != self.project.checks or not self._complete_commands(checks)):
                 return False
-            original = [a for a in self.store.attempt_log(job_id, "diff_reviewer")
-                        if a["outcome"] == "completed"
-                        and f"{job_id}:diff_reviewer:{a['attempt']}" == repair.get("prior_review_evidence")]
-            verifiers = self.store.stages(f"{job_id}:feedback:{key}")
-            return bool(original and json.loads(original[-1]["detail"]).get("input_sha") == sha
-                        and verifiers and verifiers[0].status == "completed" and verifiers[0].input_sha == sha
-                        and verifiers[0].evidence_id == receipt.get("evidence_id")
-                        and approved(verifiers[0].output or ""))
-        except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+            # Repair admission reset the review row; its attempt and finish event still prove the approval.
+            evidence = repair["prior_review_evidence"]
+            original = self._completion_proof(job_id, "diff_reviewer", int(evidence.rsplit(":", 1)[1]), sha,
+                                              repair["prior_review_approval"])
+            if (not original or original["evidence_id"] != evidence
+                    or not original["models"]
+                    or not all(isinstance(model, str) and model.strip() for model in original["models"])):
+                return False
+            self._check_recorded_verifier(job_id, data)
+            return True
+        except (KeyError, TypeError, ValueError, IndexError, AttributeError, StageBlocked):
             return False
 
     def can_resume_repair(self, data):
@@ -754,6 +765,9 @@ class Delivery:
                        for r in policy["receipts"])):
             raise StageBlocked("recovery requires an unconsumed completed review without a decision or findings report",
                                "ReviewRecoveryUnavailable")
+        if not self._completed_review(row, row.input_sha, stage, retiring=True):
+            raise StageBlocked("completion proof for this review is missing or changed; its saved text cannot "
+                               "establish what the reviewer returned", "ReviewRecoveryUnavailable")
         if any(r.attempts and r.stage != stage and not self.store.contributing_models(job_id, r.stage)
                for r in rows.values()):
             raise StageBlocked("retained work lacks contributor identities", "WorkspaceDrainRequired")
@@ -767,7 +781,7 @@ class Delivery:
             prior = rows["plan_reviewer"]
             checks = data.get("checks", {})
             valid = (plan.status == "completed" and prior.status == "completed"
-                     and prior.input_sha == plan_input and approved(prior.output or "")
+                     and self._completed_review(prior, plan_input, "plan_reviewer") and approved(prior.output or "")
                      and rows["implementer"].status == "completed"
                      and checks.get("status") == "passed" and checks.get("commands") == policy["commands"]
                      and checks.get("sha") == row.input_sha == inspection["head"]
@@ -1298,7 +1312,8 @@ class Delivery:
 
     def _deliver(self, job_id, issue, data, lease):
         policy = data.get("initial_repair")
-        if policy and not data.get("draft_url"):
+        # The recovery gate has already refused interrupted work; a settled draft has only its URL to restore.
+        if policy and not data.get("draft_url") and not self._settled_draft(job_id, data):
             if policy.get("version") != 2 or policy.get("commands") != self.project.checks:
                 raise StageBlocked("initial repair policy or check commands changed", "InitialRepairConflict")
             rows = {r.stage: r for r in self.store.stages(job_id)}
@@ -1664,7 +1679,14 @@ class Delivery:
                              + json.dumps(receipt["finding"]) + "\nVerification:\n" + receipt["verification"])
         implementation = run("implementer", "Implement the approved spec and run its checks. Leave your changes "
                              "uncommitted in the working tree; do not commit, push, or change git config.\n\n" + task + "\n\nSpec:\n" + (spec.output or "") + repair_prompt)
+        # Checks and their review belong to a saved commit. Later files must never be staged onto it.
+        committed = ((repair or {}).get("sha") or (data.get("checks") or {}).get("sha")
+                     or (None if repair else data.get("reviewed_sha")))
         with self._marked_git(data, lease, "post-author", author_finished=True):
+            if committed:
+                if self._head(workspace) != committed:
+                    raise StageBlocked("HEAD differs from the saved commit", "HeadMismatch")
+                self._clean(workspace)
             if finding:
                 self._autofix().check_diff(finding, workspace, data["base_sha"])
             if data.get("initial_repair") and not data.get("draft_url"):

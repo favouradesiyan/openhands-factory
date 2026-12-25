@@ -10,6 +10,8 @@ that reviewer pending. Existing repair receipts and their limit are unchanged.
 `ReviewRecoveryUnavailable` means this is outside the narrow supported initial-delivery
 case, or the review contains a decision/progress marker or already consumed evidence.
 Keep those findings and use normal repair or separate source/ownership reconciliation.
+It also means that the completion proof is missing or differs from the saved text: restore a
+trusted backup or use the [older checkpoint guidance](delivery.md#older-review-checkpoints).
 `ReviewRecoveryConflict` means the manifest, input, configuration, prerequisites or
 attestation is invalid or changed; inspect the current state and request a fresh plan.
 `WorkspaceDrainRequired`, `LeaseActive` and `HeadMismatch` retain their existing meanings:
@@ -133,7 +135,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
 | `JobOwnershipConflict` | A manual job already uses this issue's `PROJECT:issue-N` ID. Delivery changed nothing. Inspect it with `status`, then finish or retire it through [manual recovery](usage.md#recover-a-manual-smoke-job) with the same ID. Completion or retirement does not hand the ID to delivery: remove the ready label from this issue and deliver the task from a new one. `tick` still tries other issues and reports this code only when nothing else progressed. A feature child waits with this code while its siblings continue; it cannot proceed under this issue number. Never delete the manual record to free the ID. |
 | `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
-| `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. |
+| `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. After a commit was checked or reviewed, files that appeared later are left unstaged: move them aside, then run `submit`. |
 | `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
@@ -314,7 +316,9 @@ in the dashboard's attempt history. This is expected in these cases:
 Failures before an attempt starts, and failures the executor reports as non-contributing
 (such as a login refusal before the first prompt), need no drain. After a reconciliation,
 `submit` resumes the job. `tick` can also resume a published repair, spending one of its three
-saved resume attempts, unless the original failure was an ordinary exception such as
+saved resume attempts. It skips a repair whose review, verifier or command evidence is incomplete
+or changed, without spending one; `submit` reports `FeedbackConflict` if the verifier is the cause.
+`tick` also skips the repair if the original failure was an ordinary exception such as
 `RuntimeError`; that case needs an explicit `submit`.
 
 For manual `WorkspaceDrainRequired`, inspect the original stage diagnostic and
