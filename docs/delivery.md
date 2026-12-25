@@ -579,7 +579,7 @@ completion save or readback stops with `StateReconciliationError` instead of blo
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
 committed receipt before recording an error. An admitted repair revalidates its confirmed finding, child
-task and completed approving verifier before any agent can resume. Unselected findings on the old head
+task, completed approving verifier, prior review and prior command results before any agent can resume. Unselected findings on the old head
 stay queued until successful publication marks them obsolete. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
@@ -597,8 +597,10 @@ leaves HEAD, the index, the extra files and the completed evidence as they are; 
 restore the saved HEAD, then run `submit`.
 
 Completion is the only operation that settles a planner or reviewer dispatch. A successful response
-reloads that durable record; an unmatched dispatch stays blocked. Any completed verifier attempt in
-history requires matching current completion and parent receipt proof, even if a partial restore moved
+reloads that durable record; only the exact dispatch captured before the invocation can settle, including
+when one invocation needed several provider attempts. A changed dispatch stays blocked. Returning an
+already completed stage does not settle another stage's pending dispatch. Any completed verifier attempt
+or finish event in history requires matching current completion and parent receipt proof, even if a partial restore moved
 the current row to an earlier attempt. A failed reload after initial repair admission stops with
 `StateReconciliationError`, preserving any committed rejection receipt and consumed round.
 
@@ -608,8 +610,10 @@ Older completion attempts without an output digest cannot prove which verdict wa
 with `PublicationBlocked` (or `FeedbackConflict` for a verifier). Preserve the checkout and history;
 restore a matching complete checkpoint from a trusted backup if one exists. Otherwise keep automatic
 publication paused and take the preserved changes through a fresh independent manual PR review.
-`tick` does not resume a published repair whose verifier, prior review or prior command results lack this
-proof, and Autofix does not re-verify its saved base; neither spends an attempt. `reconcile-review` also
+`submit` and `tick` do not resume a published repair whose verifier, prior review or prior command results
+lack this proof, and Autofix does not re-verify its saved base. Automatic resumption spends no attempt
+when this proof is missing. Explicit `submit` validates the prior commands as recorded, then runs the
+current configured commands for the replacement. `reconcile-review` also
 refuses such a review or plan approval.
 There is no supported in-place proof backfill: hashing the current row would bless an unverified restore.
 Do not erase the old run or reset its repair budget to bypass this refusal.

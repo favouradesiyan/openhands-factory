@@ -166,7 +166,7 @@ class Delivery:
         finding = self.store.finding(data.get("autofix_fingerprint", ""))
         return (finding or {}).get("delivery_job") or self._job_id(int(data["issue"].rsplit("/", 1)[-1]))
 
-    def _repair_checkpoint(self, data):
+    def _repair_checkpoint(self, data, *, current_commands=True):
         try:
             repair = data.get("repair") or {}
             repairs = data.get("repairs") or []
@@ -179,7 +179,8 @@ class Delivery:
                     or repair.get("attempt") != len(repairs) or len(repairs) > data.get("repair_limit", 0)
                     or not approved(repair.get("prior_review_approval", ""))
                     or checks.get("status") != "passed" or checks.get("sha") != sha
-                    or checks.get("commands") != self.project.checks or not self._complete_commands(checks)):
+                    or current_commands and checks.get("commands") != self.project.checks
+                    or not self._complete_commands(checks)):
                 return False
             # Repair admission reset the review row; its attempt and finish event still prove the approval.
             evidence = repair["prior_review_evidence"]
@@ -1577,7 +1578,9 @@ class Delivery:
                 return
         repair = data.get("repair")
         if repair:
-            self._check_recorded_verifier(job_id, data)
+            if not self._repair_checkpoint(data, current_commands=False):
+                raise StageBlocked("admitted repair evidence is missing or changed; restore it before retrying",
+                                   "FeedbackConflict")
             # Remote edits never become repair input, even after an interrupted turn.
             self._owned_remote(issue, data, self._repair_heads(data))
 
@@ -1651,7 +1654,7 @@ class Delivery:
                     policy.pop("dispatch", None)
                     self.store.save_delivery(job_id, data, owner=lease.owner)
                 raise
-            if policy and stage != "implementer":
+            if policy and stage != "implementer" and row.status != "completed":
                 # Completion alone settles its matching dispatch. Do not overwrite a refused settlement.
                 self._reload(job_id, data, "cannot reload completed stage dispatch")
                 policy = data.get("initial_repair") or {}
@@ -2027,6 +2030,9 @@ class Delivery:
             child = f"{job_id}:feedback:{key}"
             rows = self.store.stages(child)
             attempts = self.store.attempt_log(child, "diff_reviewer")
+            finished = self.store.db.execute(
+                "SELECT 1 FROM stage_events WHERE job_id=? AND stage='diff_reviewer' AND event='finished' LIMIT 1",
+                (child,)).fetchone()
             active = bool(repair and repair["receipt"] == key)
             statuses = ("confirmed",) if active else ("verifying", "exhausted")
             sha = repair["from_sha"] if active else data["reviewed_sha"]
@@ -2040,7 +2046,7 @@ class Delivery:
                     raise ValueError("finding differs from its verification input")
                 completed = (active or receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
                              or any(row.status == "completed" for row in rows)
-                             or any(a["outcome"] == "completed" for a in attempts))
+                             or any(a["outcome"] == "completed" for a in attempts) or finished is not None)
                 if not completed:
                     continue
                 row, = rows

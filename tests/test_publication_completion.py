@@ -256,9 +256,8 @@ def test_polling_charges_no_resume_for_an_unproven_repair(delivery, monkeypatch,
     assert env[-1].tick("demo", env[2]) is None
     assert evidence(env) == before and "resume_attempts" not in before[1]["repairs"][-1]
     assert env[3].calls == calls and writes(env) == written
-    if change.startswith("verifier"):
-        assert submit(env)["error_code"] == "FeedbackConflict"
-        assert env[3].calls == calls and writes(env) == written
+    assert submit(env)["error_code"] == "FeedbackConflict"
+    assert env[3].calls == calls and writes(env) == written
 
 
 def test_proven_repair_resumes_beside_an_unselected_finding(delivery, monkeypatch):  # noqa: F811
@@ -371,3 +370,33 @@ def test_unsettled_or_interrupted_work_keeps_its_gates(handoff, change, code):  
     assert now[0] == before[0] and env[3].calls == calls and writes(env) == written
     if change != "repair":  # A refused repair records its own error.
         assert history(now[1]) == history(before[1])
+
+
+def test_rewound_dispatch_after_a_prior_review_is_not_settled(initial):
+    env = initial[0]
+    def review(ws):
+        if env[3].calls.count("plan_reviewer") == 1:
+            env[3].replies["plan_reviewer"] = "Missing acceptance case.\nVERDICT: REJECT"
+            return
+        env[3].replies["plan_reviewer"] = "VERDICT: APPROVE"
+        with sqlite3.connect(env[0].state_db) as db:
+            data = json.loads(db.execute("SELECT data FROM deliveries").fetchone()[0])
+            assert data["initial_repair"]["dispatch"] == {"stage": "plan_reviewer", "after_attempt": 1}
+            data["initial_repair"]["dispatch"]["after_attempt"] = 0
+            db.execute("UPDATE deliveries SET data=?", (json.dumps(data),))
+    env[3].hooks["plan_reviewer"] = review
+    result = submit(env)
+    assert result["error_code"] == DRAIN, result
+    assert result["initial_repair"]["dispatch"] == {"stage": "plan_reviewer", "after_attempt": 0}
+    assert len(result["initial_repair"]["receipts"]) == 1
+    assert env[3].calls == ["planner", "plan_reviewer", "planner", "plan_reviewer"]
+
+
+def test_explicit_repair_runs_current_commands_after_validating_prior_proof(delivery, monkeypatch):
+    env, _ = interrupted_repair(delivery, monkeypatch)
+    commands = ["test -f validation.txt"]
+    env[0].projects["demo"].checks = commands
+    result = submit(env)
+    assert result["status"] == "published", (result["error_code"], result["error"])
+    assert result["checks"]["commands"] == commands
+    assert result["checks"]["status"] == "passed"

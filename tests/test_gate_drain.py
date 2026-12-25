@@ -429,7 +429,7 @@ CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
                                     "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
-                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "child-task", "child-job", "double-rewind"])
+                                    "attempt-model", "attempt-detail", "completion-event", "event-model", "output", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "child-task", "child-job", "double-rewind", "finish-only"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -454,6 +454,8 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
                             " WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [], "receipt-evidence": [], "receipt-rewind": [], "receipt-pointer": [], "finding-body": [],
             "double-rewind": [CHILD.format("status='pending', attempts=0, output=NULL, evidence_id=NULL")],
+            "finish-only": [CHILD.format("status='pending', attempts=0, output=NULL, evidence_id=NULL"),
+                            "DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"],
             "child-task": ["UPDATE jobs SET task='{}' WHERE job_id LIKE '%:feedback:%'"],
             "child-job": ["DELETE FROM jobs WHERE job_id LIKE '%:feedback:%'"],
         }[change]:
@@ -468,12 +470,12 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             else:
                 detail["input_sha" if change == "attempt-sha" else "model"] = "different"
             env[1].db.execute("UPDATE attempts SET detail=? WHERE rowid=?", (json.dumps(detail), row["rowid"]))
-    if change in ("receipt", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "double-rewind"):
+    if change in ("receipt", "receipt-evidence", "receipt-rewind", "receipt-pointer", "finding-body", "double-rewind", "finish-only"):
         saved = env[1].delivery(JOB)
         receipt = saved["feedback_receipts"][saved["feedback_pending"]]
         if change == "receipt":
             receipt["status"] = "ignored"
-        elif change in ("receipt-rewind", "receipt-pointer", "double-rewind"):
+        elif change in ("receipt-rewind", "receipt-pointer", "double-rewind", "finish-only"):
             if change == "receipt-pointer":
                 saved.pop("feedback_pending")
             for field in ("evidence_id", "model", "verification"):
