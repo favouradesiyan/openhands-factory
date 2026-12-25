@@ -658,7 +658,7 @@ def test_legacy_acp_author_cannot_enter_initial_repair(initial, monkeypatch):
     continued = reopen(initial)
     before = list(continued[3].calls)
     saved = {r.stage: r for r in continued[1].stages('demo:issue-3')}
-    with pytest.raises(StateReconciliationError, match='completed delivery stage'):
+    with pytest.raises(StateReconciliationError, match='ModelIdentityMissing.*completed delivery stage'):
         submit(continued)
     assert continued[1].delivery('demo:issue-3')['initial_repair']['receipts'] == []
     assert None in continued[1].contributing_models('demo:issue-3', 'planner')

@@ -1365,12 +1365,11 @@ class Delivery:
             revised = self.store.start_initial_repair(
                 job_id, lease.owner, stage, expected, source_snapshot=data["issue_snapshot"],
                 source_finding=source_finding, malformed=malformed)
-        except BaseException:
+        except BaseException as failure:
             # A commit can succeed before the caller receives its result.
-            saved = self.store.delivery(job_id)
-            if saved:
-                data.clear()
-                data.update(saved)
+            if getattr(failure, "code", None) == "LeaseLost":
+                raise
+            self._reload(job_id, data, "cannot reconcile initial repair admission")
             raise
         data.clear()
         data.update(revised)
@@ -1652,11 +1651,17 @@ class Delivery:
                     policy.pop("dispatch", None)
                     self.store.save_delivery(job_id, data, owner=lease.owner)
                 raise
-            if policy and policy.get("clean_retry", {}).get("stage") == stage:
-                policy.pop("clean_retry", None)
             if policy and stage != "implementer":
-                policy.pop("dispatch", None)
-                self.store.save_delivery(job_id, data, owner=lease.owner)
+                # Completion alone settles its matching dispatch. Do not overwrite a refused settlement.
+                self._reload(job_id, data, "cannot reload completed stage dispatch")
+                policy = data.get("initial_repair") or {}
+                if policy.get("version") != 2:
+                    raise StageBlocked("initial repair policy changed", "InitialRepairConflict")
+                if policy.get("dispatch"):
+                    raise StageBlocked("completed stage does not match the saved dispatch",
+                                       "WorkspaceDrainRequired")
+            elif policy and policy.get("clean_retry", {}).get("stage") == stage:
+                policy.pop("clean_retry", None)
             return result
 
         spec = run("planner", "Write a scoped implementation spec with acceptance checks.\n\n" + task)
@@ -1689,10 +1694,11 @@ class Delivery:
                 self._clean(workspace)
             if finding:
                 self._autofix().check_diff(finding, workspace, data["base_sha"])
-            if data.get("initial_repair") and not data.get("draft_url"):
-                self._initial_commit(job_id, data, lease, implementation)
-            else:
-                self._commit_work(workspace, job_id, repair=bool(repair))
+            if not committed:
+                if data.get("initial_repair") and not data.get("draft_url"):
+                    self._initial_commit(job_id, data, lease, implementation)
+                else:
+                    self._commit_work(workspace, job_id, repair=bool(repair))
             sha = self._head(workspace)
             self._clean(workspace)
             if repair:
@@ -2034,8 +2040,7 @@ class Delivery:
                     raise ValueError("finding differs from its verification input")
                 completed = (active or receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
                              or any(row.status == "completed" for row in rows)
-                             or any(a["outcome"] == "completed" and (not rows or any(
-                                 row.attempts == a["attempt"] for row in rows)) for a in attempts))
+                             or any(a["outcome"] == "completed" for a in attempts))
                 if not completed:
                     continue
                 row, = rows

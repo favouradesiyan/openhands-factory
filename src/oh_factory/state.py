@@ -579,7 +579,8 @@ class StateStore:
                                   (job_id, stage)).fetchone()
             if row and row["status"] == "completed" and self.governing_delivery(job_id) is not None:
                 # A failed cached read cannot invalidate durable completed work.
-                raise StateReconciliationError("completed delivery stage must be preserved; retry the handoff")
+                raise StateReconciliationError(
+                    f"{code}: {error}. completed delivery stage must be preserved; retry the handoff")
             if isinstance(lease, ManualLease) and row["status"] == "completed":
                 self._finish_run(job_id, "blocked", code, error)
                 return

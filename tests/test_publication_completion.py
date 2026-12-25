@@ -183,7 +183,8 @@ def test_author_completion_keeps_its_dispatch_for_the_commit(handoff, monkeypatc
 
 
 @pytest.mark.parametrize("change", ["stage", "attempt", "type", "version"])
-def test_unmatched_dispatch_is_not_settled(handoff, monkeypatch, change):  # noqa: F811
+@pytest.mark.parametrize("boundary", ["ack", "normal"])
+def test_unmatched_dispatch_is_not_settled(handoff, monkeypatch, change, boundary):  # noqa: F811
     env = enrol(handoff)
 
     def alter(ws):
@@ -197,7 +198,12 @@ def test_unmatched_dispatch_is_not_settled(handoff, monkeypatch, change):  # noq
                                            "type": {"after_attempt": False}}[change])
             db.execute("UPDATE deliveries SET data=?", (json.dumps(data),))
     env[3].hooks["plan_reviewer"] = alter
-    saved, row = interrupted_completion(env, monkeypatch, "plan_reviewer", "ack")
+    if boundary == "ack":
+        saved, row = interrupted_completion(env, monkeypatch, "plan_reviewer", "ack")
+    else:
+        submit(env)
+        saved = env[1].delivery(JOB)
+        row = next(r for r in env[1].stages(JOB) if r.stage == "plan_reviewer")
     assert row.status == "completed" and saved["initial_repair"]["dispatch"]
     env = restart(env)
     calls = list(env[3].calls)

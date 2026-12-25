@@ -14,6 +14,9 @@ It also means that the completion proof is missing or differs from the saved tex
 trusted backup or use the [older checkpoint guidance](delivery.md#older-review-checkpoints).
 `ReviewRecoveryConflict` means the manifest, input, configuration, prerequisites or
 attestation is invalid or changed; inspect the current state and request a fresh plan.
+When a completed stage cannot be reused, `StateReconciliationError` retains the original refusal
+code and message while preserving its output and evidence. Resolve that diagnostic; do not reset
+the completed stage merely to obtain another answer.
 `WorkspaceDrainRequired`, `LeaseActive` and `HeadMismatch` retain their existing meanings:
 do not remove history, overwrite files, or reset the budget to bypass them. A fresh rejection
 after recovery can still produce `InitialRepairBudgetExhausted`.

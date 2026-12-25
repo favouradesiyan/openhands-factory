@@ -591,9 +591,16 @@ If `publication` is now `dry-run`, `submit` records a preview and restores the
 repaired-commit check of an Autofix delivery, is not covered.
 
 Once a commit has saved checks, or a repair has saved its replacement commit, a retry stages nothing. It
-requires that exact HEAD and a clean checkout before anything else. `HeadMismatch` or `DirtyWorkspace`
+skips both staging and commit helpers entirely and requires that exact HEAD and a clean checkout.
+`HeadMismatch` or `DirtyWorkspace`
 leaves HEAD, the index, the extra files and the completed evidence as they are; move the files aside or
 restore the saved HEAD, then run `submit`.
+
+Completion is the only operation that settles a planner or reviewer dispatch. A successful response
+reloads that durable record; an unmatched dispatch stays blocked. Any completed verifier attempt in
+history requires matching current completion and parent receipt proof, even if a partial restore moved
+the current row to an earlier attempt. A failed reload after initial repair admission stops with
+`StateReconciliationError`, preserving any committed rejection receipt and consumed round.
 
 ### Older review checkpoints
 
