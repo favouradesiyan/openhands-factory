@@ -74,5 +74,6 @@ not permission to ignore a valid independent rejection. Carry feedback forward,
 fix the defect and review the replacement SHA. The five-repair cap is not a target
 number of attempts or a reason to lower review quality.
 
-Release automation is tracked separately in #21. Do not create the first release
-while backlog and live acceptance gates remain unfinished.
+Release automation is tracked separately in #21. The [release plan](release-plan.md) describes the
+proposed supervised 0.0.1 setup and its validation gates; no release workflow is installed yet.
+Do not create the first release while backlog and live acceptance gates remain unfinished.
