@@ -568,18 +568,29 @@ An already settled draft also continues this way after an ordinary error such as
 updated again. Feedback retains the check commands recorded at publication; a new repair runs the
 current configured commands. Settled delivery evidence must include a successful result for every recorded
 command; missing or contradictory results stop before agents or publication/watchdog writes. Review
-identity and contributors must match the completed attempt and event. Feedback verifier completion and
+identity and contributors must match the completed attempt and event. The returned review text must also
+match the output digest saved at completion. Feedback verifier completion and
 its parent receipt commit together, so interruption preserves a reusable checkpoint. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
-stage. A failed cached-verifier read also preserves the completed stage, and a failed ownership read
+stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
-committed receipt before recording an error. If a published Autofix replay fails, retrying requires the same completed
+committed receipt before recording an error. An admitted repair revalidates its confirmed finding, child
+task and completed approving verifier before any agent can resume. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
 Watchdog handoff and authentication recovery still require evidence for
 the current commands. If `publication` is now `dry-run`, `submit` records a preview and restores the
 `published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
 repaired-commit check of an Autofix delivery, is not covered.
+
+### Older review checkpoints
+
+Older completion attempts without an output digest cannot prove which verdict was returned. They stop
+with `PublicationBlocked` (or `FeedbackConflict` for a verifier). Preserve the checkout and history;
+restore a matching complete checkpoint from a trusted backup if one exists. Otherwise keep automatic
+publication paused and take the preserved changes through a fresh independent manual PR review.
+There is no supported in-place proof backfill: hashing the current row would bless an unverified restore.
+Do not erase the old run or reset its repair budget to bypass this refusal.
 
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before

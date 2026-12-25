@@ -577,9 +577,9 @@ class StateStore:
                     job_id, data, stage, baseline_after_attempt, expected_status="pending")
             row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
-            if row and row["status"] == "completed" and stage == "diff_reviewer" and _feedback_parent(job_id):
-                # A read failure cannot invalidate the verifier committed with its parent receipt.
-                raise StateReconciliationError("completed feedback verifier must be preserved; retry the handoff")
+            if row and row["status"] == "completed" and self.governing_delivery(job_id) is not None:
+                # A failed cached read cannot invalidate durable completed work.
+                raise StateReconciliationError("completed delivery stage must be preserved; retry the handoff")
             if isinstance(lease, ManualLease) and row["status"] == "completed":
                 self._finish_run(job_id, "blocked", code, error)
                 return
@@ -877,7 +877,8 @@ class StateStore:
                 " finished_at=?, updated_at=? WHERE job_id=? AND stage=?",
                 (output, evidence_id, time.time(), time.time(), job_id, stage),
             )
-            self._log_attempt(job_id, stage, "completed", json.dumps(evidence))
+            self._log_attempt(job_id, stage, "completed", json.dumps(
+                {**evidence, "output_sha256": hashlib.sha256(output.encode()).hexdigest()}))
             self._stage_event(job_id, stage, "finished")
             parent = _feedback_parent(job_id)
             if parent and stage == "diff_reviewer":

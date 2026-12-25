@@ -91,6 +91,7 @@ class Delivery:
                     and row.evidence_id == f"{row.job_id}:{row.stage}:{row.attempts}" == finished["evidence_id"]
                     and row.model == attempt["model"] == finished["model"]
                     and row.input_sha == sha == attempt["input_sha"]
+                    and hashlib.sha256(row.output.encode()).hexdigest() == attempt["output_sha256"]
                     and models and None not in models and models == json.loads(finished["models"]))
         except (KeyError, TypeError, ValueError, AttributeError):
             return False
@@ -1562,6 +1563,7 @@ class Delivery:
                 return
         repair = data.get("repair")
         if repair:
+            self._check_recorded_verifier(job_id, data)
             # Remote edits never become repair input, even after an interrupted turn.
             self._owned_remote(issue, data, self._repair_heads(data))
 
@@ -1984,28 +1986,34 @@ class Delivery:
         keys = {key for key, receipt in receipts.items() if receipt.get("status") in ("verifying", "exhausted")}
         if data.get("feedback_pending"):
             keys.add(data["feedback_pending"])
+        repair = data.get("repair")
+        if repair:
+            keys.add(repair["receipt"])
         for key in keys:
             receipt = receipts.get(key, {})
             child = f"{job_id}:feedback:{key}"
             rows = self.store.stages(child)
             attempts = self.store.attempt_log(child, "diff_reviewer")
+            active = bool(repair and repair["receipt"] == key)
+            statuses = ("confirmed",) if active else ("verifying", "exhausted")
+            sha = repair["from_sha"] if active else data["reviewed_sha"]
             try:
                 finding = Finding(**receipt["finding"])
                 job = self.store.job(child)
-                if (receipt.get("status") not in ("verifying", "exhausted") or finding.key != key
-                        or finding.sha != data["reviewed_sha"]
+                if (receipt.get("status") not in statuses or finding.key != key
+                        or finding.sha != sha
                         or (rows or attempts) and not job
                         or job and Finding(**json.loads(job["task"])).key != key):
                     raise ValueError("finding differs from its verification input")
-                completed = (receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
+                completed = (active or receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
                              or any(row.status == "completed" for row in rows)
                              or any(a["outcome"] == "completed" and (not rows or any(
                                  row.attempts == a["attempt"] for row in rows)) for a in attempts))
                 if not completed:
                     continue
                 row, = rows
-                if (receipt.get("status") not in ("verifying", "exhausted")
-                        or not self._completed_review(row, data["reviewed_sha"])
+                if (receipt.get("status") not in statuses
+                        or not self._completed_review(row, sha) or active and not approved(row.output or "")
                         or row.evidence_id != receipt.get("evidence_id")
                         or row.model != receipt.get("model") or row.output != receipt.get("verification")):
                     raise ValueError("completed verifier differs from its receipt")

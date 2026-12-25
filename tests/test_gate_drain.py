@@ -1008,3 +1008,88 @@ def test_cached_feedback_read_failure_preserves_completed_child(handoff, monkeyp
     result = submit(restart(env))
     assert result["status"] == "published" and not result["error_code"], result
     assert env[3].calls == calls + REPAIR and len(result["repairs"]) == 1
+
+
+@pytest.mark.parametrize("enrolled", [False, True])
+def test_cached_publication_read_failure_preserves_completed_review(handoff, monkeypatch, enrolled):
+    env = enrol(handoff) if enrolled else handoff
+    crash(env, monkeypatch, 1)
+    drain(env)
+    env = restart(env)
+    store, coordinator = env[1], env[-1]
+    stages, execute = store.stages, coordinator._execute_stage
+    armed, failed = [], []
+    before = evidence(env)
+    with monkeypatch.context() as patch:
+        def executing(project, job, stage, *args, **kwargs):
+            if job == JOB and stage == "diff_reviewer":
+                armed.append(True)
+            return execute(project, job, stage, *args, **kwargs)
+        def read(job):
+            if armed and job == JOB and not failed:
+                failed.append(True)
+                raise sqlite3.OperationalError("cached publication review read failed")
+            return stages(job)
+        patch.setattr(coordinator, "_execute_stage", executing)
+        patch.setattr(store, "stages", read)
+        try:
+            submit(env)
+        except StateReconciliationError:
+            pass
+    assert failed
+    after = evidence(env)
+    assert after[0]["stages"] == before[0]["stages"]
+    assert after[0]["attempts"] == before[0]["attempts"]
+    calls = list(env[3].calls)
+    result = submit(restart(env))
+    assert result["status"] == "published" and not result["error_code"], result
+    assert env[3].calls == calls and writes(env)[:3] == (1, 1, 0)
+
+
+@pytest.mark.parametrize("change", ["verdict", "legacy-proof"])
+def test_publication_verdict_matches_completed_output(handoff, monkeypatch, change):
+    env = handoff
+    if change == "verdict":
+        env[3].replies["diff_reviewer"] = "VERDICT: REJECT"
+        assert submit(env)["error_code"] == "ReviewRejected"
+        with env[1].db:
+            env[1].db.execute("UPDATE stages SET output='VERDICT: APPROVE' WHERE job_id=? AND stage='diff_reviewer'", (JOB,))
+    else:
+        crash(env, monkeypatch, 1)
+        drain(env)
+        with env[1].db:
+            env[1].db.execute("UPDATE attempts SET detail=json_remove(detail,'$.output_sha256') WHERE job_id=? AND stage='diff_reviewer' AND outcome='completed'", (JOB,))
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    for _ in range(2):
+        env = restart(env)
+        assert submit(env)["error_code"] == "PublicationBlocked"
+        assert env[3].calls == calls and writes(env) == written
+        assert evidence(env)[0] == before[0]
+
+
+def test_resumed_repair_refuses_changed_confirmed_finding(handoff, monkeypatch):
+    env = handoff
+    arrive(env, "after-verifier")
+    admit = env[1].start_repair
+    with monkeypatch.context() as patch:
+        def admitted(*args):
+            admit(*args)
+            raise KeyboardInterrupt
+        patch.setattr(env[1], "start_repair", admitted)
+        with pytest.raises(KeyboardInterrupt):
+            submit(env)
+    saved = env[1].delivery(JOB)
+    key = saved["repair"]["receipt"]
+    saved["feedback_receipts"][key]["finding"]["body"] = "Different finding restored from another record"
+    env[1].save_delivery(JOB, saved)
+    before, calls, written = evidence(env), list(env[3].calls), writes(env)
+    for _ in range(2):
+        env = restart(env)
+        assert submit(env)["error_code"] == "FeedbackConflict"
+        assert env[3].calls == calls and writes(env) == written
+        assert evidence(env)[0] == before[0]
+        now = history(evidence(env)[1])
+        expected = history(before[1])
+        expected["repairs"][-1].update(status="blocked", error_code="FeedbackConflict",
+                                      error="completed feedback verifier evidence is missing or changed; restore it before retrying")
+        assert now == expected
