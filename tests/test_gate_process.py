@@ -2,6 +2,7 @@
 import os
 import signal
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -50,8 +51,16 @@ def test_gate_surviving_filter_needs_drain(delivery, monkeypatch, tmp_path, posi
             assert (tmp_path / 'writes').read_text() == 'GitFailed\n'
         workspace = Path(before[0]['workspace'])
         env = restart(env)
-        assert env[-1].tick('demo', env[2])['error_code'] == DRAIN
-        assert submit(env)['error_code'] == DRAIN
+        with monkeypatch.context() as patch:
+            run = subprocess.run
+
+            def watch(command, *args, **kw):
+                if command[0] == "git" and Path(kw.get("cwd") or ".") == workspace:
+                    pytest.fail(f"successor ran {command}")
+                return run(command, *args, **kw)
+            patch.setattr(subprocess, "run", watch)
+            assert env[-1].tick('demo', env[2])['error_code'] == DRAIN
+            assert submit(env)['error_code'] == DRAIN
         assert running(filter_pid) and not (workspace / 'late.txt').exists()
         assert env[3].calls == calls
         assert counts == (env[2].pushes, env[2].creates, env[2].updates)

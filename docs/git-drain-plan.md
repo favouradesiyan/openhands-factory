@@ -209,8 +209,9 @@ state, so the coordinator does not try.
 
 A settled draft resumes through feedback and watchdog handoff after any interruption or error. A draft
 number, exact review, checks and owned remote head are required. A reconciled record without its
-number, review or passing checks stops before any agent, normally with `PublicationBlocked`; a changed
-remote stops with `HeadMismatch`. If the coordinator dies after the verifier completes but before its
+number, review or passing checks stops before any agent, normally with `PublicationBlocked`, on every
+submission until the evidence is restored; a changed remote stops with `HeadMismatch`. A recorded verifier
+must match its current attempt, input commit, model and the contributors saved when it finished. If the coordinator dies after the verifier completes but before its
 evidence ID is saved on the receipt, a verifier record deleted later looks like one that never ran.
 
 ## Limits
@@ -323,6 +324,6 @@ evidence, uncertain repair admission, dry-run and a moved Autofix base. These ar
 live helper runs in a publication gate there.
 `tests/test_gate_process.py` uses real Git and a surviving filter at final review, the push guard and
 feedback entry. It kills the coordinator or Git, verifies that the successor refuses while the filter
-is alive, and preserves late output before an attested continuation. The fixture verifies process and
+is alive without running checkout Git, and preserves late output before an attested continuation. The fixture verifies process and
 group exit before reconciliation. These controlled test cleanups do not supply automatic runtime shutdown.
 None of these files exercises a live provider, tracker or Docker runtime.

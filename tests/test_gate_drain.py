@@ -394,7 +394,7 @@ def test_exhausted_budget_survives_a_drain(handoff, expire):  # noqa: F811
 
 
 @pytest.mark.parametrize("missing", ["review", "number", "review-no-checks", "review-empty-checks",
-                                     "review-failed-checks"])
+                                     "review-failed-checks", "sha"])
 def test_incomplete_settled_record_runs_no_agent(handoff, monkeypatch, missing):  # noqa: F811
     env = handoff
     crash(env, monkeypatch, 6)
@@ -412,19 +412,21 @@ def test_incomplete_settled_record_runs_no_agent(handoff, monkeypatch, missing):
             env[1].save_delivery(JOB, saved)
     else:
         saved = env[1].delivery(JOB)
-        del saved["draft_number"]
+        del saved["reviewed_sha" if missing == "sha" else "draft_number"]
         env[1].save_delivery(JOB, saved)
     written = writes(env)
-    env = restart(env)
-    assert submit(env)["error_code"] == "PublicationBlocked"
-    assert env[3].calls == ROLES and writes(env) == written
+    for _ in range(2):
+        env = restart(env)
+        assert submit(env)["error_code"] == "PublicationBlocked"
+        assert env[3].calls == ROLES and writes(env) == written
 
 
 CHILD = "UPDATE stages SET {} WHERE job_id LIKE '%:feedback:%'"
 
 
 @pytest.mark.parametrize("change", ["child", "incomplete", "input_sha", "evidence_id", "model", "contributor",
-                                    "attempt", "receipt"])
+                                    "attempt", "receipt", "attempt-number", "known-contributor", "attempt-sha",
+                                    "attempt-model", "attempt-detail", "completion-event"])
 def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # noqa: F811
     """Missing evidence refuses. It must not start another verifier to manufacture a replacement."""
     env = handoff
@@ -438,9 +440,23 @@ def test_recorded_verifier_is_never_replaced(handoff, monkeypatch, change):  # n
             "incomplete": [CHILD.format("status='pending'")], "input_sha": [CHILD.format("input_sha='other'")],
             "evidence_id": [CHILD.format("evidence_id='other'")], "model": [CHILD.format("model='other'")],
             "contributor": [CHILD.format("models='[null]'")],
+            "known-contributor": [CHILD.format("models='[\"different-reviewer\"]'")],
+            "attempt-number": [CHILD.format("attempts=attempts+1")],
+            "attempt-sha": [], "attempt-model": [], "attempt-detail": [],
+            "completion-event": ["DELETE FROM stage_events WHERE job_id LIKE '%:feedback:%' AND event='finished'"],
             "attempt": ["DELETE FROM attempts WHERE job_id LIKE '%:feedback:%'"], "receipt": [],
         }[change]:
             env[1].db.execute(statement)
+    if change.startswith("attempt-") and change != "attempt-number":
+        with env[1].db:
+            row = env[1].db.execute("SELECT rowid,detail FROM attempts WHERE job_id LIKE '%:feedback:%'"
+                                   " AND outcome='completed'").fetchone()
+            detail = json.loads(row["detail"])
+            if change == "attempt-detail":
+                detail = []
+            else:
+                detail["input_sha" if change == "attempt-sha" else "model"] = "different"
+            env[1].db.execute("UPDATE attempts SET detail=? WHERE rowid=?", (json.dumps(detail), row["rowid"]))
     if change == "receipt":
         saved = env[1].delivery(JOB)
         saved["feedback_receipts"][saved["feedback_pending"]]["status"] = "ignored"
@@ -558,3 +574,51 @@ def test_dependency_recheck_keeps_the_saved_base(autofix, monkeypatch):  # noqa:
     assert now["status"] == "published" and not now["error_code"], now
     assert [r["status"] for r in now["feedback_receipts"].values()] == ["ignored"]
     assert agents.calls[calls:] == ["diff_reviewer"] and now["base_sha"] == result["base_sha"]
+
+
+@pytest.mark.parametrize("code", ["FindingConflict", "LeaseLost"])
+def test_opening_stage_refusal_does_not_record_an_unconfirmed_outcome(handoff, monkeypatch, code):
+    def refuse(fault, save):
+        raise StageBlocked("PRIVATE", code)
+    fault = Fault(handoff, monkeypatch, 1, "opening", refuse)
+    with pytest.raises(StageBlocked if code == "LeaseLost" else StateReconciliationError) as error:
+        submit(handoff)
+    if code == "LeaseLost":
+        assert error.value.code == code
+    else:
+        assert "PRIVATE" not in str(error.value)
+    assert fault.git == fault.later == []
+    assert evidence(handoff) == fault.before
+
+
+def test_clear_read_preserves_explicit_lease_loss(handoff, monkeypatch):
+    def fail_clear(fault, save):
+        def lost_owner(job):
+            raise StageBlocked("ownership changed", "LeaseLost")
+        monkeypatch.setattr(handoff[1], "delivery", lost_owner)
+        raise sqlite3.OperationalError("PRIVATE")
+    fault = Fault(handoff, monkeypatch, 1, "clearing", fail_clear)
+    with pytest.raises(StageBlocked) as error:
+        submit(handoff)
+    assert error.value.code == "LeaseLost" and fault.later == []
+    assert evidence(handoff) == fault.before
+
+
+def test_clear_read_does_not_promote_auth_recovery(handoff, monkeypatch):
+    def fail_clear(fault, save):
+        # These records compare equal only under the source-check admission exception.
+        saved = handoff[1].delivery(JOB)
+        saved.update(error_code="SCMAuthRequired", auth_recovery=False)
+        with handoff[1].db:
+            handoff[1].db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(saved), JOB))
+        raise sqlite3.OperationalError("PRIVATE")
+    original = Delivery._failed_gate_clear
+    def reconcile(self, data, lease, failure, refusal):
+        data.update(error_code="SCMAuthRequired", auth_recovery=True)
+        return original(self, data, lease, failure, refusal)
+    monkeypatch.setattr(Delivery, "_failed_gate_clear", reconcile)
+    fault = Fault(handoff, monkeypatch, 1, "clearing", fail_clear)
+    with pytest.raises(StateReconciliationError):
+        submit(handoff)
+    assert fault.later == []
+    assert handoff[1].delivery(JOB)["auth_recovery"] is False

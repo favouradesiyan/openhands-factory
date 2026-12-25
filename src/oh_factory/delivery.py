@@ -1046,7 +1046,11 @@ class Delivery:
         try:
             self.store.save_delivery(lease.job_id, data, owner=lease.owner)
         except BaseException as exc:
-            if (operation in ("source-check", "delivery-gate") and isinstance(exc, Exception)
+            if operation == "delivery-gate" and isinstance(exc, Exception):
+                if getattr(exc, "code", None) == "LeaseLost":
+                    raise
+                raise StateReconciliationError("cannot confirm delivery-gate marker") from exc
+            if (operation == "source-check" and isinstance(exc, Exception)
                     and not isinstance(exc, StageBlocked)):
                 raise StateReconciliationError(f"cannot confirm {operation} marker") from exc
             if (operation == "stage-baseline" and policy.get("version") == 2
@@ -1104,7 +1108,12 @@ class Delivery:
         detail = f"clearing its drain marker failed ({type(failure).__name__})"
         try:
             lease.check()
-            self._check_saved(data, lease, "delivery gate")
+            saved = self.store.delivery(lease.job_id)
+            if saved is None:
+                raise ValueError("missing saved delivery")
+            saved["updated_at"] = data.get("updated_at")
+            if json.dumps(saved, sort_keys=True) != json.dumps(data, sort_keys=True):
+                raise ValueError("saved delivery differs from the admitted record")
         except Exception as exc:
             if getattr(exc, "code", None) == "LeaseLost":
                 raise
@@ -1447,8 +1456,7 @@ class Delivery:
             # Later writes and admission read the URL; restore it only from the exact owned draft.
             data["draft_url"] = self._owned_remote(issue, data, {data["reviewed_sha"]}).url
             self.store.save_delivery(job_id, data, owner=lease.owner)
-        if (not settled_draft and data["status"] == "blocked" and not data.get("error_code")
-                and self._was_published(data) and data.get("reviewed_sha")
+        if (not settled_draft and self._was_published(data)
                 and not data.get("repair") and not data.get("publication_intent")):
             raise StageBlocked("published delivery lacks its settled draft or review evidence; "
                                "restore it before retrying", "PublicationBlocked")
@@ -1929,13 +1937,23 @@ class Delivery:
         if not receipt.get("evidence_id"):
             return
         child = f"{job_id}:feedback:{key}"
-        row = next((r for r in self.store.stages(child) if r.stage == "diff_reviewer"), None)
-        if (row is None or receipt.get("status") not in ("verifying", "exhausted") or row.status != "completed"
-                or row.evidence_id != receipt["evidence_id"] or row.model != receipt.get("model")
-                or row.input_sha != data["reviewed_sha"]
-                or not any(a["outcome"] == "completed" and f"{child}:{row.stage}:{a['attempt']}" == row.evidence_id
-                           for a in self.store.attempt_log(child, row.stage))
-                or not (models := self.store.contributing_models(child, row.stage)) or None in models):
+        try:
+            row, = self.store.stages(child)
+            attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(child, row.stage)
+                        if a["outcome"] == "completed" and a["attempt"] == row.attempts]
+            finished, = [json.loads(data) for data, in self.store.db.execute(
+                "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
+                (child, row.stage, row.attempts))]
+            models = self.store.contributing_models(child, row.stage)
+            valid = (row.stage == "diff_reviewer" and receipt.get("status") in ("verifying", "exhausted") and row.status == "completed"
+                     and row.evidence_id == f"{child}:{row.stage}:{row.attempts}"
+                     and row.evidence_id == receipt["evidence_id"] == finished["evidence_id"]
+                     and row.model == receipt.get("model") == attempt["model"]
+                     and row.input_sha == data["reviewed_sha"] == attempt["input_sha"]
+                     and models and None not in models and models == json.loads(finished["models"]))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            valid = False
+        if not valid:
             raise StageBlocked("completed feedback verifier evidence is missing or changed; restore it before "
                                "retrying", "FeedbackConflict")
 
