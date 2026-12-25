@@ -37,7 +37,7 @@ pin rather than assuming its defaults.
 
 ## Supervised workflow
 
-Use manual dispatch for the initial implementation, with no push trigger and no automatic merge:
+Use maintainer-only manual dispatch for both modes, with no push trigger and no automatic merge:
 
 | Mode | Upstream inputs | Result |
 | --- | --- | --- |
@@ -62,7 +62,8 @@ Merging does not publish; the maintainer subsequently dispatches Publish on main
 
 Before granting that run access to its environment secret, its reviewer must confirm exactly one
 eligible merged release PR, matching the recorded PR number, merge SHA, version/tag and green reviewed
-head. Check the trusted workflow and readiness evidence again. Reject stale queued runs whose candidate
+head. Check the trusted workflow and readiness evidence again, and confirm no other Prepare, merge or
+Publish operation is underway; workflow concurrency does not serialize manual merges. Reject stale queued runs whose candidate
 no longer matches. Do not prepare or merge another release while publication or first-version cleanup
 is outstanding. This is a supervised, serialized procedure, not unattended release automation.
 
@@ -94,7 +95,8 @@ push event. Keep token grants distinct from the workflow's own
 
 - Validate the manifest and Action pin. With no existing tags, an empty manifest, provisional 0.1.0
   declarations and fix/feat/breaking history, an isolated upstream fixture must propose exactly 0.0.1,
-  update both declarations and root changelog, and select tag v0.0.1.
+  set the generated root manifest entry to 0.0.1, update both declarations and root changelog, and
+  select tag v0.0.1.
 - From the resulting first-release manifest/tag state, remove the override and verify the three later
   version examples above. An ordinary main push during cleanup must trigger no release work.
 - Verify Prepare cannot publish, no automatic merge or registry steps exist, and non-main dispatches
