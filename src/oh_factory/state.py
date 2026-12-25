@@ -876,6 +876,28 @@ class StateStore:
             )
             self._log_attempt(job_id, stage, "completed", json.dumps(evidence))
             self._stage_event(job_id, stage, "finished")
+            parent = _feedback_parent(job_id)
+            if parent and stage == "diff_reviewer":
+                # The parent receipt and completed verifier must survive a crash together.
+                from .feedback import Finding
+                data = self.delivery(parent)
+                key = job_id.rsplit(":feedback:", 1)[1]
+                receipt = (data or {}).get("feedback_receipts", {}).get(key, {})
+                row = next(r for r in self.stages(job_id) if r.stage == stage)
+                try:
+                    finding = Finding(**receipt["finding"])
+                    if (data.get("feedback_pending") != key or receipt.get("status") != "verifying"
+                            or finding.key != key or finding.sha != row.input_sha or finding.sha != data["reviewed_sha"]
+                            or Finding(**json.loads(self.job(job_id)["task"])).key != key):
+                        raise ValueError("feedback input changed")
+                    completion = {"evidence_id": evidence_id, "model": row.model, "verification": output}
+                    if any(k in receipt and receipt[k] != value for k, value in completion.items()):
+                        raise ValueError("feedback completion changed")
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    raise StageBlocked("feedback receipt changed before verifier completion", "FeedbackConflict") from None
+                receipt.update(completion)
+                data["updated_at"] = time.time()
+                self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), parent))
             if isinstance(lease, ManualLease):
                 record = {**lease.record, "operation": None}
                 self._save_manual(job_id, record)

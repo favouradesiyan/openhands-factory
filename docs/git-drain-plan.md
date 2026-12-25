@@ -213,8 +213,9 @@ number, review or passing checks stops before any agent, normally with `Publicat
 submission until the evidence is restored; a changed remote stops with `HeadMismatch`. A recorded verifier
 must match its current attempt, input commit, saved verdict, model and the contributors saved when it
 finished. A completed child or attempt also requires that receipt: restoring an earlier receipt cannot
-bypass validation. A crash before the receipt is saved requires restoring that completed checkpoint
-before retrying. Settled check evidence requires one successful command result per recorded command,
+bypass validation. The completed verifier and parent receipt are saved in the same owned transaction,
+so a crash between agent return and the next gate retains both. The receipt's finding must match its
+key and child task before reuse. Settled check evidence requires one successful command result per recorded command,
 including for watchdog handoff; a saved `passed` flag alone is insufficient.
 
 ## Limits

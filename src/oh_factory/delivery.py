@@ -67,26 +67,46 @@ class Delivery:
         from .autofix import AutofixFactory
         return AutofixFactory(self.c, self.name, delivery=self)
 
+    @staticmethod
+    def _complete_commands(checks):
+        if not isinstance(checks, dict):
+            return False
+        commands, results = checks.get("commands"), checks.get("results")
+        return (isinstance(commands, list) and isinstance(results, list)
+                and len(commands) == len(results) and not checks.get("timed_out")
+                and all(isinstance(command, str) and isinstance(result, dict)
+                        and result.get("command") == command and type(result.get("exit_code")) is int
+                        and result["exit_code"] == 0 for command, result in zip(commands, results)))
+
+    def _completed_review(self, row, sha):
+        """Bind the current review to the attempt and contributors that actually finished."""
+        try:
+            attempt, = [json.loads(a["detail"]) for a in self.store.attempt_log(row.job_id, row.stage)
+                        if a["outcome"] == "completed" and a["attempt"] == row.attempts]
+            finished, = [json.loads(data) for data, in self.store.db.execute(
+                "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
+                (row.job_id, row.stage, row.attempts))]
+            models = self.store.contributing_models(row.job_id, row.stage)
+            return (row.stage == "diff_reviewer" and row.status == "completed"
+                    and row.evidence_id == f"{row.job_id}:{row.stage}:{row.attempts}" == finished["evidence_id"]
+                    and row.model == attempt["model"] == finished["model"]
+                    and row.input_sha == sha == attempt["input_sha"]
+                    and models and None not in models and models == json.loads(finished["models"]))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+
     def _review_checkpoint(self, data, job_id, *, current_commands=True):
         rows = {r.stage: r for r in self.store.stages(job_id)}
         review = rows.get("diff_reviewer")
         checks = data.get("checks", {})
-        if not isinstance(checks, dict):
-            return False
-        commands, results = checks.get("commands"), checks.get("results")
-        if (not isinstance(commands, list) or not isinstance(results, list)
-                or len(commands) != len(results) or checks.get("timed_out")
-                or not all(isinstance(command, str) and isinstance(result, dict)
-                           and result.get("command") == command and type(result.get("exit_code")) is int
-                           and result["exit_code"] == 0 for command, result in zip(commands, results))):
+        if not self._complete_commands(checks):
             return False
         job = self.store.job(job_id)
         return bool(job and job["project"] == self.name and job["task"] == data.get("task")
-                    and review and review.status == "completed" and review.evidence_id
+                    and review and self._completed_review(review, checks.get("sha"))
                     and approved(review.output or "") and review.input_sha
-                    and checks.get("status") == "passed" and checks.get("sha") == review.input_sha
-                    and (checks.get("commands") == self.project.checks if current_commands
-                         else isinstance(checks.get("commands"), list))
+                    and checks.get("status") == "passed"
+                    and (checks.get("commands") == self.project.checks if current_commands else True)
                     and data.get("reviewed_sha", review.input_sha) == review.input_sha)
 
     def _settled_draft(self, job_id, data):
@@ -1666,6 +1686,8 @@ class Delivery:
         checks = data.get("checks")
         if checks and (checks["sha"] != sha or checks["commands"] != p.checks):
             raise StageBlocked("HEAD or configured checks differ from saved check input", "HeadMismatch")
+        if checks and checks["status"] == "passed" and not self._complete_commands(checks):
+            raise StageBlocked("saved check results are incomplete or contradictory", "PublicationBlocked")
         if checks and checks["status"] == "failed" and data.get("initial_repair") and not data.get("draft_url"):
             self._initial_failure(job_id, issue.number, data, lease, "checks", checks)
         if not checks or checks["status"] != "passed":
@@ -1856,6 +1878,7 @@ class Delivery:
         if (not data.get("draft_url") or data.get("publication_intent") or data.get("repair")
                 or not self._review_checkpoint(data, job_id)):
             raise StageBlocked("settled exact-commit evidence is required for watchdog handoff", "PublicationBlocked")
+        self._check_recorded_verifier(job_id, data)
         sha, checks = data["reviewed_sha"], data["checks"]
         review = next(r for r in self.store.stages(job_id) if r.stage == "diff_reviewer")
         workspace = Path(data["workspace"])
@@ -1956,37 +1979,38 @@ class Delivery:
         return key not in receipts or receipts[key]["status"] == "verifying"
 
     def _check_recorded_verifier(self, job_id, data):
-        """A saved verifier result is reused with all its evidence, or refused; it never runs again."""
-        key = data.get("feedback_pending")
-        receipt = data.get("feedback_receipts", {}).get(key, {})
-        child = f"{job_id}:feedback:{key}"
-        rows = self.store.stages(child)
-        attempts = self.store.attempt_log(child, "diff_reviewer")
-        if (not any(field in receipt for field in ("evidence_id", "model", "verification"))
-                and not any(row.status == "completed" for row in rows)
-                and not any(a["outcome"] == "completed" and (not rows or any(
-                    row.attempts == a["attempt"] for row in rows)) for a in attempts)):
-            return
-        try:
-            row, = rows
-            attempt, = [json.loads(a["detail"]) for a in attempts
-                        if a["outcome"] == "completed" and a["attempt"] == row.attempts]
-            finished, = [json.loads(data) for data, in self.store.db.execute(
-                "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
-                (child, row.stage, row.attempts))]
-            models = self.store.contributing_models(child, row.stage)
-            valid = (row.stage == "diff_reviewer" and receipt.get("status") in ("verifying", "exhausted") and row.status == "completed"
-                     and row.evidence_id == f"{child}:{row.stage}:{row.attempts}"
-                     and row.evidence_id == receipt["evidence_id"] == finished["evidence_id"]
-                     and row.output == receipt.get("verification")
-                     and row.model == receipt.get("model") == attempt["model"] == finished["model"]
-                     and row.input_sha == data["reviewed_sha"] == attempt["input_sha"]
-                     and models and None not in models and models == json.loads(finished["models"]))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            valid = False
-        if not valid:
-            raise StageBlocked("completed feedback verifier evidence is missing or changed; restore it before "
-                               "retrying", "FeedbackConflict")
+        """Validate outstanding receipts before a watchdog write or cached verifier reuse."""
+        receipts = data.get("feedback_receipts", {})
+        keys = {key for key, receipt in receipts.items() if receipt.get("status") in ("verifying", "exhausted")}
+        if data.get("feedback_pending"):
+            keys.add(data["feedback_pending"])
+        for key in keys:
+            receipt = receipts.get(key, {})
+            child = f"{job_id}:feedback:{key}"
+            rows = self.store.stages(child)
+            attempts = self.store.attempt_log(child, "diff_reviewer")
+            try:
+                finding = Finding(**receipt["finding"])
+                job = self.store.job(child)
+                if (receipt.get("status") not in ("verifying", "exhausted") or finding.key != key
+                        or finding.sha != data["reviewed_sha"]
+                        or job and Finding(**json.loads(job["task"])).key != key):
+                    raise ValueError("finding differs from its verification input")
+                completed = (receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
+                             or any(row.status == "completed" for row in rows)
+                             or any(a["outcome"] == "completed" and (not rows or any(
+                                 row.attempts == a["attempt"] for row in rows)) for a in attempts))
+                if not completed:
+                    continue
+                row, = rows
+                if (receipt.get("status") not in ("verifying", "exhausted")
+                        or not self._completed_review(row, data["reviewed_sha"])
+                        or row.evidence_id != receipt.get("evidence_id")
+                        or row.model != receipt.get("model") or row.output != receipt.get("verification")):
+                    raise ValueError("completed verifier differs from its receipt")
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise StageBlocked("completed feedback verifier evidence is missing or changed; restore it before "
+                                   "retrying", "FeedbackConflict") from None
 
     def _feedback(self, job_id, issue, data, lease):
         """Verify one receipt, then atomically admit a bounded same-branch repair."""
@@ -2039,6 +2063,7 @@ class Delivery:
             data.update(feedback_pending=key, status="feedback")
             data.setdefault("repair_limit", policy.max_repairs)
             self.store.save_delivery(job_id, data, owner=lease.owner)
+        self._check_recorded_verifier(job_id, data)
         finding = Finding(**receipts[key]["finding"])
         verification_job = f"{job_id}:feedback:{key}"
         assignment = self.project.roles["diff_reviewer"]
@@ -2216,7 +2241,8 @@ class Delivery:
             self._autofix().check_diff(finding, workspace, data["base_sha"], sha)
         if self._head(workspace) != sha or review.input_sha != sha or checks["sha"] != sha:
             raise StageBlocked("HEAD differs from checked/reviewed SHA", "HeadMismatch")
-        if review.status != "completed" or not approved(review.output or "") or checks["status"] != "passed":
+        if (not self._completed_review(review, sha) or not approved(review.output or "")
+                or checks["status"] != "passed" or not self._complete_commands(checks)):
             raise StageBlocked("checks and exact-head approval are required", "PublicationBlocked")
         if data.get("initial_repair") and not data.get("draft_url"):
             identity = data["initial_repair"].get("diff_inputs", {}).get(sha)

@@ -567,7 +567,9 @@ run `submit`. Completed agents, acknowledged statuses and finished pushes are no
 An already settled draft also continues this way after an ordinary error such as `SCMFailed`. It is not
 updated again. Feedback retains the check commands recorded at publication; a new repair runs the
 current configured commands. Settled delivery evidence must include a successful result for every recorded
-command; missing or contradictory results stop before agents or watchdog writes. If a published Autofix replay fails, retrying requires the same completed
+command; missing or contradictory results stop before agents or publication/watchdog writes. Review
+identity and contributors must match the completed attempt and event. Feedback verifier completion and
+its parent receipt commit together, so interruption preserves a reusable checkpoint. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
 Watchdog handoff and authentication recovery still require evidence for
