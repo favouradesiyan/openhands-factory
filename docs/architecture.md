@@ -90,15 +90,46 @@ not confirmed, nothing guarantees the gate: the operator must
 For Git between the author's return and the start of checks, and for the stage-baseline Git that
 `partial_work = "reset"` runs, the marker is saved before Git runs and cleared after it returns, so a
 killed coordinator leaves the gate closed. Clearing it after the author's work also settles an
-enrolled author's saved dispatch, so an ordinary refusal can resume.
+enrolled author's saved dispatch, so an ordinary refusal can resume. A planner or reviewer leaves nothing
+to commit, so its completion transaction removes its own dispatch, matched by stage and earlier attempt.
+A failed enrolled stage settles its dispatch in the transaction that blocks the stage. Every write that
+records the failure first requires the dispatch captured before the invocation; if it changed, the stage,
+attempts and delivery stay as they are and `StateReconciliationError` stops the run.
+Any other saved dispatch stays and still refuses.
 
 An unpublished ordinary delivery enrolled in initial repairs also saves a pending `source-check`
 before checking the branch, HEAD and clean tree for each incomplete stage. Dispatch waits for
 the clearing save. The caller must match durable state apart from the timestamp and boolean
 auth recovery after `SCMAuthRequired`. A conflict or uncertain opening stops before Git.
 This excludes Autofix and any publication history, including retained rows without a URL.
-Feedback, publication, finished-commit resume, repair admission and retry inspection still lack
-this protection. A local drain cannot confirm remote writes.
+Finished-commit resume, repair admission and retry inspection still lack this protection. A local
+drain cannot confirm remote writes.
+
+Every publication gate saves a pending `delivery-gate` marker before its first Git command and clears it
+before returning: at final approval, before the publication intent, before each push, draft write and
+watchdog status, at feedback entry and after the feedback verifier. The working record must equal the
+saved one first, so callers save their own changes before the gate. The marker never spans a provider
+write. The opening save, the clearing save and the recording of a gate failure each compare the whole
+saved delivery, apart from its timestamp, inside their owned transaction. A change made by another
+connection after the precheck, while Git runs or before the failure is recorded is therefore kept, and the
+gate stops before the provider write. After a failed clear, the coordinator checks ownership and reads the
+delivery again. Only a marker that is still saved permits failure recording; anything else raises
+`StateReconciliationError` and writes nothing more.
+
+The same comparison covers the post-author marker and commit saves, the approval, publication intent and
+settlement saves, watchdog receipts, and feedback saves and refusals. When a settlement, watchdog receipt or
+verifier save has an unknown outcome, the failure may replace only the record that was read back. Provider
+refusals during publication, feedback and watchdog handoff, and repaired-commit replay receipts, use the same
+comparison. Other check execution and recovery paths remain separately scoped.
+
+A settled draft has a valid recorded number, a completed exact-commit review, passing checks and no
+active repair or publication intent. This is derived from saved evidence, not stored. Whatever error or
+reconciliation changed its displayed status, it resumes through feedback and watchdog handoff and is not
+published again. Published Autofix keeps its saved base here even if its draft URL is missing, and an
+enrolled draft skips the initial repair command policy; the URL is
+restored only from the exact recorded, owned draft. The feedback verifier's evidence ID and model are
+saved before the gate that follows it. A resume reuses that result or refuses, and never runs a
+replacement.
 
 When failure recording is uncertain, `StateReconciliationError` carries a sanitized diagnostic
 through lease cleanup and stops polling. Cleanup also preserves an explicit `LeaseLost`.
@@ -189,5 +220,6 @@ Retained completed reviews that contain no usable decision have a separate opera
 `reconcile-review` path. Its exact-state transaction stores the original reviewer row,
 baseline and attempt-history reference, then marks only that reviewer pending. The existing
 fingerprint fence applies on resume. Repair reservations, author provenance and review progress
-are unchanged. See the [reuse and recovery plan](review-recovery-plan.md) and
+are unchanged. The retired output, and the plan approval behind a diff review, must match the digest and
+finish event saved at completion. See the [reuse and recovery plan](review-recovery-plan.md) and
 [operator procedure](usage.md#recover-a-retained-unusable-review).

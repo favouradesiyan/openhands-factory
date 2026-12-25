@@ -492,7 +492,9 @@ repairs through the existing admission gates.
 
 The default limit is two repair attempts per delivery, persisted when feedback
 is first admitted. `max_repairs = 0` blocks confirmed findings without repairs.
-Restarts and configuration increases do not replenish a saved limit. An exhausted
+Restarts and configuration increases do not replenish a saved limit, and a limit changed in the saved delivery
+during a provider read stops with `StateReconciliationError` instead of being overwritten. A feedback snapshot
+for another commit stops with `HeadMismatch` and keeps the pending finding and its verifier result. An exhausted
 budget records `RepairBudgetExhausted` and the confirmed finding; explicit
 reconciliation is required. A failed repair retains its consumed attempt and
 blocker. Ordinary polling skips blocked jobs; explicit submit can resume the same
@@ -549,10 +551,95 @@ delivery record stops the check before Git. Restore state access and inspect the
 before retrying. A feature worker reporting uncertainty blocks further feature ticks when the
 scheduler can save that stop.
 
-This protection excludes zero-budget work, Autofix, retained draft or repair history, publication
-and feedback gates, finished-commit resume, repair admission and retry inspection. Helpers can
-still outlive those commands. Local attestation cannot resolve remote publication uncertainty.
-Keep unattended recovery paused.
+This protection excludes zero-budget work, Autofix, retained draft or repair history,
+finished-commit resume, repair admission and retry inspection. Helpers can still outlive those
+commands. Local attestation cannot resolve remote publication uncertainty. Keep unattended recovery
+paused.
+
+A `delivery-gate` item covers the HEAD, diff, evidence and cleanliness check before approval,
+publication, each watchdog status and each feedback decision, for every kind of delivery. After a drain,
+run `submit`. Completed agents, acknowledged statuses and finished pushes are not repeated:
+
+| Interrupted | What `submit` does |
+|---|---|
+| Before publication settled | Repeats the gate and continues from the saved approval or exact intent |
+| After publication, at a watchdog status or feedback entry | Continues with feedback and only the missing statuses |
+| After the feedback verifier | Reuses its saved result, reads the finding again and admits at most one repair |
+
+An already settled draft also continues this way after an ordinary error such as `SCMFailed`. It is not
+updated again. Feedback retains the check commands recorded at publication; a new repair runs the
+current configured commands. Settled delivery evidence must include a successful result for every recorded
+command; missing or contradictory results stop before agents or publication/watchdog writes. Review
+identity and contributors must match the completed attempt and event. The returned review text must also
+match the output digest saved at completion. Both initial review decisions are checked before recording
+progress or spending a repair round. Each publication gate reloads the review and requires it to
+match the approval used to prepare the write, and requires the saved checks to match the reviewed ones exactly.
+Feedback verifier completion and its parent receipt
+commit together. The coordinator rereads that receipt after the verifier finishes. Inside the transaction
+that spends the round, repair admission compares the selected receipt and prior checks again, and requires
+the current verifier and prior review to match their completed attempts, finish events, output digests and the
+text it read. It also requires the rest of the saved delivery, including the repair limit, to be unchanged and
+otherwise stops with `StateReconciliationError`. The same transaction refuses an exhausted limit, or one that is not a
+nonnegative integer, before it resets a stage. Changed proof returns `FeedbackConflict` without spending a round or resetting a stage; after the
+proof is restored, `submit` reuses the verifier result. An enrolled planner
+or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
+resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
+committed. Attempt admission, completion and the later commit each require their recorded dispatch to remain current. If it changes
+after completion, the completed evidence is retained and the commit stops. An uncertain
+completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
+stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
+before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
+committed receipt before recording an error. An admitted repair revalidates its confirmed finding, child
+task, completed approving verifier, prior review and prior command results before any agent can resume.
+The admission fields must match the last repair ledger entry, including the recorded commands and results. Unselected findings on the old head
+stay queued until successful publication marks them obsolete. If a published Autofix replay fails, retrying requires the same completed
+review and a full set of passing command results for that commit. It reruns the isolated replay and
+retains the failed status until that replay passes, without repeating agents or publishing the draft again.
+The replay's running, interrupted, failed and passed receipts are each saved only over the record that preceded
+them, so a repair limit lowered during the replay is kept. A provider refusal while reading feedback, updating the
+watchdog or publishing is recorded under the same condition. If the saved delivery changed meanwhile, `submit` stops with
+`StateReconciliationError` and keeps the newer record. A finding that disappears before verification closes its
+receipt and its unfinished verifier in one transaction; if that save is refused, neither changes.
+An unconfirmed feedback receipt save stops with `StateReconciliationError` without recording a replacement
+failure over it. Reload the saved delivery before retrying; the save may already have committed.
+Watchdog handoff and authentication recovery still require evidence for
+the current commands. If an enrolled settled draft lost only its URL, `submit` restores it from the
+recorded draft even if the configured commands changed; feedback still keeps the published ones.
+If `publication` is now `dry-run`, `submit` records a preview and restores the
+`published` status, or `feedback` while a finding is pending. Git that runs before a gate, such as the
+repaired-commit check of an Autofix delivery, is not covered.
+
+Once a commit has saved checks, or a repair has saved its replacement commit, a retry requires the
+completed implementation row, attempt and finish event before dispatching delivery roles. It
+skips both staging and commit helpers entirely and requires that exact HEAD and a clean checkout.
+`HeadMismatch` or `DirtyWorkspace`
+leaves HEAD, the index, the extra files and the completed evidence as they are; move the files aside or
+restore the saved HEAD, then run `submit`.
+
+Successful planner or reviewer completion settles its own dispatch. A successful response
+reloads that durable record; only the exact dispatch captured before the invocation can settle, including
+when one invocation needed several provider attempts. A changed dispatch blocks even the baseline
+marker and checkout reset before an ACP retry. A failed enrolled stage follows the same rule under either
+`partial_work` policy: it settles only its own dispatch, together with the stage, and records nothing if the
+saved dispatch changed. Returning an
+already completed stage does not settle another stage's pending dispatch. Any completed verifier attempt
+or finish event in history requires matching current completion and parent receipt proof, even if a partial restore moved
+the current row to an earlier attempt. A failed reload after initial repair admission stops with
+`StateReconciliationError`, preserving any committed rejection receipt and consumed round.
+
+### Older review checkpoints
+
+Older completion attempts without an output digest cannot prove which verdict was returned. They stop
+with `PublicationBlocked` (or `FeedbackConflict` for a verifier). Preserve the checkout and history;
+restore a matching complete checkpoint from a trusted backup if one exists. Otherwise keep automatic
+publication paused and take the preserved changes through a fresh independent manual PR review.
+`submit` and `tick` do not resume a published repair whose verifier, prior review or prior command results
+lack this proof, and Autofix does not re-verify its saved base. Automatic resumption spends no attempt
+when this proof is missing. Explicit `submit` validates the prior commands as recorded, then runs the
+current configured commands for the replacement. `reconcile-review` also
+refuses such a review or plan approval.
+There is no supported in-place proof backfill: hashing the current row would bless an unverified restore.
+Do not erase the old run or reset its repair budget to bypass this refusal.
 
 The same reconciliation applies if the coordinator is killed or interrupted while it stages, commits
 or diffs the author's finished work. Git can outlive the coordinator, so the marker is saved before

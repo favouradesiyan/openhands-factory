@@ -743,9 +743,9 @@ def fail_settlement(store, monkeypatch, commit, unreadable=False):
         settling = (data["status"] == "published" and "publication_intent" not in data
                     and data.get("repairs") and "repair" not in data)
         if settling and not state["tripped"]:
-            state["tripped"] = True
             if commit:
                 save(job_id, data, **kwargs)
+            state["tripped"] = True  # The save itself reads the record that it replaces.
             raise RuntimeError("lost save acknowledgement")
         return save(job_id, data, **kwargs)
 

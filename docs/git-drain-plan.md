@@ -36,7 +36,7 @@ repair, and `submit` could start the next agent, beside a filter that was still 
 New code is one typed exception (`GitTimeout`), attributes on the existing `GitFailed` error that
 record the checkout, the subcommand and whether a signal killed Git, one marker in the saved delivery, one context
 manager that records timeouts and signals escaping the normal failure path, one that saves the marker before
-post-author, stage-baseline, source-check or receipt-backed checkout Git, a wrapper that saves an enrolled
+post-author, stage-baseline, source-check, publication-gate or receipt-backed checkout Git, a wrapper that saves an enrolled
 stage's retry proof with the baseline marker, and one field in the existing `checkout_install`
 receipt. The canonical checkout checks reuse that marker and the existing auth recovery flag.
 Only the coordinator knows which directory it was about to install or when it will run Git.
@@ -53,7 +53,8 @@ There is no process manager, dependency, database schema, manifest format or con
   a signal in a new clone, a prepared checkout or the temporary publication repository.
 - Post-author Git covers the diff policy, staging, commit and diff steps between the author's return
   and the start of checks. Before any of it runs, the factory saves `git_timeout` with a new run ID,
-  the operation `post-author` and `pending: true`. If that save fails, no Git runs.
+  the operation `post-author` and `pending: true`. If that save fails, no Git runs. It also refuses to
+  replace a delivery that changed after the author's completion, including its dispatch.
 - The pending marker is cleared once Git has returned: on success, on an ordinary Git or factory
   refusal, and on output that is not valid UTF-8. It stays after a coordinator crash, Ctrl-C, a lost
   lease, a failed clearing save, Git killed by a signal or any other unexpected error. Recovery is the
@@ -183,15 +184,57 @@ A rollback can leave only the opening marker. A committed clear followed by a ro
 can leave neither marker nor refusal. A failed run update can leave the run looking active.
 Inspect a fresh read and follow the [drain procedure](troubleshooting.md#local-git-timeouts).
 
+## Publication gate
+
+All five gate call sites now run their Git under a pending `delivery-gate` marker: final approval, the
+check before the publication intent, the publication guard (push, draft and both watchdog statuses),
+feedback entry and the check after the feedback verifier. This applies to zero-budget, enrolled,
+published-repair and Autofix deliveries. It reuses `_marked_git`, the source check's comparison with the
+saved record, the recovery gate, fingerprints and `start_repair`. The local OpenHands flows surveyed
+above do not own host Git, so nothing upstream replaces it. There is no new schema, configuration,
+manifest field or budget. The pending receipt's existing `evidence_id` and `model` keys are saved earlier.
+
+| Event | Saved result |
+|---|---|
+| Opening rolled back | No gate Git and no other write. No marker, so `submit` can continue |
+| Opening saved, acknowledgement lost | No gate Git and no other write. The marker requires a drain |
+| Ordinary refusal | The marker is cleared and the original code is recorded |
+| Crash, interrupt, unexpected error or lost lease during gate Git | The marker stays |
+| Git killed by a signal | The same marker and run ID stay |
+| Git timeout | A new marker with the exact subcommand, if that save commits |
+| Clear rolled back, confirmed by a new read | The marker stays. The original code and the clearing failure class are recorded |
+| Clear saved, record unreadable or different | `StateReconciliationError` with the original code. Nothing else is written |
+| Record changed after the precheck | `StateReconciliationError` before gate Git. The newer record stays |
+| Record changed during Git, or before the refusal is recorded | `StateReconciliationError`, with the refusal's code if there was one. The newer record and marker stay |
+
+Stage-baseline and post-author Git follow the same rule. Their marker opens and clears only over the record read
+beforehand, and a timeout, signal or failed clear is recorded only over the last confirmed marker. An
+enrolled baseline allows one difference from its working record: the retry proof that the coordinator saves separately.
+
+After a saved clear there may be no marker, and none is claimed. Writing one back could overwrite newer
+state, so the coordinator does not try.
+
+A settled draft resumes through feedback and watchdog handoff after any interruption or error. A draft
+number, exact review, checks and owned remote head are required. A reconciled record without its
+number, review or passing checks stops before any agent, normally with `PublicationBlocked`, on every
+submission until the evidence is restored; a changed remote stops with `HeadMismatch`. A recorded verifier
+must match its current attempt, input commit, saved verdict, model and the contributors saved when it
+finished. A completed child or attempt also requires that receipt: restoring an earlier receipt cannot
+bypass validation. The completed verifier and parent receipt are saved in the same owned transaction,
+so a crash between agent return and the next gate retains both. The receipt's finding must match its
+key and child task before reuse. Settled check evidence requires one successful command result per recorded command,
+including for watchdog handoff; a saved `passed` flag alone is insufficient.
+
 ## Limits
 
 - The drain is an operator attestation. Nothing here finds or stops a helper.
-- Advance markers cover post-author Git, stage-baseline Git, receipt-backed checkout checks and
-  the ordinary enrolled source check above. This change excludes Autofix, zero-budget work,
-  publication and feedback gates, retained publication evidence even without a URL, finished-commit
-  resume and repair admission. It adds no protection for remote writes or their acknowledgement.
-  Polling, retry inspection, later checkout reads, checks, publication gates and push bundling
-  can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
+- Advance markers cover post-author Git, stage-baseline Git, receipt-backed checkout checks, the
+  ordinary enrolled source check and the publication gate above. The source check excludes Autofix,
+  zero-budget work and retained publication evidence even without a URL. Finished-commit resume and
+  failed-check repair admission have no marker, and nothing here protects remote writes or their
+  acknowledgement. Polling, retry inspection, the branch check at the start of a submission,
+  repaired-commit replay checks, diff capture before review, later checkout reads, checks and push
+  bundling can lose evidence on a crash, lost lease or failed save. Manual jobs are never marked.
 - **A failed or unconfirmed first marker save after Git dies gives no guarantee.** It applies to signals and timeouts.
   If SQLite rolled the save back, or the ownership read before it failed, saved state is unchanged and
   has no marker. The next owner can then push, start an agent, move the checkout or accept an older
@@ -230,8 +273,8 @@ Inspect a fresh read and follow the [drain procedure](troubleshooting.md#local-g
 - After an unexpected error in post-author or stage-baseline Git, the saved code is that error's own. The next `submit`
   reports `WorkspaceDrainRequired`; `tick` may skip the delivery because it is already blocked.
 - Timeouts and signals before the lease is held are not recorded. This includes polling and the first read that
-  `submit` makes for a published legacy Autofix delivery. That read can run Git even when a saved
-  marker already gates the delivery; it starts no successor agent or push.
+  `submit` makes for a published legacy Autofix delivery when no marker exists. An existing marker
+  now refuses reacquisition before checkout Git, but that does not protect an otherwise unmarked read.
 - Timeouts and signals during `reconcile-interrupted`, `retry --plan` and `reconcile-review --plan` are
   not recorded. Check for helpers and generate a fresh plan after any of them.
 - A Git timeout or signal while a stage or check item is open does not change that item's identity. Check for
@@ -284,4 +327,12 @@ alive; after an attested drain, one continuation runs with no agent replay or ex
 `-9` exits cover the other unmarked boundaries, including the feedback verifier and a GitLab repair on
 fake adapters. Failed marker saves are read back through a new connection. Tests named `known_limitation`
 assert the unsafe retry after a rollback or failed ownership read; they do not show that it is safe.
+`tests/test_gate_drain.py` interrupts all eight gate positions, breaks the opening and clearing saves and
+compares fresh SQLite reads through one drain and one continuation. It also covers changed verifier
+evidence, uncertain repair admission, dry-run and a moved Autofix base. These are injected faults: no
+live helper runs in a publication gate there.
+`tests/test_gate_process.py` uses real Git and a surviving filter at final review, the push guard and
+feedback entry. It kills the coordinator or Git, verifies that the successor refuses while the filter
+is alive without running checkout Git, and preserves late output before an attested continuation. The fixture verifies process and
+group exit before reconciliation. These controlled test cleanups do not supply automatic runtime shutdown.
 None of these files exercises a live provider, tracker or Docker runtime.

@@ -202,8 +202,8 @@ def test_owned_legacy_draft_reacquires_saved_base_then_repairs_same_reservation(
     sandbox.implementation = 'def add(left, right):\n    """Return the sum."""\n    return left + right\n'
     if reserved:
         original = f.store.start_repair
-        def interrupted(*args):
-            original(*args)
+        def interrupted(*args, **kwargs):
+            original(*args, **kwargs)
             raise RuntimeError("after durable reservation")
         with monkeypatch.context() as m:
             m.setattr(f.store, "start_repair", interrupted)
@@ -240,7 +240,7 @@ def test_owned_legacy_draft_reacquires_saved_base_then_repairs_same_reservation(
     assert restored["source_sha"] == published["base_sha"]
     assert restored["source_hash"] == finding["source_hash"] and f._complete(restored)
     if reserved:
-        monkeypatch.setattr(f.store, "start_repair", lambda *args: pytest.fail("existing reservation cannot be consumed again"))
+        monkeypatch.setattr(f.store, "start_repair", lambda *args, **kwargs: pytest.fail("existing reservation cannot be consumed again"))
     result = f.c.tick("demo")
     assert result["status"] == "published", (result.get("error_code"), result.get("error"))
     assert result["draft_number"] == published["draft_number"] and result["branch"] == published["branch"]
@@ -1352,8 +1352,8 @@ def test_reserved_repair_precedes_queued_receipts_and_resumes_after_interruption
     scm.findings = [first]
     start = f.store.start_repair
 
-    def disconnect(*args):
-        start(*args)
+    def disconnect(*args, **kwargs):
+        start(*args, **kwargs)
         raise interruption("lost the worker after saving its reservation")
 
     with monkeypatch.context() as patch:
@@ -1375,7 +1375,7 @@ def test_reserved_repair_precedes_queued_receipts_and_resumes_after_interruption
         assert f.discover()["attempts"] == 1
 
     f = reopen(autofix)[0]
-    monkeypatch.setattr(f.store, "start_repair", lambda *args: pytest.fail("the receipt is already reserved"))
+    monkeypatch.setattr(f.store, "start_repair", lambda *args, **kwargs: pytest.fail("the receipt is already reserved"))
     fixed = f.c.tick("demo")
     assert fixed["status"] == "published" and fixed["draft_number"] == draft["draft_number"]
     reserved, = fixed["repairs"]
@@ -1707,8 +1707,8 @@ def test_legacy_oserror_repair_resumes_from_its_existing_receipt(autofix, monkey
     scm.findings = [receipt]
     start = f.store.start_repair
 
-    def interrupted(*args):
-        start(*args)
+    def interrupted(*args, **kwargs):
+        start(*args, **kwargs)
         raise OSError("old worker disappeared after reservation")
 
     with monkeypatch.context() as patch:

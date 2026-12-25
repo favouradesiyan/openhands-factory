@@ -16,9 +16,9 @@ from oh_factory.errors import StageBlocked
 ROUTING_ERROR = "Warning: Falling back from WebSockets to HTTPS transport. workspace routing discovery failed"
 
 
-def blocked(initial, stage="plan_reviewer"):
+def blocked(initial, stage="plan_reviewer", output=ROUTING_ERROR):
     env = initial[0]
-    env[3].replies[stage] = ROUTING_ERROR
+    env[3].replies[stage] = output
     result = submit(env)
     assert result["error_code"] == "InitialRepairBudgetExhausted"
     factory = Delivery(env[-1], "demo", env[2])
@@ -285,14 +285,64 @@ def test_atomic_recovery_rechecks_ownership_and_checkpoint(initial, monkeypatch,
 
 
 def test_operator_attestation_is_required_even_for_nonprovider_malformed_text(initial):
-    factory, old, plan = blocked(initial)
+    factory, old, _ = blocked(initial, output="No usable review was produced")
     store = initial[0][1]
-    store.db.execute("UPDATE stages SET output='No usable review was produced' WHERE stage='plan_reviewer'")
-    store.db.commit()
     unconfirmed = factory.reconcile_review(3, "plan_reviewer")
     with pytest.raises(StageBlocked):
         factory.reconcile_review(3, "plan_reviewer", unconfirmed)
     assert not store.delivery(old["job_id"]).get("review_recoveries")
+
+
+@pytest.mark.parametrize("stage", ["plan_reviewer", "diff_reviewer"])
+def test_altered_rejection_cannot_be_retired(initial, monkeypatch, stage):
+    """A partial restore can replace a saved rejection with text that contains no verdict."""
+    env = initial[0]
+    env[3].replies[stage] = "The acceptance case fails.\nVERDICT: REJECT"
+    record = Delivery._record_initial_review
+    with monkeypatch.context() as patch:
+        def stop(self, job, number, data, lease, review):
+            if review.stage == stage:
+                raise StageBlocked("fixture stop before progress", "PublicationBlocked")
+            return record(self, job, number, data, lease, review)
+        patch.setattr(Delivery, "_record_initial_review", stop)
+        job = submit(env)["job_id"]
+    store, factory = env[1], Delivery(env[-1], "demo", env[2])
+    with store.db:
+        store.db.execute("UPDATE stages SET output=? WHERE stage=?", (ROUTING_ERROR, stage))
+    before, calls = store.requirements_checkpoint(job), list(env[3].calls)
+    with pytest.raises(StageBlocked, match="proof") as error:
+        factory.reconcile_review(3, stage)
+    assert error.value.code == "ReviewRecoveryUnavailable" and store.requirements_checkpoint(job) == before
+    assert submit(env)["error_code"] == "PublicationBlocked"
+    assert env[3].calls == calls and not store.delivery(job).get("review_recoveries")
+    with pytest.raises(StageBlocked, match="proof"):
+        factory.reconcile_review(3, stage)
+    assert [r.output for r in store.stages(job) if r.stage == stage] == [ROUTING_ERROR]
+
+
+@pytest.mark.parametrize("proof", ["digest", "input", "event", "approval", "approval-digest", "approval-models"])
+def test_recovery_requires_completion_proof(initial, proof):
+    """Both the plan and an already attested manifest refuse; the saved text is never proof of itself."""
+    factory, old, plan = blocked(initial, "diff_reviewer")
+    store, agents = initial[0][1], initial[0][3]
+    attempts = "UPDATE attempts SET detail={} WHERE outcome='completed' AND stage="
+    with store.db:
+        store.db.execute({
+            "digest": attempts.format("json_remove(detail,'$.output_sha256')") + "'diff_reviewer'",
+            "input": attempts.format("json_set(detail,'$.input_sha','other')") + "'diff_reviewer'",
+            "event": "DELETE FROM stage_events WHERE event='finished' AND stage='diff_reviewer'",
+            "approval": "UPDATE stages SET output='Restored.\nVERDICT: APPROVE' WHERE stage='plan_reviewer'",
+            "approval-digest": attempts.format("json_remove(detail,'$.output_sha256')") + "'plan_reviewer'",
+            "approval-models": "UPDATE stage_events SET data=json_set(data,'$.models','[\"other\"]')"
+                               " WHERE event='finished' AND stage='plan_reviewer'",
+        }[proof])
+    before, calls = store.requirements_checkpoint(old["job_id"]), list(agents.calls)
+    for manifest in (None, plan):
+        with pytest.raises(StageBlocked) as error:
+            factory.reconcile_review(3, "diff_reviewer", manifest)
+        assert error.value.code == ("ReviewRecoveryConflict" if proof.startswith("approval")
+                                    else "ReviewRecoveryUnavailable")
+    assert store.requirements_checkpoint(old["job_id"]) == before and agents.calls == calls
 
 
 def test_cli_recovery_modes_and_invalid_manifest(mixed_config, monkeypatch, tmp_path, capsys):

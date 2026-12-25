@@ -40,6 +40,13 @@ def _feedback_parent(job_id):
     return match[1] if match else None
 
 
+def same_delivery(saved, expected):
+    """Compare persisted JSON types too: Python equality accepts 1 in place of True. Only the save time may differ."""
+    saved, expected = (json.dumps({k: v for k, v in record.items() if k != "updated_at"}, sort_keys=True)
+                       for record in (saved, expected))
+    return saved == expected
+
+
 def _reservation(lease):
     if lease is None:
         from .errors import StageBlocked
@@ -237,18 +244,18 @@ class StateStore:
             " unavailable_until=max(unavailable_until,excluded.unavailable_until), reason=excluded.reason"
             " RETURNING unavailable_until", (profile, until, code)).fetchone()[0]
 
-    def trip_circuit(self, job_id, stage, profile, code, until, *, lease=None):
+    def trip_circuit(self, job_id, stage, profile, code, until, *, lease=None, dispatch=None):
         """Record availability without authorizing handoff of an uncertain writer."""
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             expiry = self._upsert_circuit(profile, code, until)
             self._log_attempt(job_id, stage, "circuit", f"{profile}: {code} until {expiry}")
             self._stage_event(job_id, stage, "circuit")
 
-    def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None, clean_retry=None):
+    def fallback(self, job_id, stage, profile, reason, until=None, *, code=None, lease=None, dispatch=None, clean_retry=None):
         """Atomically persist a provider failure and its circuit before selecting another."""
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             if until is not None:
                 self._upsert_circuit(profile, code if code is not None else reason, until)
             self.db.execute("UPDATE stages SET fallback_reason=? WHERE job_id=? AND stage=?",
@@ -257,9 +264,9 @@ class StateStore:
             self._checkpoint_clean_retry(job_id, stage, lease, clean_retry)
             self._stage_event(job_id, stage, "fallback")
 
-    def stage_metadata(self, job_id, stage, metadata, *, lease=None):
+    def stage_metadata(self, job_id, stage, metadata, *, lease=None, dispatch=None):
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             self._manual_attempt(lease, job_id, stage)
             row = self.db.execute("SELECT models FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
@@ -395,9 +402,9 @@ class StateStore:
         # Historical requested IDs cannot establish model identity.
         return [m if isinstance(m, str) and m.strip() else None for m in json.loads(row.models or "[null]")]
 
-    def log_attempt(self, job_id, stage, outcome, detail, *, lease=None, clean_retry=None):
+    def log_attempt(self, job_id, stage, outcome, detail, *, lease=None, dispatch=None, clean_retry=None):
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             self._log_attempt(job_id, stage, outcome, detail)
             if outcome == "retry":
                 self._checkpoint_clean_retry(job_id, stage, lease, clean_retry)
@@ -453,12 +460,17 @@ class StateStore:
                     raise StateReconciliationError("manual job has unsettled stages")
             self._finish_run(job_id, status, error_code, error)
 
-    def _owned(self, lease, target, *, begin="IMMEDIATE", unowned_code="LeaseActive"):
+    def _owned(self, lease, target, *, begin="IMMEDIATE", unowned_code="LeaseActive", dispatch=None):
+        """Begin an owned transaction; with ``dispatch``, only while that captured dispatch is still saved."""
         self.db.execute(f"BEGIN {begin}")
         self._check_target_owner(lease, target, unowned_code=unowned_code)
         if isinstance(lease, ManualLease):
             if lease.lost.is_set() or not self.is_manual(target) or self.manual(target) != lease.record:
                 raise StageBlocked("manual ownership changed", "LeaseLost")
+        if dispatch is not None:
+            saved = ((self.delivery(target) or {}).get("initial_repair") or {}).get("dispatch")
+            if json.dumps(saved, sort_keys=True) != json.dumps(dispatch, sort_keys=True):
+                raise StateReconciliationError("saved dispatch changed during its invocation; the newer record was kept")
 
     def _check_target_owner(self, lease, target, *, unowned_code="LeaseActive"):
         from .errors import StageBlocked
@@ -542,15 +554,16 @@ class StateStore:
         return recorded
 
     def block_run(self, job_id, stage, code, error, *, no_retained_work=False, lease=None,
-                  baseline_after_attempt=None):
+                  baseline_after_attempt=None, dispatch=None, dispatch_no_contribution=False):
         """Block a stage and its run together, owned by ``lease`` when given.
 
         Manual failures retain the operation marker independently of contribution evidence.
         A delivery stage that is still running may have a live writer, so it stays running (and therefore
         listed by ``interrupted_items``) until an operator attests the drain.
+        An enrolled invocation's ``dispatch`` settles here too, unless a failed baseline decides that instead.
         """
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             if isinstance(lease, ManualLease) and lease.record["operation"]:
                 self._manual_attempt(lease, job_id, stage)
                 if lease.cooldown:
@@ -577,6 +590,10 @@ class StateStore:
                     job_id, data, stage, baseline_after_attempt, expected_status="pending")
             row = self.db.execute("SELECT status FROM stages WHERE job_id=? AND stage=?",
                                   (job_id, stage)).fetchone()
+            if row and row["status"] == "completed" and self.governing_delivery(job_id) is not None:
+                # A failed cached read cannot invalidate durable completed work.
+                raise StateReconciliationError(
+                    f"{code}: {error}. completed delivery stage must be preserved; retry the handoff")
             if isinstance(lease, ManualLease) and row["status"] == "completed":
                 self._finish_run(job_id, "blocked", code, error)
                 return
@@ -588,6 +605,14 @@ class StateStore:
             else:
                 self._block(job_id, stage, code, error, no_retained_work)
             self._finish_run(job_id, "blocked", code, error)
+            if dispatch is not None and baseline_after_attempt is None:
+                data, attempts = self.delivery(job_id), self.attempt_number(job_id, stage)
+                policy = data["initial_repair"]
+                if dispatch_no_contribution or attempts == dispatch["after_attempt"]:
+                    policy["clean_retry"] = {"proof_version": 1, "stage": stage, "attempt": attempts}
+                else:
+                    policy.pop("clean_retry", None)
+                settle = True
             if settle:
                 del data["initial_repair"]["dispatch"]
                 self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
@@ -596,14 +621,17 @@ class StateStore:
         """Close an abandoned child run; a completed stage keeps its evidence and result."""
         with self.db:
             self._owned(_reservation(lease), job_id)
-            stages = self.db.execute("SELECT stage,status FROM stages WHERE job_id=?", (job_id,)).fetchall()
-            for stage, status in stages:
-                if status in ("pending", "running"):
-                    self._block(job_id, stage, code, error, False)
-            if stages:
-                done = all(status == "completed" for _, status in stages)
-                self._finish_run(job_id, "completed" if done else "blocked",
-                                 None if done else code, None if done else error)
+            self._retire_run(job_id, code, error)
+
+    def _retire_run(self, job_id, code, error):
+        stages = self.db.execute("SELECT stage,status FROM stages WHERE job_id=?", (job_id,)).fetchall()
+        for stage, status in stages:
+            if status in ("pending", "running"):
+                self._block(job_id, stage, code, error, False)
+        if stages:
+            done = all(status == "completed" for _, status in stages)
+            self._finish_run(job_id, "completed" if done else "blocked",
+                             None if done else code, None if done else error)
 
     def run_phase(self, job_id, phase, *, lease=None):
         with self.db:
@@ -804,9 +832,9 @@ class StateStore:
                 self._log_attempt(job_id, stage, "reassigned",
                                   f"{row['profile']}/{row['model']} -> {profile}/{model}")
 
-    def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None) -> int:
+    def start_attempt(self, job_id: str, stage: str, *, profile=None, lease=None, dispatch=None) -> int:
         with self.db:
-            self._owned(lease, job_id)
+            self._owned(lease, job_id, dispatch=dispatch)
             if not isinstance(lease, ManualLease) and self.manual(job_id):
                 raise StageBlocked("manual dispatch requires run_job admission", "LeaseLost")
             self.db.execute(
@@ -864,9 +892,10 @@ class StateStore:
             self._owned(lease, job_id)
             self._log_attempt(job_id, stage, "interrupted", "coordinator restarted mid-turn")
 
-    def complete(self, job_id: str, stage: str, output: str, evidence: dict, *, lease=None) -> str:
+    def complete(self, job_id: str, stage: str, output: str, evidence: dict, *, lease=None, dispatch=None) -> str:
         with self.db:
-            self._owned(lease, job_id)
+            # The commit path settles an author's dispatch later, so a replaced one must refuse here.
+            self._owned(lease, job_id, dispatch=dispatch if stage == "implementer" else None)
             self._manual_attempt(lease, job_id, stage)
             evidence_id = f"{job_id}:{stage}:{self.attempt_number(job_id, stage)}"
             self.db.execute(
@@ -874,14 +903,55 @@ class StateStore:
                 " finished_at=?, updated_at=? WHERE job_id=? AND stage=?",
                 (output, evidence_id, time.time(), time.time(), job_id, stage),
             )
-            self._log_attempt(job_id, stage, "completed", json.dumps(evidence))
+            self._log_attempt(job_id, stage, "completed", json.dumps(
+                {**evidence, "output_sha256": hashlib.sha256(output.encode()).hexdigest()}))
             self._stage_event(job_id, stage, "finished")
+            self._settle_completed_dispatch(job_id, stage, lease, dispatch)
+            parent = _feedback_parent(job_id)
+            if parent and stage == "diff_reviewer":
+                # The parent receipt and completed verifier must survive a crash together.
+                from .feedback import Finding
+                data = self.delivery(parent)
+                key = job_id.rsplit(":feedback:", 1)[1]
+                receipt = (data or {}).get("feedback_receipts", {}).get(key, {})
+                row = next(r for r in self.stages(job_id) if r.stage == stage)
+                try:
+                    finding = Finding(**receipt["finding"])
+                    if (data.get("feedback_pending") != key or receipt.get("status") != "verifying"
+                            or finding.key != key or finding.sha != row.input_sha or finding.sha != data["reviewed_sha"]
+                            or Finding(**json.loads(self.job(job_id)["task"])).key != key):
+                        raise ValueError("feedback input changed")
+                    completion = {"evidence_id": evidence_id, "model": row.model, "verification": output}
+                    if any(k in receipt and receipt[k] != value for k, value in completion.items()):
+                        raise ValueError("feedback completion changed")
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    raise StageBlocked("feedback receipt changed before verifier completion", "FeedbackConflict") from None
+                receipt.update(completion)
+                data["updated_at"] = time.time()
+                self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), parent))
             if isinstance(lease, ManualLease):
                 record = {**lease.record, "operation": None}
                 self._save_manual(job_id, record)
         if isinstance(lease, ManualLease):
             lease.record = record
         return evidence_id
+
+    def _settle_completed_dispatch(self, job_id, stage, lease, expected):
+        """A planner or reviewer leaves no artifact to commit, so its completion settles its own dispatch."""
+        if stage not in ("planner", "plan_reviewer", "diff_reviewer") or not lease or _reservation(lease)[0] != job_id:
+            return
+        data = self.delivery(job_id) or {}
+        policy = data.get("initial_repair") if not data.get("draft_url") else None
+        dispatch = (policy or {}).get("dispatch")
+        if (not isinstance(dispatch, dict) or dispatch != expected or policy.get("version") != 2
+                or type(dispatch.get("after_attempt")) is not int
+                or dispatch != {"stage": stage, "after_attempt": dispatch["after_attempt"]}
+                or not 0 <= dispatch["after_attempt"] < self.attempt_number(job_id, stage)):
+            return
+        del policy["dispatch"]
+        if policy.get("clean_retry", {}).get("stage") == stage:
+            del policy["clean_retry"]
+        self.db.execute("UPDATE deliveries SET data=? WHERE job_id=?", (json.dumps(data), job_id))
 
     def block(self, job_id: str, stage: str, code: str, error: str, *, no_retained_work=False, lease=None) -> None:
         with self.db:
@@ -1148,13 +1218,20 @@ class StateStore:
             self._check_owner((job_id, owner))
             return data
 
-    def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None) -> None:
+    def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None, expected=None,
+                      retire=None) -> None:
+        """Save a delivery; with ``expected``, only over exactly that durable record.
+
+        ``retire`` is the (job, code, error) of a feedback child to close in the same transaction.
+        """
         now = time.time()
         data.setdefault("created_at", now)
         data["updated_at"] = now
         with self.db:
             reservation = (job_id, owner or restart_owner) if owner or restart_owner else None
             self._owned(reservation, job_id)
+            if expected is not None and not same_delivery(self.delivery(job_id) or {}, expected):
+                raise StateReconciliationError("saved delivery changed after it was read; the newer record was kept")
             if issue_identity := data.get("issue_identity"):
                 from .errors import StageBlocked
                 finding = self.finding_for_issue(issue_identity)
@@ -1183,9 +1260,90 @@ class StateStore:
                 "INSERT INTO deliveries VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",
                 (job_id, json.dumps(data)),
             )
+            if retire is not None:
+                self._check_target_owner(reservation, retire[0])
+                self._retire_run(*retire)
 
-    def start_repair(self, job_id, data, owner):
-        """Consume a receipt/budget and invalidate old role inputs in one owned transaction."""
+    def completion_proof(self, job_id, stage, number, sha, output):
+        """The finish event of the attempt that returned exactly this output for this input, or None."""
+        try:
+            attempt, = [json.loads(a["detail"]) for a in self.attempt_log(job_id, stage)
+                        if a["outcome"] == "completed" and a["attempt"] == number]
+            finished, = [json.loads(data) for data, in self.db.execute(
+                "SELECT data FROM stage_events WHERE job_id=? AND stage=? AND event='finished' AND attempt=?",
+                (job_id, stage, number))]
+            finished["models"] = json.loads(finished["models"])
+            if (finished["evidence_id"] == f"{job_id}:{stage}:{number}"
+                    and finished["model"] == attempt["model"] and attempt["input_sha"] == sha
+                    and hashlib.sha256(output.encode()).hexdigest() == attempt["output_sha256"]):
+                return finished
+        except (KeyError, TypeError, ValueError, AttributeError):
+            pass
+        return None
+
+    def completed_review(self, row, sha, stage="diff_reviewer", *, retiring=False):
+        """Bind a completed role to its finished attempt. A retired review contributes no identity."""
+        finished = self.completion_proof(row.job_id, row.stage, row.attempts, sha, row.output)
+        if (not finished or row.stage != stage or row.status != "completed" or row.input_sha != sha
+                or row.evidence_id != finished["evidence_id"] or row.model != finished["model"]):
+            return False
+        try:
+            models = self.contributing_models(row.job_id, row.stage)
+        except (TypeError, ValueError):
+            return False
+        return retiring or bool(models and None not in models and models == finished["models"])
+
+    def check_recorded_verifier(self, job_id, data):
+        """Validate outstanding receipts before a watchdog write, cached verifier reuse or repair admission."""
+        from .delivery import approved
+        from .feedback import Finding
+        receipts = data.get("feedback_receipts", {})
+        repair = data.get("repair")
+        if repair:
+            keys = {repair["receipt"]}
+        else:
+            keys = {key for key, receipt in receipts.items() if receipt.get("status") in ("verifying", "exhausted")}
+            if data.get("feedback_pending"):
+                keys.add(data["feedback_pending"])
+        for key in keys:
+            receipt = receipts.get(key, {})
+            child = f"{job_id}:feedback:{key}"
+            rows = self.stages(child)
+            attempts = self.attempt_log(child, "diff_reviewer")
+            finished = self.db.execute(
+                "SELECT 1 FROM stage_events WHERE job_id=? AND stage='diff_reviewer' AND event='finished' LIMIT 1",
+                (child,)).fetchone()
+            active = bool(repair and repair["receipt"] == key)
+            statuses = ("confirmed",) if active else ("verifying", "exhausted")
+            sha = repair["from_sha"] if active else data["reviewed_sha"]
+            try:
+                finding = Finding(**receipt["finding"])
+                job = self.job(child)
+                if (receipt.get("status") not in statuses or finding.key != key
+                        or finding.sha != sha
+                        or (rows or attempts) and not job
+                        or job and Finding(**json.loads(job["task"])).key != key):
+                    raise ValueError("finding differs from its verification input")
+                completed = (active or receipt.get("status") == "exhausted" or any(field in receipt for field in ("evidence_id", "model", "verification"))
+                             or any(row.status == "completed" for row in rows)
+                             or any(a["outcome"] == "completed" for a in attempts) or finished is not None)
+                if not completed:
+                    continue
+                row, = rows
+                if (receipt.get("status") not in statuses
+                        or not self.completed_review(row, sha) or active and not approved(row.output or "")
+                        or row.evidence_id != receipt.get("evidence_id")
+                        or row.model != receipt.get("model") or row.output != receipt.get("verification")):
+                    raise ValueError("completed verifier differs from its receipt")
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise StageBlocked("completed feedback verifier evidence is missing or changed; restore it before "
+                                   "retrying", "FeedbackConflict") from None
+
+    def start_repair(self, job_id, data, owner, *, expected):
+        """Consume a receipt/budget and invalidate old role inputs in one owned transaction.
+
+        ``expected`` is the whole delivery that ``data`` was proposed from.
+        """
         from .errors import StageBlocked
         with self.db:
             self._owned((job_id, owner), job_id)
@@ -1194,15 +1352,29 @@ class StateStore:
             if (saved.get("feedback_pending") != key or saved.get("repair")
                     or len(data["repairs"]) != len(saved.get("repairs", [])) + 1):
                 raise StageBlocked("feedback receipt was already consumed", "FeedbackConflict")
-            rows = {r.stage: r for r in self.stages(job_id)}
-            review = rows["diff_reviewer"]
+            receipt = data["feedback_receipts"][key]
+            selected = [dict(receipt, status="verifying"), data["repair"]["prior_checks"]]
+            current = [saved.get("feedback_receipts", {}).get(key), saved.get("checks")]
+            if (receipt.get("status") != "confirmed"
+                    or json.dumps(current, sort_keys=True) != json.dumps(selected, sort_keys=True)):
+                raise StageBlocked("feedback receipt or prior checks changed", "FeedbackConflict")
+            if not same_delivery(saved, expected):
+                raise StateReconciliationError("saved delivery changed before repair admission; the newer record was kept")
+            limit = saved.get("repair_limit")
+            if type(limit) is not int or limit < 0:
+                raise StageBlocked("saved repair limit is not a nonnegative integer; restore it before retrying",
+                                   "FeedbackConflict")
+            if len(saved.get("repairs", [])) >= limit:
+                raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
+            review = next(r for r in self.stages(job_id) if r.stage == "diff_reviewer")
             from .delivery import approved
             if (review.evidence_id != data["repair"]["prior_review_evidence"]
-                    or review.input_sha != data["repair"]["from_sha"]
-                    or review.status != "completed" or not approved(review.output or "")):
+                    or review.output != data["repair"].get("prior_review_approval")
+                    or not self.completed_review(review, data["repair"]["from_sha"])
+                    or not approved(review.output or "")):
                 raise StageBlocked("repair prior approval changed", "FeedbackConflict")
-            data["repair"]["prior_review_approval"] = review.output
-            data["repairs"][-1]["prior_review_approval"] = review.output
+            # The proposed receipt carries the verifier result that this admission relies on.
+            self.check_recorded_verifier(job_id, data)
             self.db.execute(
                 "UPDATE stages SET status='pending', conversation_id=NULL, evidence_id=NULL,"
                 " output=NULL, input_sha=NULL, model=NULL, model_identity_source=NULL,"

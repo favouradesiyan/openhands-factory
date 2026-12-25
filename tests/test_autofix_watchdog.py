@@ -146,6 +146,7 @@ def test_corrupted_repaired_receipt_cannot_attest_even_after_draft_write(handoff
     original = Delivery._watchdog_statuses
     def corrupt(self, job_id, issue, data, lease):
         data['checks']['autofix_replay']['input']['sha'] = 'a' * 40
+        self.store.save_delivery(job_id, data, owner=lease.owner)
         return original(self, job_id, issue, data, lease)
     monkeypatch.setattr(Delivery, '_watchdog_statuses', corrupt)
     result = f.c.submit('demo', number)

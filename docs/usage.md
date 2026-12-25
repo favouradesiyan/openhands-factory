@@ -473,6 +473,10 @@ in `review_recoveries` and the attempt log. Completed author work, checks, findi
 repair reservations remain intact. An exhausted five-repair budget stays exhausted: a fresh
 approval can proceed, but another rejection does not get extra repair credit.
 
+The saved output must match the digest recorded when that review completed, and diff recovery requires the
+same proof for the plan approval. A review without that digest needs the
+[older checkpoint guidance](delivery.md#older-review-checkpoints) instead.
+
 The command refuses any output containing `VERDICT` or `REVIEW_PROGRESS` (including quoted,
 lowercase or malformed markers), already admitted/consumed review evidence, changed inputs,
 unknown authors, interrupted work and remote publication. Plan recovery requires no prior

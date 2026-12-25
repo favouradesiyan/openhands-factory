@@ -411,7 +411,8 @@ def test_nested_json_environment_secrets_are_redacted_across_api(dashboard, secr
                 stage = response['stages'][0]
                 expected = {'result': '[REDACTED]', 'public': 'activity'}
                 assert json.loads(stage['output']) == json.loads(stage['error']) == expected
-                assert json.loads(stage['attempt_history'][0]['detail']) == expected
+                assert json.loads(stage['attempt_history'][0]['detail']) == {
+                    **expected, 'output_sha256': hashlib.sha256(text.encode()).hexdigest()}
                 assert json.loads(stage['events'][-1]['data']['error']) == expected
 
 
@@ -1378,6 +1379,7 @@ def test_prior_review_evidence_survives_retry(dashboard):
         assert json.loads(row["detail"]) == {
             "input_sha": sha, "usage": {"prompt_tokens": tokens},
             "note": "[REDACTED]", "last_field": "end of evidence " + sha[:1],
+            "output_sha256": hashlib.sha256(b"reviewed").hexdigest(),
         }
 
 NAV_HOST = "nav-host.example"
@@ -1433,6 +1435,7 @@ def test_navigation_checks_spend_only_budget_left_after_evidence(dashboard, monk
             assert json.loads(row["detail"]) == {
                 "input_sha": sha, "usage": {"prompt_tokens": tokens},
                 "note": "[REDACTED]", "last_field": "end of evidence " + sha[:1],
+                "output_sha256": hashlib.sha256(b"reviewed").hexdigest(),
             }
 
 

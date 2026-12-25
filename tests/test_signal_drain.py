@@ -2,7 +2,8 @@
 
 The two ``live_helper`` tests SIGKILL a real Git whose filter keeps running. The others inject the
 return code -9 into ordinary local Git. Tests named ``known_limitation`` record what happens when the
-first marker save is not stored: they assert the unsafe retry, not safety.
+first marker save is not stored: they assert the unsafe retry, not safety. Source checks and the
+publication gate save their marker before Git, so those cases assert safety instead.
 """
 import json
 import sqlite3
@@ -119,7 +120,7 @@ class Case:
     submissions: int = 1
     job: str = JOB
     recorder: str = "_record_failure"
-    source_check: bool = False
+    advance: str = ""  # The marker saved before this Git ran, if any.
 
     def submit(self, env):
         return env[-1].submit("demo", int(self.job.rsplit("-", 1)[1]), env[2])
@@ -134,7 +135,7 @@ def published_repair(request, expire):  # noqa: F811
     pushes = scm.pushes
     agents.hooks["diff_reviewer"] = lambda ws: expire("status", code=-9) if len(agents.calls) == 7 else None
     return Case(env, lambda: submit(env), lambda new: new[-1].tick("demo", scm),
-                lambda new: scm.pushes > pushes, done="published")
+                lambda new: scm.pushes > pushes, done="published", advance="delivery-gate")
 
 
 def gitlab_published_repair(request, expire):  # noqa: F811
@@ -157,7 +158,7 @@ def feedback_verifier(request, expire):  # noqa: F811
     calls = len(agents.calls)
     agents.hooks["diff_reviewer"] = lambda ws: expire("status", code=-9) if len(agents.calls) == calls + 1 else None
     return Case(env, lambda: submit(env), submit, lambda new: len(agents.calls) > calls + 1,
-                done="published", turns=("implementer", "diff_reviewer"))
+                done="published", turns=("implementer", "diff_reviewer"), advance="delivery-gate")
 
 
 def enrolled(role):
@@ -167,7 +168,7 @@ def enrolled(role):
         agents, count = env[3], ROLES.index(role) + 1
         agents.hooks[role] = lambda ws: expire("status", code=-9) if len(agents.calls) == count else None
         return Case(env, lambda: submit(env), submit, lambda new: len(agents.calls) > count,
-                    turns=tuple(ROLES[count:]), source_check=True)
+                    turns=tuple(ROLES[count:]), advance="source-check")
     return arm
 
 
@@ -175,7 +176,8 @@ def zero_budget_gate(request, expire):  # noqa: F811
     env = request.getfixturevalue("delivery")
     enable(env)
     env[3].hooks["diff_reviewer"] = lambda ws: expire("status", code=-9)
-    return Case(env, lambda: submit(env), submit, lambda new: env[2].pushes, done="published")
+    return Case(env, lambda: submit(env), submit, lambda new: env[2].pushes, done="published",
+                advance="delivery-gate")
 
 
 def restart_preflight(request, expire):  # noqa: F811
@@ -251,8 +253,8 @@ def test_signal_in_unmarked_git_needs_one_drain(request, expire, arm):  # noqa: 
     assert case.submit(env)["error_code"] == DRAIN and agents.calls == calls
     marker = env[1].delivery(case.job)["git_timeout"]
     assert marker == saved["git_timeout"] and "PRIVATE" not in json.dumps(saved)
-    if case.source_check:
-        assert pending(saved, "source-check")
+    if case.advance:
+        assert pending(saved, case.advance)
     else:
         assert "pending" not in marker
 
@@ -498,8 +500,8 @@ def test_lost_acknowledgement_keeps_the_saved_marker(request, expire, monkeypatc
     case = arm(request, expire)
     before, after = lose_marker_save(monkeypatch, case, "lost-acknowledgement")
     marker = after["git_timeout"]
-    if case.source_check:
-        assert pending(before, "source-check") and marker == before["git_timeout"]
+    if case.advance:
+        assert pending(before, case.advance) and marker == before["git_timeout"]
     else:
         assert marker != before.get("git_timeout") and "pending" not in marker
     env = successor(case)
@@ -514,14 +516,18 @@ def test_lost_acknowledgement_keeps_the_saved_marker(request, expire, monkeypatc
 @SAVE_CASES
 @pytest.mark.parametrize("fault", ["rollback", "failed-owner-read"])
 def test_known_limitation_unsaved_marker_admits_an_unsafe_retry(request, expire, monkeypatch, arm, fault):  # noqa: F811
-    """NOT a safety property: with no stored marker, only the operator can stop the next owner."""
+    """NOT a safety property: with no stored marker, only the operator can stop the next owner.
+
+    Cases with an advance marker are the exception: that marker survives and still gates.
+    """
     case = arm(request, expire)
     before, after = lose_marker_save(monkeypatch, case, fault)
     assert after == before
     env = successor(case)
-    if case.source_check:
-        assert pending(after, "source-check")
-        assert case.retry(env)["error_code"] == DRAIN and not case.harm(env)
+    if case.advance:
+        assert pending(after, case.advance)
+        outcome(lambda: case.retry(env))  # ``tick`` may skip a delivery that a drain already gates.
+        assert not case.harm(env) and case.submit(env)["error_code"] == DRAIN and not case.harm(env)
         env[1].close()
         return
     assert "git_timeout" not in after

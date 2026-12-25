@@ -1,6 +1,7 @@
 """Retained legacy edits cannot lose their unknown author during a retry."""
 import json
 import sqlite3
+from dataclasses import asdict
 
 import pytest
 
@@ -9,6 +10,7 @@ from oh_factory.config import FactoryConfig
 from oh_factory.coordinator import Coordinator
 from oh_factory.errors import StageBlocked
 from oh_factory.executors import StageResult
+from oh_factory.feedback import Finding
 from oh_factory.state import SCHEMA, StateStore
 from test_fallback import config
 
@@ -109,18 +111,31 @@ def test_unproven_legacy_reset_baseline_cannot_erase_unknown_author(tmp_path, mo
 def test_explicit_repair_discards_only_previous_reviewer_contributions(tmp_path):
     path = tmp_path / 'repair.db'
     store = StateStore(path)
+    finding = Finding('owner/repo', 7, 'reviewed-sha', 'pr-agent', 'signal-1', 'Defect', 'bot', 42, True)
+    key, child = finding.key, f'j:feedback:{finding.key}'
     store.seed_job('j', 'demo', 'task', [dict(stage=name, role=name, profile='primary', model='requested')
                                         for name in ['implementer', 'diff_reviewer']])
-    for stage, model in [('implementer', 'author'), ('diff_reviewer', 'reviewer')]:
-        store.start_attempt('j', stage)
-        store.stage_metadata('j', stage, {'model': model})
-    store.save_delivery('j', {'feedback_pending': 'receipt', 'repairs': []})
-    store.bind_input('j', 'diff_reviewer', 'reviewed-sha')
-    evidence = store.complete('j', 'diff_reviewer', 'VERDICT: APPROVE', {})
+    store.seed_job(child, 'demo', json.dumps(asdict(finding)),
+                   [dict(stage='diff_reviewer', role='diff_reviewer', profile='primary', model='requested')])
+    evidence = {}
+    for job, stage, model in [('j', 'implementer', 'author'), ('j', 'diff_reviewer', 'reviewer'),
+                              (child, 'diff_reviewer', 'verifier')]:
+        store.start_attempt(job, stage)
+        store.stage_metadata(job, stage, {'model': model})
+        if stage == 'diff_reviewer':
+            store.bind_input(job, stage, 'reviewed-sha')
+            evidence[job] = store.complete(job, stage, 'VERDICT: APPROVE',
+                                           {'input_sha': 'reviewed-sha', 'model': model})
+    receipt = {'finding': asdict(finding), 'evidence_id': evidence[child], 'model': 'verifier',
+               'verification': 'VERDICT: APPROVE'}
+    store.save_delivery('j', {'feedback_pending': key, 'repairs': [], 'repair_limit': 1, 'checks': {},
+                              'feedback_receipts': {key: {**receipt, 'status': 'verifying'}}})
     assert store.claim('j', 'owner', 60)
-    store.start_repair('j', {'repair': {'receipt': 'receipt', 'from_sha': 'reviewed-sha',
-                                      'prior_review_evidence': evidence},
-                             'repairs': [{'receipt': 'receipt'}]}, 'owner')
+    store.start_repair('j', {'repair': {'receipt': key, 'from_sha': 'reviewed-sha', 'prior_checks': {},
+                                      'prior_review_evidence': evidence['j'],
+                                      'prior_review_approval': 'VERDICT: APPROVE'},
+                             'feedback_receipts': {key: {**receipt, 'status': 'confirmed'}},
+                             'repairs': [{'receipt': key}]}, 'owner', expected=store.delivery('j'))
     store.close()
     store = StateStore(path)
     assert store.contributing_models('j', 'implementer') == ['author']

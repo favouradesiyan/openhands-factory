@@ -10,8 +10,13 @@ that reviewer pending. Existing repair receipts and their limit are unchanged.
 `ReviewRecoveryUnavailable` means this is outside the narrow supported initial-delivery
 case, or the review contains a decision/progress marker or already consumed evidence.
 Keep those findings and use normal repair or separate source/ownership reconciliation.
+It also means that the completion proof is missing or differs from the saved text: restore a
+trusted backup or use the [older checkpoint guidance](delivery.md#older-review-checkpoints).
 `ReviewRecoveryConflict` means the manifest, input, configuration, prerequisites or
 attestation is invalid or changed; inspect the current state and request a fresh plan.
+When a completed stage cannot be reused, `StateReconciliationError` retains the original refusal
+code and message while preserving its output and evidence. Resolve that diagnostic; do not reset
+the completed stage merely to obtain another answer.
 `WorkspaceDrainRequired`, `LeaseActive` and `HeadMismatch` retain their existing meanings:
 do not remove history, overwrite files, or reset the budget to bypass them. A fresh rejection
 after recovery can still produce `InitialRepairBudgetExhausted`.
@@ -133,7 +138,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `LeaseActive` | Another worker still owns the job. Wait or inspect that worker; do not steal its lease. |
 | `JobOwnershipConflict` | A manual job already uses this issue's `PROJECT:issue-N` ID. Delivery changed nothing. Inspect it with `status`, then finish or retire it through [manual recovery](usage.md#recover-a-manual-smoke-job) with the same ID. Completion or retirement does not hand the ID to delivery: remove the ready label from this issue and deliver the task from a new one. `tick` still tries other issues and reports this code only when nothing else progressed. A feature child waits with this code while its siblings continue; it cannot proceed under this issue number. Never delete the manual record to free the ID. |
 | `LeaseLost` | This worker no longer owns its lease. Stop its activity and inspect the current owner before resuming. |
-| `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. |
+| `DirtyWorkspace` | Required clean/reset baseline is not safe. Preserve local work and reconcile it; never clean/reset unknown changes to bypass the gate. After a commit was checked or reviewed, files that appeared later are left unstaged: move them aside, then run `submit`. |
 | `HeadMismatch` | Checkout branch/HEAD, checked input or expected source moved, or the base branch disappeared. Inspect ownership and obtain new checks/review for approved changes. Older ordinary-issue runs stopped with `base changed before initial repair admission` can resume with the same `submit` after upgrading; retain their checkout, database and repair history. Remote base advancement alone no longer blocks these repairs. |
 | `CheckoutRecoveryRequired` | Interrupted checkout installation has incomplete/unsafe receipts. Preserve both locations and verify source/destination before recovery. After a timeout in a prepared checkout, it can also mean that something occupies the delivery path while the old checkout is still parked in `*-previous`; move the unexpected directory aside, then retry `submit`. |
 | `CheckoutSourceUnverified` | GitLab checkout lacks matching numeric destination/base receipt. Reconcile using historical ownership evidence, not today's namespace occupant. |
@@ -159,11 +164,11 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `UnsafeCloneURL` | Clone URL has credentials, wrong origin or unsupported transport. Fix repository/instance configuration before checkout. |
 | `GitLabPublicationUnverified` | Token cannot prove scoped write authority to the bound project. Use a verified active project token with required scopes/role and readable introspection. This also applies to MR description updates that need no push. |
 | `WatchdogStatusFailed` | An opt-in GitHub status POST was rejected, malformed or lost its reply. Evidence and per-context pending intent remain saved. Check network/token Commit statuses write permission, keep the PR draft, pause an external watchdog during recovery, then run normal `submit`/`tick`. Successful evidence is reused; repeated uncertain replies may append duplicate status records on the same SHA. |
-| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. |
+| `PublicationBlocked` | Publication/ownership state is unsafe (including protected maintainer decisions). Read the specific reason; do not force-push or bypass draft gates. `lacks its settled draft or review evidence` means a reconciled, published delivery lost its draft number, reviewed commit, checks or completed review: restore that evidence from your records. No agent runs and nothing is written until then. A saved commit requires its completed implementer checkpoint before role dispatch. Restore that row and its matching attempt and finish event from trusted records. A missing or mismatched completion output digest also refuses publication; follow the [older review checkpoint guidance](delivery.md#older-review-checkpoints), without synthesizing proof from the current row. |
 | `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
-| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If admission found a changed verifier or prior review, no round was spent: restore the matching stage, attempt and finish event, then run `submit`. Compare the active repair with its ledger entry, including the original check commands and results. Restore matching records from a trusted backup without spending another round. If the message says that the saved repair limit is not a nonnegative integer, restore the original value; no round was spent. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
 | `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
 
 Unattended publication through the Automation wrapper currently exits **3** before
@@ -314,7 +319,9 @@ in the dashboard's attempt history. This is expected in these cases:
 Failures before an attempt starts, and failures the executor reports as non-contributing
 (such as a login refusal before the first prompt), need no drain. After a reconciliation,
 `submit` resumes the job. `tick` can also resume a published repair, spending one of its three
-saved resume attempts, unless the original failure was an ordinary exception such as
+saved resume attempts. It skips a repair whose review, verifier or command evidence is incomplete
+or changed, without spending one; `submit` reports `FeedbackConflict` if the verifier is the cause.
+`tick` also skips the repair if the original failure was an ordinary exception such as
 `RuntimeError`; that case needs an explicit `submit`.
 
 For manual `WorkspaceDrainRequired`, inspect the original stage diagnostic and
@@ -371,8 +378,8 @@ Dashboard `stale` with `lease_missing` is evidence of missing ownership, never w
 
 ### Local Git timeouts
 
-These steps also cover a coordinator that died during an enrolled source check, post-author Git, stage-baseline Git or
-receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
+These steps also cover a coordinator that died during a publication gate, an enrolled source check,
+post-author Git, stage-baseline Git or receipt-backed checkout verification. They also apply when a signal killed Git anywhere in the
 delivery checkout; the item then names the Git subcommand, or the marked window that contained it.
 
 1. Stop intake. Find and stop every Git process and helper using the checkout, including clean or
@@ -390,6 +397,48 @@ to expire. Follow the steps above, restore the expected branch and clean owned H
 planning, and preserve the exact run ID. A timeout may instead name a subcommand such as
 `status`. This item cannot release a historical baseline dispatch. If the check returned an
 ordinary refusal and the clear was confirmed, fix the refusal before resubmitting.
+
+A `delivery-gate` item means the coordinator was checking the reviewed commit before approval,
+publication, a watchdog status or a feedback decision, or could not confirm the clear. Follow the same
+steps, then run `submit`. If the gate reported a refusal and also says `clearing its drain marker failed`,
+drain the item first, then fix the refusal.
+
+`StateReconciliationError` from a gate means the saved record could not be confirmed:
+
+- `cannot confirm delivery-gate marker`: no gate Git ran. The marker may still have been saved.
+- `the saved delivery does not confirm the marker`: the clear may have been saved, so a missing marker is
+  possible. The message keeps the gate's own code.
+- `saved delivery differs from the delivery gate input`: no gate Git ran. Keep the newer record.
+- `saved checks differ from the reviewed checks`: no gate Git ran and nothing was published by that gate. Inspect
+  the newer check results before running `submit`.
+- `saved delivery changed after it was read`: something else saved the delivery after the gate's precheck,
+  while its Git ran, or during a feedback read, watchdog status or publication step. The newer record was kept.
+  Find that writer first. After a push, draft write or status write, also inspect the remote.
+- `saved delivery changed before stage baseline`: no baseline Git ran and the agent was not started. Only the
+  coordinator's own retry proof may differ there. Inspect the newer record and its dispatch.
+- `cannot reconcile obsolete feedback receipt`: the receipt and its verifier close together, so either both
+  were settled or neither was. Restore database access, then run `submit`.
+- `cannot confirm feedback receipt save`: the save may have committed; no replacement failure record was written.
+  Restore database access and read the saved delivery, then run `submit`. Preserve its repair limit and completed verifier.
+- `saved delivery changed before repair admission`: no round was spent and no stage was reset. Inspect the newer
+  record, then run `submit`; it reuses the verifier result.
+- `Cannot confirm failure recording for CODE`: the refusal was not saved, because the record changed or
+  the save failed. The message keeps the original code. Fix that cause after inspecting the newer record.
+  The same rule covers provider refusals during feedback, watchdog and publication, post-author Git timeouts and
+  repaired-commit replays: the outcome is recorded only over the record read before that step.
+- A changed baseline dispatch stops the reset. Preserve the checkout and inspect the dispatch and retry
+  history before recovery. Never replace the dispatch with an earlier copy.
+- `saved dispatch changed during its invocation`, `cannot confirm failed stage block` or `cannot reload the
+  delivery after`: an enrolled stage failed, but its settlement was refused or is uncertain. Partial work is
+  kept. Confirm that the agent has exited, inspect the stage, its attempts and the saved dispatch, then
+  follow `reconcile-interrupted` if the stage is still running.
+- If initial review progress or a completed feedback verifier cannot be reloaded, inspect the saved
+  review or parent receipt before retrying. A lost acknowledgement can leave the transaction committed.
+- `cannot reconcile repair admission`: the repair may have been admitted. `submit` continues whichever
+  record was saved, without running the verifier again.
+
+In each case restore database access and read the saved delivery. Drain a pending item if there is one,
+then run `submit`.
 
 A source check that reports a conflicting saved delivery ran no checkout Git. Inspect ownership,
 saved review inputs and the recovery record. Do not overwrite a newer record with an older copy.
@@ -422,6 +471,8 @@ staging, committing or diffing the author's work, or could not save that this Gi
 itself may still be running, not only its helpers. If the coordinator was killed, `submit` does nothing
 until its lease expires. The first error shown can be the original one, such as `OSError`; the next
 `submit` reports `WorkspaceDrainRequired`. A commit that already finished is kept and reused.
+If clearing `post-author` returns `StateReconciliationError`, restore database access and inspect the
+durable marker. Drain only a saved item. A committed clear stays cleared even if its reply was lost.
 
 The operation `stage-baseline` means that Git was capturing or restoring the baseline for
 `partial_work = "reset"`; a timeout shows the exact subcommand, such as `reset` or `clean`. The tree
@@ -472,8 +523,8 @@ Inspect both the feature and child records. If the scheduler could not confirm t
 before any further tick. Preserve the records for maintainer reconciliation. Re-importing the
 same feature does not clear the block.
 
-Publication and feedback gates, Autofix source checks, finished-commit resume, repair admission
-and retry inspection remain exposed. Remote writes require separate publication reconciliation.
+Autofix source checks, finished-commit resume, repair admission and retry inspection remain exposed, as
+does Git that runs outside the publication gate, such as push bundling. Remote writes require separate publication reconciliation.
 Unattended retries remain unsafe.
 
 1. Stop intake and `tick`. Do not retry.

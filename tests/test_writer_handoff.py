@@ -9,7 +9,7 @@ from conftest import reconcile_delivery
 from oh_factory import coordinator as coordinator_module
 from oh_factory.config import AcpProfile, ApiProfile
 from oh_factory.delivery import Delivery
-from oh_factory.errors import ConfigError, StageBlocked
+from oh_factory.errors import ConfigError, StageBlocked, StateReconciliationError
 from oh_factory.fallback import ProviderFailure
 from oh_factory.state import StateStore
 from test_delivery import delivery, submit
@@ -334,9 +334,15 @@ def test_failure_after_the_turn_returned_is_gated(delivery, monkeypatch, boundar
                 raise sqlite3.OperationalError('fixture database is locked')
             return complete(job, name, *args, **kwargs)
         monkeypatch.setattr(store, 'complete', busy)
-    stopped = submit(delivery)
-    assert stopped['error_code'] == ('ModelConflict' if boundary == 'model' else 'OperationalError')
-    assert stopped['interrupted_items'][0]['stage'] == role
+    if boundary == 'persistence':
+        with pytest.raises(StateReconciliationError, match='cannot confirm stage completion'):
+            submit(delivery)
+        assert stage(store, JOB, role).status == 'running'
+        assert store.interrupted_items(JOB, store.delivery(JOB))[0]['stage'] == role
+    else:
+        stopped = submit(delivery)
+        assert stopped['error_code'] == 'ModelConflict'
+        assert stopped['interrupted_items'][0]['stage'] == role
     calls = list(agents.calls)
     delivery = restart(delivery)
     assert submit(delivery)['error_code'] == DRAIN and agents.calls == calls
