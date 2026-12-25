@@ -43,6 +43,11 @@ servers. CI runs Python 3.12 on Linux and macOS. Real provider/Docker/SCM accept
 is separate and opt-in through the [smoke procedure](smoke-procedure.md). Never add
 live credentials to CI or mark an unrun acceptance check as passed.
 
+CI explicitly fetches retained commit `2833f33870ed51fed0c0a8f540ba03c3429e4828`
+for eight legacy Autofix upgrade cases. This commit is outside the current branch
+history, so a shallow checkout alone skips those cases. The fetch and fixture
+check must succeed before tests run; no credentials or vendored copy are needed.
+
 ## Definition of done
 
 - Read connected callers and preserve validation, ownership and error handling.
