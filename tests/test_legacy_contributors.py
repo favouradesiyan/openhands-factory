@@ -128,7 +128,7 @@ def test_explicit_repair_discards_only_previous_reviewer_contributions(tmp_path)
                                            {'input_sha': 'reviewed-sha', 'model': model})
     receipt = {'finding': asdict(finding), 'evidence_id': evidence[child], 'model': 'verifier',
                'verification': 'VERDICT: APPROVE'}
-    store.save_delivery('j', {'feedback_pending': key, 'repairs': [], 'checks': {},
+    store.save_delivery('j', {'feedback_pending': key, 'repairs': [], 'repair_limit': 1, 'checks': {},
                               'feedback_receipts': {key: {**receipt, 'status': 'verifying'}}})
     assert store.claim('j', 'owner', 60)
     store.start_repair('j', {'repair': {'receipt': key, 'from_sha': 'reviewed-sha', 'prior_checks': {},

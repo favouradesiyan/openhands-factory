@@ -116,6 +116,12 @@ gate stops before the provider write. After a failed clear, the coordinator chec
 delivery again. Only a marker that is still saved permits failure recording; anything else raises
 `StateReconciliationError` and writes nothing more.
 
+The same comparison covers the post-author marker and commit saves, the approval, publication intent and
+settlement saves, watchdog receipts, and feedback saves and refusals. When a settlement, watchdog receipt or
+verifier save has an unknown outcome, the failure may replace only the record that was read back. Provider
+refusals during publication, feedback and watchdog handoff, and repaired-commit replay receipts, use the same
+comparison. Other check execution and recovery paths remain separately scoped.
+
 A settled draft has a valid recorded number, a completed exact-commit review, passing checks and no
 active repair or publication intent. This is derived from saved evidence, not stored. Whatever error or
 reconciliation changed its displayed status, it resumes through feedback and watchdog handoff and is not

@@ -168,7 +168,7 @@ is uncertain; that is `WorkspaceDrainRequired`, not another provider retry.
 | `DraftMismatch` | Existing draft differs in number, source, base, branch or state, is missing or ambiguous, links to a different PR/MR, or an update reply did not confirm it. The saved draft number may also be missing or invalid. No other draft is created or adopted; follow [recorded draft refusals](#recorded-draft-refusals). |
 | `MRNotReady` | GitLab has not populated the exact MR head yet. Later ticks reread; do not create a duplicate MR. |
 | `PRBodyTooLarge` | Required ownership/evidence metadata cannot fit the description bound. Reduce approved source size or fix formatting without dropping required metadata. |
-| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If admission found a changed verifier or prior review, no round was spent: restore the matching stage, attempt and finish event, then run `submit`. Compare the active repair with its ledger entry, including the original check commands and results. Restore matching records from a trusted backup without spending another round. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
+| `FeedbackConflict` | Stored feedback receipt/repair state conflicts. Preserve both evidence and current head, then reconcile the conflicting receipt. If admission found a changed verifier or prior review, no round was spent: restore the matching stage, attempt and finish event, then run `submit`. Compare the active repair with its ledger entry, including the original check commands and results. Restore matching records from a trusted backup without spending another round. If the message says that the saved repair limit is not a nonnegative integer, restore the original value; no round was spent. If the completed verifier's evidence is missing or changed, restore its stage, current completed attempt, saved receipt verdict and completion-event contributor records; the factory does not run a replacement verifier. |
 | `TrackerWritesDisabled` | Requested creation/promotion needs explicit tracker-write policy. Keep dry-run or deliberately enable the relevant policy for an approved sandbox. |
 
 Unattended publication through the Automation wrapper currently exits **3** before
@@ -409,12 +409,21 @@ drain the item first, then fix the refusal.
 - `the saved delivery does not confirm the marker`: the clear may have been saved, so a missing marker is
   possible. The message keeps the gate's own code.
 - `saved delivery differs from the delivery gate input`: no gate Git ran. Keep the newer record.
-- `saved delivery changed after it was read`: something else saved the delivery after the gate's precheck or
-  while its Git ran. The newer record was kept and nothing was published by that gate. Find that writer first.
+- `saved checks differ from the reviewed checks`: no gate Git ran and nothing was published by that gate. Inspect
+  the newer check results before running `submit`.
+- `saved delivery changed after it was read`: something else saved the delivery after the gate's precheck,
+  while its Git ran, or during a feedback read, watchdog status or publication step. The newer record was kept.
+  Find that writer first. After a push, draft write or status write, also inspect the remote.
+- `saved delivery changed before stage baseline`: no baseline Git ran and the agent was not started. Only the
+  coordinator's own retry proof may differ there. Inspect the newer record and its dispatch.
+- `cannot reconcile obsolete feedback receipt`: the receipt and its verifier close together, so either both
+  were settled or neither was. Restore database access, then run `submit`.
 - `saved delivery changed before repair admission`: no round was spent and no stage was reset. Inspect the newer
   record, then run `submit`; it reuses the verifier result.
 - `Cannot confirm failure recording for CODE`: the refusal was not saved, because the record changed or
   the save failed. The message keeps the original code. Fix that cause after inspecting the newer record.
+  The same rule covers provider refusals during feedback, watchdog and publication, post-author Git timeouts and
+  repaired-commit replays: the outcome is recorded only over the record read before that step.
 - A changed baseline dispatch stops the reset. Preserve the checkout and inspect the dispatch and retry
   history before recovery. Never replace the dispatch with an earlier copy.
 - `saved dispatch changed during its invocation`, `cannot confirm failed stage block` or `cannot reload the

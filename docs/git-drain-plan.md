@@ -53,7 +53,8 @@ There is no process manager, dependency, database schema, manifest format or con
   a signal in a new clone, a prepared checkout or the temporary publication repository.
 - Post-author Git covers the diff policy, staging, commit and diff steps between the author's return
   and the start of checks. Before any of it runs, the factory saves `git_timeout` with a new run ID,
-  the operation `post-author` and `pending: true`. If that save fails, no Git runs.
+  the operation `post-author` and `pending: true`. If that save fails, no Git runs. It also refuses to
+  replace a delivery that changed after the author's completion, including its dispatch.
 - The pending marker is cleared once Git has returned: on success, on an ordinary Git or factory
   refusal, and on output that is not valid UTF-8. It stays after a coordinator crash, Ctrl-C, a lost
   lease, a failed clearing save, Git killed by a signal or any other unexpected error. Recovery is the
@@ -205,6 +206,10 @@ manifest field or budget. The pending receipt's existing `evidence_id` and `mode
 | Clear saved, record unreadable or different | `StateReconciliationError` with the original code. Nothing else is written |
 | Record changed after the precheck | `StateReconciliationError` before gate Git. The newer record stays |
 | Record changed during Git, or before the refusal is recorded | `StateReconciliationError`, with the refusal's code if there was one. The newer record and marker stay |
+
+Stage-baseline and post-author Git follow the same rule. Their marker opens and clears only over the record read
+beforehand, and a timeout, signal or failed clear is recorded only over the last confirmed marker. An
+enrolled baseline allows one difference from its working record: the retry proof that the coordinator saves separately.
 
 After a saved clear there may be no marker, and none is claimed. Writing one back could overwrite newer
 state, so the coordinator does not try.

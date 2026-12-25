@@ -492,7 +492,9 @@ repairs through the existing admission gates.
 
 The default limit is two repair attempts per delivery, persisted when feedback
 is first admitted. `max_repairs = 0` blocks confirmed findings without repairs.
-Restarts and configuration increases do not replenish a saved limit. An exhausted
+Restarts and configuration increases do not replenish a saved limit, and a limit changed in the saved delivery
+during a provider read stops with `StateReconciliationError` instead of being overwritten. A feedback snapshot
+for another commit stops with `HeadMismatch` and keeps the pending finding and its verifier result. An exhausted
 budget records `RepairBudgetExhausted` and the confirmed finding; explicit
 reconciliation is required. A failed repair retains its consumed attempt and
 blocker. Ordinary polling skips blocked jobs; explicit submit can resume the same
@@ -571,16 +573,19 @@ command; missing or contradictory results stop before agents or publication/watc
 identity and contributors must match the completed attempt and event. The returned review text must also
 match the output digest saved at completion. Both initial review decisions are checked before recording
 progress or spending a repair round. Each publication gate reloads the review and requires it to
-match the approval used to prepare the write. Feedback verifier completion and its parent receipt
+match the approval used to prepare the write, and requires the saved checks to match the reviewed ones exactly.
+Feedback verifier completion and its parent receipt
 commit together. The coordinator rereads that receipt after the verifier finishes. Inside the transaction
 that spends the round, repair admission compares the selected receipt and prior checks again, and requires
 the current verifier and prior review to match their completed attempts, finish events, output digests and the
 text it read. It also requires the rest of the saved delivery, including the repair limit, to be unchanged and
-otherwise stops with `StateReconciliationError`. Changed proof returns `FeedbackConflict` without spending a round or resetting a stage; after the
+otherwise stops with `StateReconciliationError`. The same transaction refuses an exhausted limit, or one that is not a
+nonnegative integer, before it resets a stage. Changed proof returns `FeedbackConflict` without spending a round or resetting a stage; after the
 proof is restored, `submit` reuses the verifier result. An enrolled planner
 or reviewer completion likewise settles its own matching dispatch in the same transaction, so `submit` can
 resume after a lost acknowledgement without a drain. An implementer keeps its dispatch until its work is
-committed. An uncertain
+committed. Completion and the later commit each require their recorded dispatch to remain current. If it changes
+after completion, the completed evidence is retained and the commit stops. An uncertain
 completion save or readback stops with `StateReconciliationError` instead of blocking a possibly completed
 stage. A failed cached read preserves every completed delivery stage, and a failed ownership read
 before repair admission leaves its receipt reusable. Feedback run-settlement failures reload the
@@ -590,6 +595,11 @@ The admission fields must match the last repair ledger entry, including the reco
 stay queued until successful publication marks them obsolete. If a published Autofix replay fails, retrying requires the same completed
 review and a full set of passing command results for that commit. It reruns the isolated replay and
 retains the failed status until that replay passes, without repeating agents or publishing the draft again.
+The replay's running, interrupted, failed and passed receipts are each saved only over the record that preceded
+them, so a repair limit lowered during the replay is kept. A provider refusal while reading feedback, updating the
+watchdog or publishing is recorded under the same condition. If the saved delivery changed meanwhile, `submit` stops with
+`StateReconciliationError` and keeps the newer record. A finding that disappears before verification closes its
+receipt and its unfinished verifier in one transaction; if that save is refused, neither changes.
 Watchdog handoff and authentication recovery still require evidence for
 the current commands. If an enrolled settled draft lost only its URL, `submit` restores it from the
 recorded draft even if the configured commands changed; feedback still keeps the published ones.

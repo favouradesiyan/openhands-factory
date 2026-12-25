@@ -621,14 +621,17 @@ class StateStore:
         """Close an abandoned child run; a completed stage keeps its evidence and result."""
         with self.db:
             self._owned(_reservation(lease), job_id)
-            stages = self.db.execute("SELECT stage,status FROM stages WHERE job_id=?", (job_id,)).fetchall()
-            for stage, status in stages:
-                if status in ("pending", "running"):
-                    self._block(job_id, stage, code, error, False)
-            if stages:
-                done = all(status == "completed" for _, status in stages)
-                self._finish_run(job_id, "completed" if done else "blocked",
-                                 None if done else code, None if done else error)
+            self._retire_run(job_id, code, error)
+
+    def _retire_run(self, job_id, code, error):
+        stages = self.db.execute("SELECT stage,status FROM stages WHERE job_id=?", (job_id,)).fetchall()
+        for stage, status in stages:
+            if status in ("pending", "running"):
+                self._block(job_id, stage, code, error, False)
+        if stages:
+            done = all(status == "completed" for _, status in stages)
+            self._finish_run(job_id, "completed" if done else "blocked",
+                             None if done else code, None if done else error)
 
     def run_phase(self, job_id, phase, *, lease=None):
         with self.db:
@@ -891,7 +894,8 @@ class StateStore:
 
     def complete(self, job_id: str, stage: str, output: str, evidence: dict, *, lease=None, dispatch=None) -> str:
         with self.db:
-            self._owned(lease, job_id)
+            # The commit path settles an author's dispatch later, so a replaced one must refuse here.
+            self._owned(lease, job_id, dispatch=dispatch if stage == "implementer" else None)
             self._manual_attempt(lease, job_id, stage)
             evidence_id = f"{job_id}:{stage}:{self.attempt_number(job_id, stage)}"
             self.db.execute(
@@ -1214,8 +1218,12 @@ class StateStore:
             self._check_owner((job_id, owner))
             return data
 
-    def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None, expected=None) -> None:
-        """Save a delivery; with ``expected``, only over exactly that durable record."""
+    def save_delivery(self, job_id: str, data: dict, *, restart_owner=None, owner=None, expected=None,
+                      retire=None) -> None:
+        """Save a delivery; with ``expected``, only over exactly that durable record.
+
+        ``retire`` is the (job, code, error) of a feedback child to close in the same transaction.
+        """
         now = time.time()
         data.setdefault("created_at", now)
         data["updated_at"] = now
@@ -1252,6 +1260,9 @@ class StateStore:
                 "INSERT INTO deliveries VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET data=excluded.data",
                 (job_id, json.dumps(data)),
             )
+            if retire is not None:
+                self._check_target_owner(reservation, retire[0])
+                self._retire_run(*retire)
 
     def completion_proof(self, job_id, stage, number, sha, output):
         """The finish event of the attempt that returned exactly this output for this input, or None."""
@@ -1349,6 +1360,12 @@ class StateStore:
                 raise StageBlocked("feedback receipt or prior checks changed", "FeedbackConflict")
             if not same_delivery(saved, expected):
                 raise StateReconciliationError("saved delivery changed before repair admission; the newer record was kept")
+            limit = saved.get("repair_limit")
+            if type(limit) is not int or limit < 0:
+                raise StageBlocked("saved repair limit is not a nonnegative integer; restore it before retrying",
+                                   "FeedbackConflict")
+            if len(saved.get("repairs", [])) >= limit:
+                raise StageBlocked("confirmed finding remains; repair budget exhausted", "RepairBudgetExhausted")
             review = next(r for r in self.stages(job_id) if r.stage == "diff_reviewer")
             from .delivery import approved
             if (review.evidence_id != data["repair"]["prior_review_evidence"]
