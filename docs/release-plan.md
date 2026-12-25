@@ -29,8 +29,8 @@ the current/previous version. The override must be removed after the first relea
 [Manifest configuration](https://github.com/googleapis/release-please/blob/main/docs/manifest-releaser.md)
 documents these controls.
 
-After publishing v0.0.1, keep release preparation idle until a separately reviewed cleanup PR removes
-the override. Choose normal SemVer behavior, explicitly disabling both pre-major bump exceptions:
+After publishing v0.0.1, keep both Prepare and Publish idle until a separately reviewed cleanup PR
+removing the override has merged. Choose normal SemVer behavior, explicitly disabling both pre-major bump exceptions:
 from 0.0.1, an isolated `fix` proposes 0.0.2, `feat` proposes 0.1.0, and a breaking change proposes 1.0.0.
 Keep commits and squash titles Conventional Commit compliant. Verify this policy against the selected
 pin rather than assuming its defaults.
@@ -48,12 +48,16 @@ Both jobs must accept only `refs/heads/main`. Use one workflow concurrency group
 `cancel-in-progress: false`. **Both credential-bearing environments** must also restrict deployments to
 main through GitHub's native environment settings. A workflow-level condition alone is insufficient:
 another branch can change its workflow. Require a maintainer reviewer and prevent self-review for the
-publish environment. Keep the whole workflow disabled if the required restrictions cannot be enforced.
+publish environment. Keep the entire workflow, including Prepare, disabled until both native main-only
+restrictions have been verified against a non-main workflow with its ref condition removed. Leave it
+disabled if either restriction cannot be enforced or verified.
 
 The maintainer reviews the latest release PR head, the complete readiness record, both version updates
-and the changelog. Observe the repository check and both Linux/macOS test jobs on that exact head,
-including after a bot update. A changed head invalidates the earlier approval. Merge with the provider's
-expected-head condition, such as `gh pr merge --match-head-commit`, and record the resulting merge SHA.
+and the changelog. Require the repository check and both Linux/macOS test jobs to pass on that exact
+head, including after a bot update. Use native required checks and reviews where available; recheck
+all three passing checks and approvals immediately before merging. A changed head invalidates the earlier
+approval. Merge with the provider's expected-head condition, such as `gh pr merge --match-head-commit`,
+and record the resulting merge SHA.
 Merging does not publish; the maintainer subsequently dispatches Publish on main.
 
 Before granting that run access to its environment secret, its reviewer must confirm exactly one
